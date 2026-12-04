@@ -484,10 +484,10 @@ namespace cipple::raft
     {
       throw std::invalid_argument{"Raft state machine requires a positive node id"};
     }
-    _writer = std::make_unique<SqliteStorage>(database, SqliteStorage::OpenOptions{.raft = true});
+    _writer = std::make_unique<SqliteStorage>(database);
     recover_pending_snapshot();
     load_durable_snapshot();
-    _reader = std::make_unique<SqliteStorage>(database, SqliteStorage::OpenOptions{.raft = true});
+    _reader = std::make_unique<SqliteStorage>(database);
     _last_commit_index.store(static_cast<std::uint64_t>(_writer->raft_applied_index()));
     cleanup_snapshot_files();
   }

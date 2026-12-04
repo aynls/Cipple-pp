@@ -35,33 +35,22 @@ def inspect_db(path: Path) -> dict:
             {
                 "uuid": _uuid(row[0]),
                 "op": row[1],
-                "hlc": row[2],
-                "server_id": row[3],
-                "atomic": row[4],
-                "value": row[5],
-                "base": _uuid(row[6]),
-                "app": row[7],
-                "key": row[8],
+                "log_index": row[2],
+                "atomic": row[3],
+                "value": row[4],
+                "base": _uuid(row[5]),
             }
             for row in connection.execute(
                 """
                 SELECT uuid,
                        operation_type,
                        last_update,
-                       last_update_server_id,
                        atomic_operation,
                        value,
-                       base_message_uuid,
-                       application_name, key
+                       base_message_uuid
                 FROM message
-                ORDER BY last_update, last_update_server_id, uuid
+                ORDER BY last_update
                 """
-            )
-        ]
-        acks = [
-            {"uuid": _uuid(row[0]), "node_id": row[1], "acknowledged": row[2]}
-            for row in connection.execute(
-                "SELECT message_uuid, node_id, acknowledged FROM ack ORDER BY node_id"
             )
         ]
         journal = [
@@ -72,7 +61,7 @@ def inspect_db(path: Path) -> dict:
         ]
     finally:
         connection.close()
-    return {"messages": messages, "acks": acks, "journal": journal}
+    return {"messages": messages, "journal": journal}
 
 
 def format_db(path: Path) -> str:
@@ -86,42 +75,16 @@ def format_db(path: Path) -> str:
         value = rendered["value"]
         rendered["value"] = value.decode("utf-8", "replace") if isinstance(value, bytes) else value
         lines.append(
-            "  message uuid={uuid} op={op} atomic={atomic} hlc={hlc} server={server_id} "
+            "  message uuid={uuid} op={op} atomic={atomic} log_index={log_index} "
             "base={base} value={value!r}".format(**rendered)
-        )
-    for ack in data["acks"]:
-        lines.append(
-            f"  ack uuid={ack['uuid']} node={ack['node_id']} acknowledged={ack['acknowledged']}"
         )
     for entry in data["journal"]:
         lines.append(f"  journal seq={entry['sequence']} uuid={entry['uuid']}")
     if len(lines) == 1:
-        lines.append("  (no message, ack, or journal rows)")
+        lines.append("  (no message or journal rows)")
     return "\n".join(lines)
-
-
-def ack_bit(path: Path, message: uuid.UUID, node_id: int) -> int | None:
-    data = inspect_db(path)
-    target = str(message)
-    for ack in data["acks"]:
-        if ack["uuid"] == target and ack["node_id"] == node_id:
-            return int(ack["acknowledged"])
-    return None
-
-
-def message_count(path: Path, message: uuid.UUID) -> int:
-    target = str(message)
-    return sum(1 for row in inspect_db(path)["messages"] if row["uuid"] == target)
 
 
 def journal_has(path: Path, message: uuid.UUID) -> bool:
     target = str(message)
     return any(row["uuid"] == target for row in inspect_db(path)["journal"])
-
-
-def message_hlc(path: Path, message: uuid.UUID) -> int | None:
-    target = str(message)
-    for row in inspect_db(path)["messages"]:
-        if row["uuid"] == target:
-            return int(row["hlc"])
-    return None

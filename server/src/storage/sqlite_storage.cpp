@@ -21,6 +21,8 @@ namespace cipple::storage
     using entity::EntityMessage;
     using entity::OperationType;
 
+    constexpr std::size_t kSha256Length{32};
+
     constexpr char kSchema[]{
       R"sql(
       CREATE TABLE item (
@@ -53,15 +55,6 @@ namespace cipple::storage
         )
       ) WITHOUT ROWID;
 
-      CREATE TABLE ack (
-        message_uuid BLOB NOT NULL REFERENCES message(uuid),
-        node_id INTEGER NOT NULL,
-        acknowledged INTEGER NOT NULL DEFAULT 0 CHECK (acknowledged IN (0, 1)),
-        last_update INTEGER NOT NULL,
-        last_update_server_id INTEGER NOT NULL,
-        PRIMARY KEY (message_uuid, node_id)
-      ) WITHOUT ROWID;
-
       CREATE INDEX message_history
         ON message(application_name, key, last_update, last_update_server_id, uuid)
         WHERE retained = 1;
@@ -73,16 +66,7 @@ namespace cipple::storage
         key BLOB NOT NULL
       );
       CREATE INDEX delivery_log_topic ON delivery_log(application_name, key, sequence);
-      CREATE INDEX ack_by_version
-        ON ack(node_id, last_update, last_update_server_id, message_uuid)
-        WHERE acknowledged = 0;
-    )sql"
-    };
 
-    constexpr std::size_t kSha256Length{32};
-
-    constexpr char kRaftSchema[]{
-      R"sql(
       CREATE TABLE request_result (
         uuid BLOB PRIMARY KEY CHECK (typeof(uuid) = 'blob' AND length(uuid) = 16),
         command_hash BLOB NOT NULL CHECK (typeof(command_hash) = 'blob' AND length(command_hash) = 32),
@@ -114,27 +98,6 @@ namespace cipple::storage
             AND typeof(snapshot_metadata) = 'blob' AND length(snapshot_metadata) > 0)
         )
       ) WITHOUT ROWID;
-    )sql"
-    };
-
-    constexpr char kPendingIds[]{
-      R"sql(
-      SELECT message_uuid, last_update, last_update_server_id
-      FROM ack
-      WHERE node_id = ?1 AND acknowledged = 0
-      ORDER BY last_update, last_update_server_id, message_uuid
-      LIMIT ?2
-    )sql"
-    };
-
-    constexpr char kPendingIdsAfter[]{
-      R"sql(
-      SELECT message_uuid, last_update, last_update_server_id
-      FROM ack
-      WHERE node_id = ?1 AND acknowledged = 0
-        AND (last_update, last_update_server_id, message_uuid) > (?2, ?3, ?4)
-      ORDER BY last_update, last_update_server_id, message_uuid
-      LIMIT ?5
     )sql"
     };
 
@@ -305,13 +268,6 @@ namespace cipple::storage
       statement.bind_bytes(2, key);
     }
 
-    bool message_exists(sqlite3* db, const Uuid& uuid)
-    {
-      const Statement query{db, "SELECT 1 FROM message WHERE uuid = ?1"};
-      query.bind(1, uuid);
-      return query.next();
-    }
-
     void insert_item(sqlite3* db, const EntityMessage& message)
     {
       const Statement insert{
@@ -322,106 +278,6 @@ namespace cipple::storage
       };
       bind_key(insert, message.application_name(), message.key());
       insert.execute();
-    }
-
-    void record_delivery(sqlite3* db, const EntityMessage& message)
-    {
-      const Statement insert{
-        db, R"sql(
-        INSERT INTO delivery_log(application_name, key, message_uuid) VALUES (?1, ?2, ?3)
-        ON CONFLICT(message_uuid) DO NOTHING
-      )sql"
-      };
-      bind_key(insert, message.application_name(), message.key());
-      insert.bind(3, message.uuid());
-      insert.execute();
-    }
-
-    void insert_message(sqlite3* db, const EntityMessage& message)
-    {
-      const Statement insert{
-        db, R"sql(
-        INSERT INTO message(application_name, key, uuid, last_update, last_update_server_id,
-                            operation_type, value, base_message_uuid, atomic_operation)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-      )sql"
-      };
-      bind_key(insert, message.application_name(), message.key());
-      insert.bind(3, message.uuid());
-      insert.bind(4, message.last_update());
-      insert.bind(5, message.last_update_server_id());
-      insert.bind_text(6, entity::operation_type_wire_name(message.operation_type()));
-      if (const auto* update{std::get_if<EntityMessage::Update>(&message.payload())})
-      {
-        insert.bind_bytes(7, update->value);
-      }
-      else if (const auto* delta{std::get_if<EntityMessage::IncrementalUpdate>(&message.payload())})
-      {
-        insert.bind_bytes(7, delta->value);
-        insert.bind(8, delta->base_message_uuid);
-        insert.bind_text(9, entity::atomic_operation_wire_name(delta->atomic_operation));
-      }
-      insert.execute();
-      record_delivery(db, message);
-    }
-
-    bool ensure_base(sqlite3* db, const EntityMessage& message, const Uuid& base_uuid,
-                     const EntityMessage* supplied_base)
-    {
-      const auto* supplied_update{
-        supplied_base ? std::get_if<EntityMessage::Update>(&supplied_base->payload()) : nullptr
-      };
-      if (base_uuid == message.uuid() ||
-        (supplied_base && (!supplied_update || supplied_base->uuid() != base_uuid ||
-          supplied_base->application_name() != message.application_name() ||
-          supplied_base->key() != message.key())))
-      {
-        return false;
-      }
-
-      {
-        const Statement query{
-          db, R"sql(
-          SELECT application_name, key, operation_type, last_update, last_update_server_id, retained, value
-          FROM message WHERE uuid = ?1
-        )sql"
-        };
-        query.bind(1, base_uuid);
-        if (!query.next())
-        {
-          if (!supplied_update)
-          {
-            return false;
-          }
-          insert_message(db, *supplied_base);
-          return true;
-        }
-        if (query.bytes(0) != message.application_name() || query.bytes(1) != message.key() ||
-          query.bytes(2) != entity::operation_type_wire_name(OperationType::kUpdate))
-        {
-          return false;
-        }
-        if (supplied_base && (query.integer(3) != supplied_base->last_update() ||
-          query.integer(4) != supplied_base->last_update_server_id()))
-        {
-          return false;
-        }
-        if (query.integer(5) == 1)
-        {
-          return !supplied_update || query.bytes(6) == supplied_update->value;
-        }
-      }
-
-      if (!supplied_update)
-      {
-        return false;
-      }
-      const Statement restore{db, "UPDATE message SET retained = 1, value = ?1 WHERE uuid = ?2"};
-      restore.bind_bytes(1, supplied_update->value);
-      restore.bind(2, base_uuid);
-      restore.execute();
-      record_delivery(db, *supplied_base);
-      return true;
     }
 
     std::string select_messages(const std::string_view suffix, const bool journal = false)
@@ -472,16 +328,6 @@ namespace cipple::storage
       };
     }
 
-    std::vector<EntityMessage> read_messages(const Statement& query)
-    {
-      std::vector<EntityMessage> messages;
-      while (query.next())
-      {
-        messages.push_back(read_message(query));
-      }
-      return messages;
-    }
-
     bool is_empty_database(sqlite3* db)
     {
       return !Statement{db, "SELECT 1 FROM sqlite_master LIMIT 1"}.next();
@@ -494,40 +340,15 @@ namespace cipple::storage
         SELECT uuid, application_name, key, last_update, last_update_server_id,
                operation_type, retained, value, base_message_uuid, atomic_operation
           FROM message INDEXED BY message_history WHERE retained = 1 LIMIT 0;
-        SELECT message_uuid, node_id, acknowledged, last_update, last_update_server_id
-          FROM ack INDEXED BY ack_by_version WHERE acknowledged = 0 LIMIT 0;
         SELECT sequence, message_uuid, application_name, key
           FROM delivery_log INDEXED BY delivery_log_topic LIMIT 0;
-      )sql", "check storage schema");
-    }
-
-    bool table_exists(sqlite3* db, const char* name)
-    {
-      const Statement query{db, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1"};
-      query.bind_text(1, name);
-      return query.next();
-    }
-
-    std::int64_t scalar_integer(sqlite3* db, const char* sql)
-    {
-      const Statement query{db, sql};
-      if (!query.next())
-      {
-        throw std::runtime_error{"SQLite scalar query returned no row"};
-      }
-      return query.integer(0);
-    }
-
-    void check_raft_schema(sqlite3* db)
-    {
-      execute_sql(db, R"sql(
         SELECT uuid, command_hash, accepted, log_index FROM request_result LIMIT 0;
         SELECT application_name, key, floor FROM journal_retention LIMIT 0;
         SELECT id, applied_index, journal_watermark,
                snapshot_log_index, snapshot_log_term, snapshot_file_size,
                snapshot_sha256, snapshot_metadata
           FROM raft_state LIMIT 0;
-      )sql", "check Raft storage schema");
+      )sql", "check storage schema");
     }
 
     struct RaftStateRow
@@ -768,7 +589,6 @@ namespace cipple::storage
           AND NOT EXISTS (SELECT 1 FROM delivery_log WHERE message_uuid = ?1)
       )sql"
       };
-      const Statement clear_ack{db, "DELETE FROM ack WHERE message_uuid = ?1"};
       std::unordered_set<Uuid> candidates;
       for (std::size_t i{SqliteStorage::kRaftRetainedEvents}; i < rows.size(); ++i)
       {
@@ -791,12 +611,6 @@ namespace cipple::storage
         }
         reclaim.bind(1, uuid);
         reclaim.execute();
-        if (sqlite3_changes(db) != 0)
-        {
-          clear_ack.bind(1, uuid);
-          clear_ack.execute();
-          clear_ack.reset();
-        }
         reclaim.reset();
       }
 
@@ -883,11 +697,6 @@ namespace cipple::storage
   }
 
   SqliteStorage::SqliteStorage(const std::filesystem::path& path)
-    : SqliteStorage{path, OpenOptions{}}
-  {
-  }
-
-  SqliteStorage::SqliteStorage(const std::filesystem::path& path, const OpenOptions& options)
   {
     const auto utf8_path{path.u8string()};
     sqlite3* db{nullptr};
@@ -926,36 +735,13 @@ namespace cipple::storage
       if (is_empty_database(db))
       {
         execute_sql(db, kSchema, "initialize storage schema");
+        insert_initial_raft_state(db);
       }
       else
       {
         check_schema(db);
       }
       transaction.commit();
-    }
-
-    if (options.raft)
-    {
-      _raft_mode = true;
-      if (!table_exists(db, "raft_state"))
-      {
-        const Transaction transaction{db};
-        if (!table_exists(db, "raft_state"))
-        {
-          if (scalar_integer(db, "SELECT EXISTS(SELECT 1 FROM message)") != 0)
-          {
-            throw std::runtime_error{"cannot initialize Raft state over existing configuration events"};
-          }
-          execute_sql(db, kRaftSchema, "initialize Raft storage schema");
-          insert_initial_raft_state(db);
-        }
-        check_raft_schema(db);
-        transaction.commit();
-      }
-      else
-      {
-        check_raft_schema(db);
-      }
     }
   }
 
@@ -964,123 +750,6 @@ namespace cipple::storage
   void SqliteStorage::CloseDatabase::operator()(sqlite3* db) const noexcept
   {
     sqlite3_close(db);
-  }
-
-  AppendResult SqliteStorage::append(const EntityMessage& message,
-                                     const std::span<const std::int32_t> target_node_ids,
-                                     const EntityMessage* supplied_base)
-  {
-    return append_impl(message, target_node_ids, supplied_base, false).result;
-  }
-
-  AppendOutcome SqliteStorage::append_with_outcome(const EntityMessage& message,
-                                                   const std::span<const std::int32_t> target_node_ids,
-                                                   const EntityMessage* supplied_base)
-  {
-    return append_impl(message, target_node_ids, supplied_base, true);
-  }
-
-  AppendOutcome SqliteStorage::append_impl(const EntityMessage& message,
-                                           const std::span<const std::int32_t> target_node_ids,
-                                           const EntityMessage* supplied_base, const bool check_current)
-  {
-    const std::lock_guard lock{_mutex};
-    auto* db{_db.get()};
-    const Transaction transaction{db};
-    if (message_exists(db, message.uuid()))
-    {
-      return {AppendResult::kAlreadyExists};
-    }
-
-    insert_item(db, message);
-    const auto* delta{std::get_if<EntityMessage::IncrementalUpdate>(&message.payload())};
-    if (delta && !ensure_base(db, message, delta->base_message_uuid, supplied_base))
-    {
-      return {AppendResult::kBaseUnavailable};
-    }
-    insert_message(db, message);
-    if (!target_node_ids.empty())
-    {
-      const Statement insert_ack{
-        db, R"sql(
-        INSERT INTO ack(message_uuid, node_id, last_update, last_update_server_id)
-        VALUES (?1, ?2, ?3, ?4)
-        ON CONFLICT(message_uuid, node_id) DO NOTHING
-      )sql"
-      };
-      insert_ack.bind(1, message.uuid());
-      insert_ack.bind(3, message.last_update());
-      insert_ack.bind(4, message.last_update_server_id());
-      for (const auto node_id : target_node_ids)
-      {
-        insert_ack.bind(2, node_id);
-        insert_ack.execute();
-        insert_ack.reset();
-      }
-    }
-    AppendOutcome outcome{AppendResult::kInserted};
-    if (check_current)
-    {
-      const Statement latest{
-        db, R"sql(
-        SELECT uuid FROM message
-        WHERE application_name = ?1 AND key = ?2 AND retained = 1
-        ORDER BY last_update DESC, last_update_server_id DESC, uuid DESC
-        LIMIT 1
-      )sql"
-      };
-      bind_key(latest, message.application_name(), message.key());
-      outcome.is_current = latest.next() && latest.uuid(0) == message.uuid();
-    }
-    transaction.commit();
-    return outcome;
-  }
-
-  std::vector<ItemKey> SqliteStorage::list_keys() const
-  {
-    const std::lock_guard lock{_mutex};
-    const Statement query{_db.get(), "SELECT application_name, key FROM item ORDER BY application_name, key"};
-    std::vector<ItemKey> keys;
-    while (query.next())
-    {
-      keys.push_back({std::string{query.bytes(0)}, std::string{query.bytes(1)}});
-    }
-    return keys;
-  }
-
-  std::vector<EntityMessage> SqliteStorage::history(const std::string_view application_name,
-                                                    const std::string_view key) const
-  {
-    const std::lock_guard lock{_mutex};
-    const auto sql{
-      select_messages(R"sql(
-      WHERE m.application_name = ?1 AND m.key = ?2 AND m.retained = 1
-      ORDER BY m.last_update, m.last_update_server_id, m.uuid
-    )sql")
-    };
-    const Statement query{_db.get(), sql.c_str()};
-    bind_key(query, application_name, key);
-    return read_messages(query);
-  }
-
-  std::optional<EntityMessage> SqliteStorage::latest(const std::string_view application_name,
-                                                     const std::string_view key) const
-  {
-    const std::lock_guard lock{_mutex};
-    const auto sql{
-      select_messages(R"sql(
-      WHERE m.application_name = ?1 AND m.key = ?2 AND m.retained = 1
-      ORDER BY m.last_update DESC, m.last_update_server_id DESC, m.uuid DESC
-      LIMIT 1
-    )sql")
-    };
-    const Statement query{_db.get(), sql.c_str()};
-    bind_key(query, application_name, key);
-    if (!query.next())
-    {
-      return std::nullopt;
-    }
-    return read_message(query);
   }
 
   std::expected<EntityMessage, MessageUnavailable> SqliteStorage::find_message(const Uuid& uuid) const
@@ -1098,68 +767,6 @@ namespace cipple::storage
       return std::unexpected{MessageUnavailable::kRecycled};
     }
     return read_message(query);
-  }
-
-  std::vector<PendingId> SqliteStorage::pending_ids_after(const std::int32_t node_id,
-                                                          const std::optional<PendingCursor>& after,
-                                                          const std::int64_t limit) const
-  {
-    if (limit <= 0)
-    {
-      return {};
-    }
-    const std::lock_guard lock{_mutex};
-    const char* const sql{after ? static_cast<const char*>(kPendingIdsAfter) : static_cast<const char*>(kPendingIds)};
-    const Statement query{_db.get(), sql};
-    query.bind(1, node_id);
-    if (after)
-    {
-      query.bind(2, after->last_update);
-      query.bind(3, after->last_update_server_id);
-      query.bind(4, after->uuid);
-      query.bind(5, limit);
-    }
-    else
-    {
-      query.bind(2, limit);
-    }
-    std::vector<PendingId> result;
-    while (query.next())
-    {
-      result.push_back(PendingId{query.uuid(0), query.integer(1), static_cast<std::int32_t>(query.integer(2))});
-    }
-    return result;
-  }
-
-  std::size_t SqliteStorage::mark_acked_batch(const std::int32_t node_id, const std::span<const Uuid> message_uuids)
-  {
-    if (message_uuids.empty())
-    {
-      return 0;
-    }
-    const std::lock_guard lock{_mutex};
-    auto* db{_db.get()};
-    const Transaction transaction{db};
-    const Statement update{
-      db, R"sql(
-      UPDATE ack SET acknowledged = 1
-      WHERE message_uuid = ?1 AND node_id = ?2 AND acknowledged = 0
-    )sql"
-    };
-    update.bind(2, node_id);
-    std::size_t changed{0};
-    for (const auto& message_uuid : message_uuids)
-    {
-      update.bind(1, message_uuid);
-      update.execute();
-      if (sqlite3_changes(db) != 0)
-      {
-        ++changed;
-      }
-      update.reset();
-    }
-    transaction.commit();
-    return changed;
   }
 
   std::vector<JournalEntry> SqliteStorage::journal_after(const std::string_view application_name,
@@ -1187,94 +794,9 @@ namespace cipple::storage
     return result;
   }
 
-  std::int64_t SqliteStorage::journal_sequence(const Uuid& uuid) const
-  {
-    const std::lock_guard lock{_mutex};
-    const Statement query{_db.get(), "SELECT sequence FROM delivery_log WHERE message_uuid = ?1"};
-    query.bind(1, uuid);
-    return query.next() ? query.integer(0) : 0;
-  }
-
-  std::int64_t SqliteStorage::version_watermark() const
-  {
-    const std::lock_guard lock{_mutex};
-    const Statement query{_db.get(), "SELECT COALESCE(MAX(last_update), 0) FROM message"};
-    return query.next() ? query.integer(0) : 0;
-  }
-
-  std::size_t SqliteStorage::recycle(const std::string_view application_name, const std::string_view key,
-                                     const std::size_t keep_latest)
-  {
-    if (keep_latest == 0)
-    {
-      throw std::invalid_argument{"keep_latest must be positive"};
-    }
-    const std::lock_guard lock{_mutex};
-    auto* db{_db.get()};
-    const Transaction transaction{db};
-    std::unordered_set<Uuid> protected_bases;
-    std::vector<Uuid> candidates;
-    {
-      const Statement query{
-        db, R"sql(
-        SELECT m.uuid, m.base_message_uuid,
-               EXISTS (SELECT 1 FROM ack AS a WHERE a.message_uuid = m.uuid AND a.acknowledged = 0)
-        FROM message AS m
-        WHERE m.application_name = ?1 AND m.key = ?2 AND m.retained = 1
-        ORDER BY m.last_update DESC, m.last_update_server_id DESC, m.uuid DESC
-      )sql"
-      };
-      bind_key(query, application_name, key);
-      std::size_t rank{0};
-      while (query.next())
-      {
-        const bool keep{rank < keep_latest || query.integer(2) != 0};
-        ++rank;
-        if (!keep)
-        {
-          candidates.push_back(query.uuid(0));
-        }
-        else if (!query.is_null(1))
-        {
-          // Every retained increment references a single full update.
-          protected_bases.insert(query.uuid(1));
-        }
-      }
-    }
-
-    const Statement reclaim{
-      db, R"sql(
-      UPDATE message SET retained = 0, value = NULL, base_message_uuid = NULL, atomic_operation = NULL
-      WHERE uuid = ?1
-    )sql"
-    };
-    const Statement clear_ack{db, "DELETE FROM ack WHERE message_uuid = ?1 AND acknowledged = 1"};
-    std::size_t reclaimed{0};
-    for (const auto& uuid : candidates)
-    {
-      if (protected_bases.contains(uuid))
-      {
-        continue;
-      }
-      reclaim.bind(1, uuid);
-      reclaim.execute();
-      reclaim.reset();
-      clear_ack.bind(1, uuid);
-      clear_ack.execute();
-      clear_ack.reset();
-      ++reclaimed;
-    }
-    transaction.commit();
-    return reclaimed;
-  }
-
   SqliteStorage::RaftMutationResult SqliteStorage::apply_raft_mutation(
     const EntityMessage& message, const std::span<const std::uint8_t> command_hash, const std::int64_t log_index)
   {
-    if (!_raft_mode)
-    {
-      throw std::logic_error{"Raft mutation applied to non-Raft storage"};
-    }
     if (command_hash.size() != kSha256Length)
     {
       throw std::invalid_argument{"Raft command hash must be SHA-256"};
@@ -1321,10 +843,6 @@ namespace cipple::storage
                                                              const std::string_view key,
                                                              const std::int64_t log_index)
   {
-    if (!_raft_mode)
-    {
-      throw std::logic_error{"Raft read applied to non-Raft storage"};
-    }
     const std::lock_guard lock{_mutex};
     auto* db{_db.get()};
     const Transaction transaction{db};
@@ -1372,10 +890,6 @@ namespace cipple::storage
 
   void SqliteStorage::apply_raft_progress(const std::int64_t log_index)
   {
-    if (!_raft_mode)
-    {
-      throw std::logic_error{"Raft progress applied to non-Raft storage"};
-    }
     const std::lock_guard lock{_mutex};
     auto* db{_db.get()};
     const Transaction transaction{db};
@@ -1386,20 +900,12 @@ namespace cipple::storage
 
   std::int64_t SqliteStorage::raft_applied_index() const
   {
-    if (!_raft_mode)
-    {
-      throw std::logic_error{"Raft applied index requested from non-Raft storage"};
-    }
     const std::lock_guard lock{_mutex};
     return read_raft_state(_db.get()).applied_index;
   }
 
   std::optional<SqliteStorage::RaftSnapshotInfo> SqliteStorage::raft_snapshot_info() const
   {
-    if (!_raft_mode)
-    {
-      throw std::logic_error{"Raft snapshot requested from non-Raft storage"};
-    }
     const std::lock_guard lock{_mutex};
     auto snapshot{read_raft_state(_db.get()).snapshot};
     if (snapshot.log_index == 0)
@@ -1411,10 +917,6 @@ namespace cipple::storage
 
   void SqliteStorage::record_raft_snapshot(const RaftSnapshotInfo& snapshot)
   {
-    if (!_raft_mode)
-    {
-      throw std::logic_error{"Raft snapshot recorded in non-Raft storage"};
-    }
     validate_snapshot_info(snapshot);
     const std::lock_guard lock{_mutex};
     auto* db{_db.get()};
@@ -1489,10 +991,6 @@ namespace cipple::storage
 
   void SqliteStorage::restore_raft_snapshot(const std::filesystem::path& image, const RaftSnapshotInfo& snapshot)
   {
-    if (!_raft_mode)
-    {
-      throw std::logic_error{"Raft snapshot restored into non-Raft storage"};
-    }
     validate_snapshot_info(snapshot);
     {
       const std::lock_guard lock{_mutex};
@@ -1504,7 +1002,7 @@ namespace cipple::storage
       };
       const std::unique_ptr<sqlite3, decltype(&sqlite3_close)> source_db{raw_source, sqlite3_close};
       check(raw_source, open_result, "open Raft snapshot image");
-      check_raft_schema(raw_source);
+      check_schema(raw_source);
       if (read_raft_state(raw_source).applied_index != static_cast<std::int64_t>(snapshot.log_index))
       {
         throw std::runtime_error{"Raft snapshot image applied index does not match its metadata"};
@@ -1552,10 +1050,6 @@ namespace cipple::storage
   std::int64_t SqliteStorage::journal_floor(const std::string_view application_name,
                                             const std::string_view key) const
   {
-    if (!_raft_mode)
-    {
-      return 0;
-    }
     const std::lock_guard lock{_mutex};
     const Statement query{
       _db.get(), "SELECT floor FROM journal_retention WHERE application_name = ?1 AND key = ?2"
@@ -1567,11 +1061,6 @@ namespace cipple::storage
   std::int64_t SqliteStorage::journal_watermark() const
   {
     const std::lock_guard lock{_mutex};
-    if (_raft_mode)
-    {
-      return read_raft_state(_db.get()).journal_watermark;
-    }
-    const Statement query{_db.get(), "SELECT COALESCE(MAX(sequence), 0) FROM delivery_log"};
-    return query.next() ? query.integer(0) : 0;
+    return read_raft_state(_db.get()).journal_watermark;
   }
 }

@@ -1,7 +1,6 @@
 find_package(GTest CONFIG REQUIRED)
 
 add_executable(cipple_tests
-        main.cpp
         common/buffer_reader_test.cpp
         common/buffer_writer_test.cpp
         common/message_protocol_test.cpp

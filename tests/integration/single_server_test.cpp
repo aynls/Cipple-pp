@@ -145,16 +145,13 @@ namespace
 
     const auto uuid{Uuid::generate()};
     const std::string value{"a\0b", 3};
-    const auto put{[&](auto done) { writer->put("app", "key", value, std::move(done), uuid); }};
-    ASSERT_EQ(request<bool>(put), true);
+    ASSERT_EQ(request<bool>([&](auto done) { writer->put("app", "key", value, std::move(done), uuid); }), true);
     ASSERT_TRUE(SqliteStorage{_db}.find_message(uuid));
     ASSERT_TRUE(reads(*reader, value));
     ASSERT_TRUE(run_until([&] { return events.size() == 1; }));
     EXPECT_EQ(events.front().uuid(), uuid);
     EXPECT_EQ(std::get<EntityMessage::Update>(events.front().payload()).value, value);
 
-    ASSERT_EQ(request<bool>(put), true);
-    ASSERT_EQ(SqliteStorage{_db}.history("app", "key").size(), 1);
     ASSERT_EQ(request<bool>([&](auto done) { writer->put("other", "key", "ignored", std::move(done)); }), true);
     ASSERT_TRUE(reads(*reader, value));
     EXPECT_EQ(events.size(), 1);
@@ -222,7 +219,9 @@ namespace
     EXPECT_EQ(put("original"), true);
     EXPECT_EQ(put("different"), false);
     EXPECT_TRUE(reads(*client, "original"));
-    EXPECT_EQ(SqliteStorage{_db}.history("app", "key").size(), 1);
+    const auto events{SqliteStorage{_db}.journal_after("app", "key", 0, 2)};
+    ASSERT_EQ(events.size(), 1);
+    EXPECT_EQ(events.front().message.uuid(), uuid);
   }
 
   TEST_F(SingleServerTest, RejectsAnotherServerOpeningTheSameDatabase)

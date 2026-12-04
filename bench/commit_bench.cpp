@@ -3,10 +3,12 @@
 #include <boost/asio.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <exception>
 #include <filesystem>
+#include <stdexcept>
 #include <vector>
 
 #include "entity/entity_message.hpp"
@@ -32,30 +34,39 @@ namespace
   {
     return std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
   }
+
+  void apply(cipple::storage::SqliteStorage& storage, const cipple::entity::EntityMessage& message)
+  {
+    // Each synthetic command has a fresh UUID, so its digest is never compared with a retry.
+    constexpr std::array<std::uint8_t, 32> command_hash{};
+    if (!storage.apply_raft_mutation(message, command_hash, message.last_update()).data_changed)
+    {
+      throw std::runtime_error{"commit benchmark write was not applied"};
+    }
+  }
 }
 
 namespace cipple::bench
 {
   // 事件循环停顿对比：同一 io_context 上，每次提交前 post 一个探针任务，
   // 探针的排队延迟即“commit 是否阻塞了循环”的直接度量。
-  // 对照在 I/O 线程与单独线程提交 SQLite 的开销。
+  // 对照在 I/O 线程与单独线程应用 Raft 写入的 SQLite 开销。
   int commit(std::span<const char* const> args)
   {
     const auto ops{arg_count(args, "--ops", 300)};
-    const auto db{
-      std::filesystem::temp_directory_path() /
-      ("cipple-commit-bench-" + Uuid::generate().to_string() + ".db")
-    };
-
     for (int variant{0}; variant <= 1; ++variant)
     {
+      const auto db{
+        std::filesystem::temp_directory_path() /
+        ("cipple-commit-bench-" + Uuid::generate().to_string() + ".db")
+      };
       asio::io_context io;
       std::vector<entity::EntityMessage> messages;
       messages.reserve(ops);
       for (std::size_t i{0}; i < ops; ++i)
       {
         messages.emplace_back(Uuid::generate(), "bench-app", "bench-key",
-                              1'700'000'000'000 + static_cast<std::int64_t>(i), 1,
+                              static_cast<std::int64_t>(i) + 1, 0,
                               entity::EntityMessage::Update{"v"});
       }
       std::vector<double> probes, commits;
@@ -76,7 +87,7 @@ namespace cipple::bench
           const auto posted{Clock::now()};
           asio::post(io, [&, posted] { probes.push_back(us_since(posted)); });
           const auto t0{Clock::now()};
-          storage.append(messages[op], {});
+          apply(storage, messages[op]);
           commits.push_back(us_since(t0));
           ++op;
           asio::post(io, step);
@@ -84,7 +95,7 @@ namespace cipple::bench
         asio::post(io, step);
         io.run();
       }
-      else
+      else if (ops != 0)
       {
         storage::SqliteStorage storage{db};
         asio::thread_pool writer{1};
@@ -106,7 +117,7 @@ namespace cipple::bench
             std::exception_ptr error;
             try
             {
-              storage.append(messages[i], {});
+              apply(storage, messages[i]);
             }
             catch (...)
             {
@@ -140,12 +151,13 @@ namespace cipple::bench
                   pct(probes, 0.5), pct(probes, 0.95), pct(probes, 0.99));
       std::printf("  commit latency us: p50=%8.1f p95=%8.1f p99=%8.1f\n",
                   pct(commits, 0.5), pct(commits, 0.95), pct(commits, 0.99));
+
+      std::error_code ec;
+      std::filesystem::remove(db, ec);
+      std::filesystem::remove(db.string() + "-wal", ec);
+      std::filesystem::remove(db.string() + "-shm", ec);
     }
 
-    std::error_code ec;
-    std::filesystem::remove(db, ec);
-    std::filesystem::remove(db.string() + "-wal", ec);
-    std::filesystem::remove(db.string() + "-shm", ec);
     return 0;
   }
 }

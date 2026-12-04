@@ -4,7 +4,6 @@ add_library(cipple_server_lib STATIC
         src/raft/raft_node.cpp
         src/raft/raft_persistence.cpp
         src/storage/sqlite_storage.cpp
-        src/storage/storage.cpp
         src/subscription/subscriptions.cpp
 )
 

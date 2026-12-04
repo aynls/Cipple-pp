@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 import uuid
 from pathlib import Path
 
@@ -67,29 +66,15 @@ def run_single_node(server_bin: Path, client_bin: Path, work: Path, env: dict[st
     except Exception as error:
         return [_case("single_node_server", "blocked", "单节点服务没有进入监听。", [], [str(error)])]
     try:
-        cases.append(_usage(server_bin, client_bin, env, work))
         cases.append(_cli_crud_and_increment(client_bin, port, env, work))
-        cases.append(_cli_duplicate_and_empty(client_bin, port, env, work))
+        cases.append(_cli_empty_value(client_bin, port, env, work))
         cases.append(_protocol_bytes_and_subscription(port))
         cases.append(_subscriber_ack(port))
         cases.append(_masked_increment(client_bin, port, work / "node.db", env, work))
-        cases.append(_benchmark(port))
     finally:
         server.kill()
     cases.append(_restart(server_bin, client_bin, work / "restart.db", env, work))
     return cases
-
-
-def _usage(server_bin: Path, client_bin: Path, env: dict[str, str], work: Path) -> dict:
-    server_code, _server_out, server_err, server_cmd = _cli(server_bin, [], env, work, 5)
-    client_code, _client_out, client_err, client_cmd = _cli(client_bin, [], env, work, 5)
-    return _case(
-        "cli_usage",
-        "pass",
-        "记录当前二进制在无参数时公布的用法，后续断言都以此为准。",
-        [server_cmd, client_cmd],
-        [f"server exit={server_code}", server_err.strip(), f"client exit={client_code}", client_err.strip()],
-    )
 
 
 def _cli_crud_and_increment(client_bin: Path, port: int, env: dict[str, str], work: Path) -> dict:
@@ -152,44 +137,27 @@ def _cli_crud_and_increment(client_bin: Path, port: int, env: dict[str, str], wo
     )
 
 
-def _cli_duplicate_and_empty(client_bin: Path, port: int, env: dict[str, str], work: Path) -> dict:
+def _cli_empty_value(client_bin: Path, port: int, env: dict[str, str], work: Path) -> dict:
     endpoint = _endpoint(port)
-    request_id = uuid.UUID("00000000-0000-4000-8000-000000000021")
     commands: list[str] = []
     observations: list[str] = []
 
-    def run(args: list[str]) -> tuple[int | None, str, str]:
-        code, out, err, command = _cli(client_bin, ["--timeout-ms", "8000", *args], env, work)
+    def run(*args: str) -> tuple[int | None, str, str]:
+        code, out, err, command = _cli(client_bin, ["--timeout-ms", "8000", endpoint, *args], env, work)
         commands.append(command)
         observations.append(f"exit={code} stdout={out!r} stderr={err.strip()!r}")
         return code, out, err
 
-    code, out, _err = run(["--request-id", str(request_id), endpoint, "put", "acc", "dup", "initial"])
-    if code != 0:
-        return _case("cli_idempotent_put", "fail", "第一次写入失败。", commands, observations)
-    code, _out, err = run(["--request-id", str(request_id), endpoint, "put", "acc", "dup", "conflict"])
-    if code == 0:
-        return _case("cli_idempotent_put", "fail", "同一 UUID 改了负载仍被接受。", commands, observations)
-    observations.append(f"不同负载被拒绝: {err.strip()}")
-    code, out, _err = run(["--request-id", str(request_id), endpoint, "put", "acc", "dup", "initial"])
-    if code != 0:
-        return _case("cli_idempotent_put", "fail", "相同负载的重试没有被当成已完成。", commands, observations)
-    code, out, _err = run([endpoint, "get", "acc", "dup"])
-    if out != "initial\n":
-        return _case("cli_idempotent_put", "fail", f"重试后期望 initial，实际得到 {out!r}。", commands, observations)
-    code, out, _err = run(["--request-id", str(uuid.uuid4()), endpoint, "put", "acc", "empty", ""])
-    if code != 0:
-        return _case("cli_idempotent_put", "fail", "空字符串写入失败。", commands, observations)
-    code, out, err = run([endpoint, "get", "acc", "empty"])
+    code, _, err = run("get", "acc", "empty")
+    if code != 1 or "Configuration not found" not in err:
+        return _case("cli_empty_value", "fail", "读取尚未写入的键没有报告配置不存在。", commands, observations)
+    code, out, _ = run("put", "acc", "empty", "")
+    if code != 0 or out != "OK\n":
+        return _case("cli_empty_value", "fail", "空字符串写入失败。", commands, observations)
+    code, out, _ = run("get", "acc", "empty")
     if code != 0 or out != "\n":
-        return _case("cli_idempotent_put", "fail", f"空字符串读回是 {out!r} / {err!r}。", commands, observations)
-    return _case(
-        "cli_idempotent_put",
-        "pass",
-        "同一 UUID 只有负载一致时才能重试成功。读取可以区分空字符串和缺失。",
-        commands,
-        observations,
-    )
+        return _case("cli_empty_value", "fail", "已写入的空字符串没有原样读回。", commands, observations)
+    return _case("cli_empty_value", "pass", "CLI 可以区分空字符串和缺失的配置。", commands, observations)
 
 
 def _protocol_bytes_and_subscription(port: int) -> dict:
@@ -390,32 +358,6 @@ def _masked_increment(client_bin: Path, port: int, db: Path, env: dict[str, str]
         "可见值已被删除遮蔽，但日志和重连补发都保留了那条增量，并且最终补到删除。",
         commands,
         observations,
-    )
-
-
-def _benchmark(port: int) -> dict:
-    samples: list[float] = []
-    conn = Conn("127.0.0.1", port, 5)
-    try:
-        for index in range(30):
-            started = time.perf_counter()
-            body = conn.request(put_request(uuid.uuid4(), APP, b"bench", f"v{index}".encode()))
-            if not decode_bool_response(body, PUT_RESPONSE):
-                return _case("put_rtt", "fail", f"第 {index} 次写入被拒绝。", [], [])
-            samples.append((time.perf_counter() - started) * 1000)
-    finally:
-        conn.close()
-    ordered = sorted(samples)
-    summary = (
-        f"n=30 min={ordered[0]:.3f}ms p50={ordered[len(ordered) // 2]:.3f}ms "
-        f"max={ordered[-1]:.3f}ms"
-    )
-    return _case(
-        "put_rtt",
-        "pass",
-        "单连接顺序 put 的往返时间。",
-        [],
-        [summary],
     )
 
 
