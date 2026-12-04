@@ -24,8 +24,6 @@
 #include "protocol/configuration/put_response.hpp"
 #include "protocol/subscription/subscribe_request.hpp"
 #include "protocol/subscription/subscribe_response.hpp"
-#include "protocol/replication/sync_request.hpp"
-#include "protocol/replication/sync_response.hpp"
 #include "protocol/subscription/unsubscribe_request.hpp"
 #include "protocol/subscription/unsubscribe_response.hpp"
 
@@ -39,11 +37,13 @@ namespace cipple::tcp
       return T::decode(reader);
     }
 
+    using Decoder = std::unique_ptr<message::Message> (*)(BufferReader&);
+
     constexpr std::array kDecoders{
       &decode_as<message::HeartbeatRequest>,
       &decode_as<message::HeartbeatResponse>,
-      &decode_as<message::SyncRequest>,
-      &decode_as<message::SyncResponse>,
+      Decoder{nullptr},
+      Decoder{nullptr},
       &decode_as<message::DeleteRequest>,
       &decode_as<message::DeleteResponse>,
       &decode_as<message::GetRequest>,
@@ -75,7 +75,7 @@ namespace cipple::tcp
   {
     BufferReader reader{body};
     const auto type{reader.read_u8()};
-    if (type >= kDecoders.size())
+    if (type >= kDecoders.size() || kDecoders[type] == nullptr)
     {
       throw std::invalid_argument{"decode_message: unknown message type"};
     }

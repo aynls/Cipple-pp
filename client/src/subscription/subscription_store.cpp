@@ -172,28 +172,24 @@ namespace cipple::client
       return true;
     }
 
-    void store_event(Statement& insert, const std::string_view endpoint, const message::DispatchRequest& dispatch,
+    void store_event(Statement& insert, const EntityMessage& version,
                      const std::string_view encoded, const std::optional<std::string>& value)
     {
-      const auto& version{dispatch.entity()};
       const ResetStatement reset{insert};
       insert.bind_blob(1, version.uuid().bytes());
       insert.bind_blob(2, version.application_name());
       insert.bind_blob(3, version.key());
-      insert.bind_int(4, version.last_update());
-      insert.bind_int(5, version.last_update_server_id());
-      insert.bind_text(6, entity::operation_type_wire_name(version.operation_type()));
-      insert.bind_blob(7, encoded);
+      insert.bind_int(4, version.log_index());
+      insert.bind_text(5, entity::operation_type_wire_name(version.operation_type()));
+      insert.bind_blob(6, encoded);
       if (value)
       {
-        insert.bind_blob(8, *value);
+        insert.bind_blob(7, *value);
       }
       else
       {
-        insert.bind_null(8);
+        insert.bind_null(7);
       }
-      insert.bind_text(9, endpoint);
-      insert.bind_int(10, dispatch.sequence());
       insert.step();
     }
 
@@ -240,15 +236,14 @@ namespace cipple::client
         , insert_event{
           database, R"sql(
           INSERT INTO client_event
-            (uuid, application, key, last_update, last_update_server_id, operation_type, encoded, value,
-             first_endpoint, first_sequence)
-          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);
+            (uuid, application, key, log_index, operation_type, encoded, value)
+          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);
         )sql"
         }
         , latest{
           database, R"sql(
           SELECT uuid FROM client_event WHERE application = ?1 AND key = ?2
-          ORDER BY last_update DESC, last_update_server_id DESC, uuid DESC LIMIT 1;
+          ORDER BY log_index DESC LIMIT 1;
         )sql"
         }
         , advance{
@@ -309,17 +304,14 @@ namespace cipple::client
         uuid BLOB NOT NULL CHECK (length(uuid) = 16),
         application BLOB NOT NULL,
         key BLOB NOT NULL,
-        last_update INTEGER NOT NULL,
-        last_update_server_id INTEGER NOT NULL,
+        log_index INTEGER NOT NULL,
         operation_type TEXT NOT NULL,
         encoded BLOB NOT NULL,
         value BLOB,
-        first_endpoint TEXT NOT NULL,
-        first_sequence INTEGER NOT NULL CHECK (first_sequence > 0),
         PRIMARY KEY(application, key, uuid)
       ) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS client_event_by_version
-        ON client_event(application, key, last_update DESC, last_update_server_id DESC, uuid DESC);
+        ON client_event(application, key, log_index DESC);
       CREATE TABLE IF NOT EXISTS client_cluster_cursor (
         application BLOB NOT NULL,
         key BLOB NOT NULL,
@@ -338,8 +330,7 @@ namespace cipple::client
     sqlite3_close(_database);
   }
 
-  std::int64_t SubscriptionStore::cursor(const std::string_view, const std::string_view application,
-                                         const std::string_view key) const
+  std::int64_t SubscriptionStore::cursor(const std::string_view application, const std::string_view key) const
   {
     auto& lookup{_statements->lookup_cursor};
     const ResetStatement reset{lookup};
@@ -348,7 +339,7 @@ namespace cipple::client
     return lookup.step() ? lookup.integer(0) : 0;
   }
 
-  AcceptedDelivery SubscriptionStore::accept(const std::string_view endpoint, const message::DispatchRequest& dispatch)
+  AcceptedDelivery SubscriptionStore::accept(const message::DispatchRequest& dispatch)
   {
     const auto& version{dispatch.entity()};
     if (dispatch.sequence() <= 0)
@@ -369,7 +360,7 @@ namespace cipple::client
       {
         const auto base{find_base(_statements->find_base, version)};
         value = materialize_delivery(dispatch, base);
-        store_event(_statements->insert_event, endpoint, dispatch, bytes, value);
+        store_event(_statements->insert_event, version, bytes, value);
         current = is_current(_statements->latest, version);
       }
       advance_cursor(_statements->advance, version, dispatch.sequence());

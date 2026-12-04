@@ -15,7 +15,6 @@
 #include <iostream>
 #include <memory>
 #include <optional>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -355,13 +354,6 @@ namespace
     return options;
   }
 
-  std::string endpoint_name(const tcp::endpoint& endpoint)
-  {
-    std::ostringstream name;
-    name << endpoint;
-    return name.str();
-  }
-
   int run(const Options& options)
   {
     const bool watching{options.command == Command::kSubscribe};
@@ -580,7 +572,7 @@ namespace
           if (state)
           {
             cursor = resume_override ? *resume_override
-              : state->cursor(endpoint_name(*endpoint), options.application, options.key);
+              : state->cursor(options.application, options.key);
           }
           else if (options.resume_after)
           {
@@ -648,8 +640,7 @@ namespace
                                      std::cerr << "Disconnected: " << error.message() << '\n';
                                    }
                                  },
-                                 .on_delivery = [&](const tcp::endpoint& endpoint,
-                                                    const cipple::message::DispatchRequest& dispatch)
+                                 .on_delivery = [&](const cipple::message::DispatchRequest& dispatch)
                                  {
                                    if (finished)
                                    {
@@ -665,7 +656,7 @@ namespace
                                      }
                                      const auto accepted{
                                        state
-                                         ? state->accept(endpoint_name(endpoint), dispatch)
+                                         ? state->accept(dispatch)
                                          : AcceptedDelivery{
                                            true, true,
                                            cipple::client::materialize_delivery(dispatch)

@@ -1,6 +1,6 @@
 # Cipple++ 架构
 
-Cipple++ 按 `(application, key)` 管理配置，支持全量写入、引用完整基底的增量和删除。NuRaft 负责选主与复制，SQLite 保存各节点的 Raft 日志、配置状态与订阅历史。应用继续通过原有 TCP 协议访问配置和订阅。 [改造日志](raft-migration.md)
+Cipple++ 按 `(application, key)` 管理配置，支持全量写入、引用完整基底的增量和删除。NuRaft 负责选主与复制，SQLite 保存各节点的 Raft 日志、配置状态与订阅历史。应用通过 TCP 访问配置和订阅。 [行为与协议](behavior.md)
 
 ## 静态分片
 

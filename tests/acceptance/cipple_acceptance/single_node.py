@@ -179,7 +179,7 @@ def _protocol_bytes_and_subscription(port: int) -> dict:
         )
         observations.append(f"subscribe={subscribed}")
         if not subscribed:
-            return _case("protocol_subscription", "fail", "空回调地址的会话内订阅被拒绝。", [], observations)
+            return _case("protocol_subscription", "fail", "会话内订阅被拒绝。", [], observations)
         writer.request(put_request(uuid.uuid4(), APP, b"live", b"one"))
         dispatch = decode_dispatch(reader.read_frame(3))
         observations.append(f"dispatch value={dispatch.entity.value!r} uuid={dispatch.entity.uuid}")

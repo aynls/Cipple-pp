@@ -30,7 +30,7 @@ namespace cipple::bench
 
     const entity::EntityMessage entity{
       Uuid::generate(), "bench-app", "bench-key",
-      1'700'000'000'000, 1,
+      7,
       entity::EntityMessage::Update{std::string(value_bytes, 'x')}
     };
     const message::DispatchRequest dispatch{Uuid::generate(), entity, 7};

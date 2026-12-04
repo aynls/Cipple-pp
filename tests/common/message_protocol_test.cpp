@@ -48,37 +48,39 @@ namespace
 
   TEST(MessageProtocolTest, RejectsDispatchWithoutSequence)
   {
-    const EntityMessage update{Uuid::generate(), "app", "key", 1, 1, EntityMessage::Update{"value"}};
+    const EntityMessage update{Uuid::generate(), "app", "key", 1, EntityMessage::Update{"value"}};
     auto body{message_body(MessageType::kDispatchRequest)};
     update.encode(body);
     EXPECT_THROW(decode_message(body.bytes()), std::out_of_range);
   }
 
-  TEST(MessageProtocolTest, RejectsIncrementalSyncWithoutFullBase)
+  TEST(MessageProtocolTest, RejectsIncrementalDispatchWithoutFullBase)
   {
-    auto body{message_body(MessageType::kSyncRequest)};
+    auto body{message_body(MessageType::kDispatchRequest)};
     const EntityMessage delta{
-      Uuid::generate(), "app", "key", 2, 1,
+      Uuid::generate(), "app", "key", 2,
       EntityMessage::IncrementalUpdate{Uuid::generate(), AtomicOperation::kAddEntry, "x"}
     };
     delta.encode(body);
-    body.write_i32(1);
+    body.write_i64(2);
     EXPECT_THROW(decode_message(body.bytes()), std::out_of_range);
   }
 
   TEST(MessageProtocolTest, RejectsUnknownMessageType)
   {
-    BufferWriter body;
-    body.write_u8(255);
-    EXPECT_THROW(decode_message(body.bytes()), std::invalid_argument);
+    for (const auto type : {2, 3, 255})
+    {
+      const auto body{message_body(static_cast<MessageType>(type))};
+      EXPECT_THROW(decode_message(body.bytes()), std::invalid_argument);
+    }
   }
 
   TEST(MessageProtocolTest, RelayDispatchPreservesAttemptEventAndIncrementalBase)
   {
     const auto attempt{Uuid::generate()};
-    const EntityMessage base{Uuid::generate(), "app", "key", 10, 0, EntityMessage::Update{"initial"}};
+    const EntityMessage base{Uuid::generate(), "app", "key", 10, EntityMessage::Update{"initial"}};
     const EntityMessage delta{
-      Uuid::generate(), "app", "key", 12, 0,
+      Uuid::generate(), "app", "key", 12,
       EntityMessage::IncrementalUpdate{base.uuid(), AtomicOperation::kAddEntry, "x"}
     };
     const std::vector targets{Uuid::generate(), Uuid::generate()};
@@ -107,7 +109,7 @@ namespace
 
     auto relay{message_body(MessageType::kRelayDispatch)};
     const auto target{Uuid::generate()};
-    const EntityMessage update{Uuid::generate(), "app", "key", 10, 0, EntityMessage::Update{"value"}};
+    const EntityMessage update{Uuid::generate(), "app", "key", 10, EntityMessage::Update{"value"}};
     update.encode(relay);
     relay.write_i64(10);
     relay.write_bool(false);

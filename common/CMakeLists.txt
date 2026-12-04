@@ -23,8 +23,6 @@ add_library(cipple_common STATIC
         protocol/message.cpp
         protocol/message_decoder.cpp
         protocol/message_type.cpp
-        protocol/replication/sync_request.cpp
-        protocol/replication/sync_response.cpp
         protocol/subscription/dispatch_request.cpp
         protocol/subscription/dispatch_response.cpp
         protocol/subscription/relay_messages.cpp

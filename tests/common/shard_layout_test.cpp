@@ -146,8 +146,8 @@ namespace
     const auto ordered_layout_object{ShardLayout::load(ordered.path())};
 
     const std::string expected{
-      "cipple-shard-layout/v1\n"
-      "route-hash=fnv1a64-u64be-length-prefixed/v1\n"
+      "cipple-shard-layout\n"
+      "route-hash=fnv1a64-u64be-length-prefixed\n"
       "0 1 127.0.0.1:2101 127.0.0.1:2201\n"
       "0 2 127.0.0.1:2102 127.0.0.1:2202\n"
       "0 3 127.0.0.1:2103 127.0.0.1:2203\n"

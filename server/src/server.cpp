@@ -30,7 +30,6 @@
 #include "protocol/configuration/incremental_update_request.hpp"
 #include "protocol/configuration/put_request.hpp"
 #include "protocol/heartbeat/heartbeat_response.hpp"
-#include "protocol/replication/sync_response.hpp"
 #include "protocol/subscription/dispatch_response.hpp"
 #include "protocol/subscription/relay_messages.hpp"
 #include "protocol/subscription/subscribe_request.hpp"
@@ -522,9 +521,6 @@ namespace cipple::server
           schedule_replay();
           break;
         }
-      case MessageType::kSyncRequest:
-        send(session, message::SyncResponse{message.uuid(), message::Result::kRejected});
-        break;
       case MessageType::kHeartbeatRequest:
         send(session, message::HeartbeatResponse{message.uuid(), true});
         break;

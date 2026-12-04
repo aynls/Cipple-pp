@@ -506,10 +506,7 @@ namespace cipple::client
     bool handled{false};
     if (_handlers.on_delivery)
     {
-      if (const auto endpoint{remote_endpoint()})
-      {
-        handled = _handlers.on_delivery(*endpoint, dispatch);
-      }
+      handled = _handlers.on_delivery(dispatch);
     }
     else if (_handlers.on_update)
     {

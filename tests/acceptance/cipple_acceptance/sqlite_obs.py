@@ -44,12 +44,12 @@ def inspect_db(path: Path) -> dict:
                 """
                 SELECT uuid,
                        operation_type,
-                       last_update,
+                       log_index,
                        atomic_operation,
                        value,
                        base_message_uuid
                 FROM message
-                ORDER BY last_update
+                ORDER BY log_index
                 """
             )
         ]

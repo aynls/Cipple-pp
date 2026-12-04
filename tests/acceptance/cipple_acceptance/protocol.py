@@ -15,10 +15,7 @@ MAX_FRAME = 16 * 1024 * 1024
 
 HEARTBEAT_REQUEST = 0
 HEARTBEAT_RESPONSE = 1
-SYNC_REQUEST = 2
-SYNC_RESPONSE = 3
 DELETE_REQUEST = 4
-DELETE_RESPONSE = 5
 GET_REQUEST = 6
 GET_RESPONSE = 7
 PUT_REQUEST = 8
@@ -28,7 +25,6 @@ SUBSCRIBE_RESPONSE = 11
 UNSUBSCRIBE_REQUEST = 12
 UNSUBSCRIBE_RESPONSE = 13
 INCREMENTAL_REQUEST = 14
-INCREMENTAL_RESPONSE = 15
 DISPATCH_REQUEST = 16
 DISPATCH_RESPONSE = 17
 RETRY_RESPONSE = 18
@@ -38,7 +34,6 @@ OP_UPDATE = "update"
 OP_DELETE = "delete"
 OP_INCREMENTAL = "incremental_update"
 ADD_ENTRY = "add_entry"
-REMOVE_ENTRY = "remove_entry"
 
 
 class ProtocolError(Exception):
@@ -47,10 +42,6 @@ class ProtocolError(Exception):
 
 def _u64(value: int) -> bytes:
     return struct.pack(">Q", value)
-
-
-def _i32(value: int) -> bytes:
-    return struct.pack(">i", value)
 
 
 def _i64(value: int) -> bytes:
@@ -66,30 +57,6 @@ def frame(msg_type: int, msg_id: uuid.UUID, fields: bytes = b"") -> bytes:
     if not 0 < len(body) <= MAX_FRAME:
         raise ProtocolError(f"frame length {len(body)} is outside the candidate limit")
     return struct.pack(">i", len(body)) + body
-
-
-def encode_entity(
-        msg_id: uuid.UUID,
-        op: str,
-        application: bytes,
-        key: bytes,
-        *,
-        value: bytes | None = None,
-        base: uuid.UUID | None = None,
-        atomic: str | None = None,
-        hlc: int = 0,
-        server_id: int = 0,
-) -> bytes:
-    out = msg_id.bytes + _str(op.encode("ascii")) + _str(application) + _str(key)
-    if op == OP_UPDATE:
-        out += _str(value or b"")
-    elif op == OP_INCREMENTAL:
-        if base is None or atomic is None:
-            raise ProtocolError("incremental entity requires a base and an atomic operation")
-        out += base.bytes + _str(atomic.encode("ascii")) + _str(value or b"")
-    elif op != OP_DELETE:
-        raise ProtocolError(f"unknown operation {op}")
-    return out + _i64(hlc) + _i32(server_id)
 
 
 class Reader:
@@ -138,8 +105,7 @@ class Entity:
     value: bytes | None
     base: uuid.UUID | None
     atomic: str | None
-    hlc: int
-    server_id: int
+    log_index: int
 
 
 def decode_entity(reader: Reader) -> Entity:
@@ -158,7 +124,7 @@ def decode_entity(reader: Reader) -> Entity:
         value = reader.blob()
     elif op != OP_DELETE:
         raise ProtocolError(f"unknown operation {op!r}")
-    return Entity(msg_id, op, application, key, value, base, atomic, reader.i64(), reader.i32())
+    return Entity(msg_id, op, application, key, value, base, atomic, reader.i64())
 
 
 @dataclass
@@ -218,10 +184,6 @@ def dispatch_response(msg_id: uuid.UUID, success: bool) -> bytes:
     return frame(DISPATCH_RESPONSE, msg_id, bytes([1 if success else 0]))
 
 
-def sync_request(rpc_id: uuid.UUID, entity: bytes, from_id: int) -> bytes:
-    return frame(SYNC_REQUEST, rpc_id, entity + _i32(from_id))
-
-
 def decode_dispatch(body: bytes) -> Dispatch:
     msg_type, msg_id, reader = decode_body(body)
     if msg_type != DISPATCH_REQUEST:
@@ -276,12 +238,6 @@ def decode_retry(body: bytes, request_id: uuid.UUID) -> None:
     msg_type, msg_id, reader = decode_body(body)
     if msg_type != RETRY_RESPONSE or msg_id != request_id or reader.remaining():
         raise ProtocolError(f"expected retry for {request_id}, got type {msg_type} for {msg_id}")
-
-
-def sync_result(body: bytes) -> int | None:
-    if not body or body[0] != SYNC_RESPONSE or len(body) < 18:
-        return None
-    return body[17]
 
 
 class Conn:

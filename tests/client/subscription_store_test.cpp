@@ -24,7 +24,7 @@ namespace
 
   EntityMessage update(const std::int64_t version, std::string value)
   {
-    return {Uuid::generate(), "app", "key", version, 1, EntityMessage::Update{std::move(value)}};
+    return {Uuid::generate(), "app", "key", version, EntityMessage::Update{std::move(value)}};
   }
 
   DispatchRequest delivery(const EntityMessage& entity, const std::int64_t sequence,
@@ -53,31 +53,31 @@ namespace
   TEST_F(SubscriptionStoreTest, FirstDeliveryIsNewAndCurrent)
   {
     SubscriptionStore store{_db.string()};
-    const auto accepted{store.accept("ep", delivery(update(1, "value"), 7))};
+    const auto accepted{store.accept(delivery(update(1, "value"), 7))};
     EXPECT_TRUE(accepted.first_seen);
     EXPECT_TRUE(accepted.current);
     ASSERT_TRUE(accepted.value);
     EXPECT_EQ(*accepted.value, "value");
-    EXPECT_EQ(store.cursor("ep", "app", "key"), 7);
+    EXPECT_EQ(store.cursor("app", "key"), 7);
   }
 
   TEST_F(SubscriptionStoreTest, RedeliveryOnlyAdvancesTheCursor)
   {
     SubscriptionStore store{_db.string()};
     const auto entity{update(1, "value")};
-    ASSERT_TRUE(store.accept("ep", delivery(entity, 1)).first_seen);
-    const auto replayed{store.accept("ep", delivery(entity, 2))};
+    ASSERT_TRUE(store.accept(delivery(entity, 1)).first_seen);
+    const auto replayed{store.accept(delivery(entity, 2))};
     EXPECT_FALSE(replayed.first_seen);
-    EXPECT_EQ(store.cursor("ep", "app", "key"), 2);
+    EXPECT_EQ(store.cursor("app", "key"), 2);
   }
 
   TEST_F(SubscriptionStoreTest, CachedStatementsReleaseTheWalBetweenDeliveries)
   {
     SubscriptionStore store{_db.string()};
-    ASSERT_TRUE(store.accept("ep", delivery(update(1, "first"), 1)).first_seen);
-    ASSERT_EQ(store.cursor("ep", "app", "key"), 1);
-    ASSERT_TRUE(store.accept("ep", delivery(update(2, "second"), 2)).first_seen);
-    ASSERT_EQ(store.cursor("ep", "app", "key"), 2);
+    ASSERT_TRUE(store.accept(delivery(update(1, "first"), 1)).first_seen);
+    ASSERT_EQ(store.cursor("app", "key"), 1);
+    ASSERT_TRUE(store.accept(delivery(update(2, "second"), 2)).first_seen);
+    ASSERT_EQ(store.cursor("app", "key"), 2);
 
     sqlite3* handle{nullptr};
     const auto opened{sqlite3_open_v2(_db.string().c_str(), &handle, SQLITE_OPEN_READWRITE, nullptr)};
@@ -96,41 +96,41 @@ namespace
   {
     SubscriptionStore store{_db.string()};
     const auto entity{update(1, "first")};
-    ASSERT_TRUE(store.accept("ep", delivery(entity, 1)).first_seen);
-    const EntityMessage changed{entity.uuid(), "app", "key", 2, 1, EntityMessage::Update{"different"}};
-    EXPECT_THROW(store.accept("ep", delivery(changed, 2)), std::runtime_error);
-    EXPECT_EQ(store.cursor("ep", "app", "key"), 1);
-    const auto again{store.accept("ep", delivery(entity, 3))};
+    ASSERT_TRUE(store.accept(delivery(entity, 1)).first_seen);
+    const EntityMessage changed{entity.uuid(), "app", "key", 2, EntityMessage::Update{"different"}};
+    EXPECT_THROW(store.accept(delivery(changed, 2)), std::runtime_error);
+    EXPECT_EQ(store.cursor("app", "key"), 1);
+    const auto again{store.accept(delivery(entity, 3))};
     EXPECT_FALSE(again.first_seen);
-    EXPECT_EQ(store.cursor("ep", "app", "key"), 3);
+    EXPECT_EQ(store.cursor("app", "key"), 3);
   }
 
   TEST_F(SubscriptionStoreTest, DeduplicatesEventUuidPerKey)
   {
     SubscriptionStore store{_db.string()};
     const auto original{update(1, "first")};
-    const EntityMessage other{original.uuid(), "app", "other", 1, 0, EntityMessage::Update{"second"}};
-    ASSERT_TRUE(store.accept("first shard", delivery(original, 5)).first_seen);
-    EXPECT_TRUE(store.accept("second shard", delivery(other, 2)).first_seen);
-    EXPECT_FALSE(store.accept("first shard", delivery(original, 5)).first_seen);
-    EXPECT_FALSE(store.accept("another replica", delivery(other, 2)).first_seen);
-    EXPECT_EQ(store.cursor("first shard", "app", "key"), 5);
-    EXPECT_EQ(store.cursor("second shard", "app", "other"), 2);
+    const EntityMessage other{original.uuid(), "app", "other", 1, EntityMessage::Update{"second"}};
+    ASSERT_TRUE(store.accept(delivery(original, 5)).first_seen);
+    EXPECT_TRUE(store.accept(delivery(other, 2)).first_seen);
+    EXPECT_FALSE(store.accept(delivery(original, 5)).first_seen);
+    EXPECT_FALSE(store.accept(delivery(other, 2)).first_seen);
+    EXPECT_EQ(store.cursor("app", "key"), 5);
+    EXPECT_EQ(store.cursor("app", "other"), 2);
   }
 
   TEST_F(SubscriptionStoreTest, IncrementChecksCarriedBaseAgainstStoredValue)
   {
     SubscriptionStore store{_db.string()};
     const auto base{update(1, "a-x-x-b")};
-    ASSERT_TRUE(store.accept("ep", delivery(base, 1)).first_seen);
+    ASSERT_TRUE(store.accept(delivery(base, 1)).first_seen);
     const EntityMessage delta{
-      Uuid::generate(), "app", "key", 2, 1,
+      Uuid::generate(), "app", "key", 2,
       EntityMessage::IncrementalUpdate{base.uuid(), AtomicOperation::kRemoveEntry, "-x"}
     };
-    const EntityMessage conflicting_base{base.uuid(), "app", "key", 1, 1, EntityMessage::Update{"different"}};
-    EXPECT_THROW(store.accept("ep", delivery(delta, 2, conflicting_base)), std::runtime_error);
-    EXPECT_EQ(store.cursor("ep", "app", "key"), 1);
-    const auto accepted{store.accept("ep", delivery(delta, 2, base))};
+    const EntityMessage conflicting_base{base.uuid(), "app", "key", 1, EntityMessage::Update{"different"}};
+    EXPECT_THROW(store.accept(delivery(delta, 2, conflicting_base)), std::runtime_error);
+    EXPECT_EQ(store.cursor("app", "key"), 1);
+    const auto accepted{store.accept(delivery(delta, 2, base))};
     EXPECT_TRUE(accepted.first_seen);
     ASSERT_TRUE(accepted.value);
     EXPECT_EQ(*accepted.value, "a-b");
@@ -141,10 +141,10 @@ namespace
     SubscriptionStore store{_db.string()};
     const auto base{update(1, "a-x-x-b")};
     const EntityMessage delta{
-      Uuid::generate(), "app", "key", 2, 1,
+      Uuid::generate(), "app", "key", 2,
       EntityMessage::IncrementalUpdate{base.uuid(), AtomicOperation::kRemoveEntry, "-x"}
     };
-    const auto accepted{store.accept("ep", delivery(delta, 1, base))};
+    const auto accepted{store.accept(delivery(delta, 1, base))};
     EXPECT_TRUE(accepted.first_seen);
     ASSERT_TRUE(accepted.value);
     EXPECT_EQ(*accepted.value, "a-b");
@@ -154,19 +154,19 @@ namespace
   {
     SubscriptionStore store{_db.string()};
     const EntityMessage delta{
-      Uuid::generate(), "app", "key", 2, 1,
+      Uuid::generate(), "app", "key", 2,
       EntityMessage::IncrementalUpdate{Uuid::generate(), AtomicOperation::kAddEntry, "x"}
     };
-    EXPECT_THROW(store.accept("ep", delivery(delta, 1, update(1, "other"))), std::runtime_error);
-    EXPECT_EQ(store.cursor("ep", "app", "key"), 0);
+    EXPECT_THROW(store.accept(delivery(delta, 1, update(1, "other"))), std::runtime_error);
+    EXPECT_EQ(store.cursor("app", "key"), 0);
   }
 
   TEST_F(SubscriptionStoreTest, DeleteIsCurrentAndValueless)
   {
     SubscriptionStore store{_db.string()};
-    ASSERT_TRUE(store.accept("ep", delivery(update(1, "v"), 1)).first_seen);
-    const EntityMessage deletion{Uuid::generate(), "app", "key", 2, 1, EntityMessage::Delete{}};
-    const auto accepted{store.accept("ep", delivery(deletion, 2))};
+    ASSERT_TRUE(store.accept(delivery(update(1, "v"), 1)).first_seen);
+    const EntityMessage deletion{Uuid::generate(), "app", "key", 2, EntityMessage::Delete{}};
+    const auto accepted{store.accept(delivery(deletion, 2))};
     EXPECT_TRUE(accepted.first_seen);
     EXPECT_TRUE(accepted.current);
     EXPECT_FALSE(accepted.value);
@@ -175,24 +175,23 @@ namespace
   TEST_F(SubscriptionStoreTest, OlderVersionIsStoredButNotCurrent)
   {
     SubscriptionStore store{_db.string()};
-    ASSERT_TRUE(store.accept("ep", delivery(update(2, "newer"), 1)).first_seen);
-    const auto older{store.accept("ep", delivery(update(1, "older"), 2))};
+    ASSERT_TRUE(store.accept(delivery(update(2, "newer"), 1)).first_seen);
+    const auto older{store.accept(delivery(update(1, "older"), 2))};
     EXPECT_TRUE(older.first_seen);
     EXPECT_FALSE(older.current);
   }
 
-  TEST_F(SubscriptionStoreTest, CursorIsSharedAcrossEndpointsAndScopedToApplicationAndKey)
+  TEST_F(SubscriptionStoreTest, CursorIsScopedToApplicationAndKey)
   {
     SubscriptionStore store{_db.string()};
     const auto entity{update(1, "v")};
-    ASSERT_TRUE(store.accept("ep1", delivery(entity, 5)).first_seen);
-    EXPECT_EQ(store.cursor("ep1", "app", "key"), 5);
-    EXPECT_EQ(store.cursor("ep2", "app", "key"), 5);
-    EXPECT_EQ(store.cursor("ep1", "other", "key"), 0);
-    const auto elsewhere{store.accept("ep2", delivery(entity, 9))};
+    ASSERT_TRUE(store.accept(delivery(entity, 5)).first_seen);
+    EXPECT_EQ(store.cursor("app", "key"), 5);
+    EXPECT_EQ(store.cursor("other", "key"), 0);
+    EXPECT_EQ(store.cursor("app", "other"), 0);
+    const auto elsewhere{store.accept(delivery(entity, 9))};
     EXPECT_FALSE(elsewhere.first_seen);
-    EXPECT_EQ(store.cursor("ep1", "app", "key"), 9);
-    EXPECT_EQ(store.cursor("ep2", "app", "key"), 9);
+    EXPECT_EQ(store.cursor("app", "key"), 9);
   }
 
   TEST_F(SubscriptionStoreTest, DedupAndCursorSurviveReopen)
@@ -200,18 +199,18 @@ namespace
     const auto entity{update(1, "v")};
     {
       SubscriptionStore store{_db.string()};
-      ASSERT_TRUE(store.accept("ep", delivery(entity, 4)).first_seen);
+      ASSERT_TRUE(store.accept(delivery(entity, 4)).first_seen);
     }
     SubscriptionStore reopened{_db.string()};
-    EXPECT_EQ(reopened.cursor("ep", "app", "key"), 4);
-    EXPECT_FALSE(reopened.accept("ep", delivery(entity, 5)).first_seen);
-    EXPECT_EQ(reopened.cursor("ep", "app", "key"), 5);
+    EXPECT_EQ(reopened.cursor("app", "key"), 4);
+    EXPECT_FALSE(reopened.accept(delivery(entity, 5)).first_seen);
+    EXPECT_EQ(reopened.cursor("app", "key"), 5);
   }
 
   TEST_F(SubscriptionStoreTest, NonPositiveSequenceIsRejected)
   {
     SubscriptionStore store{_db.string()};
-    EXPECT_THROW(store.accept("ep", delivery(update(1, "v"), 0)), std::runtime_error);
+    EXPECT_THROW(store.accept(delivery(update(1, "v"), 0)), std::runtime_error);
   }
 
   TEST(SubscriptionStoreCtorTest, RejectsInMemoryAndEmptyPaths)

@@ -12,7 +12,6 @@ from pathlib import Path
 from cipple_acceptance.protocol import (
     GET_RESPONSE,
     HISTORY_LOST_RESPONSE,
-    OP_UPDATE,
     PUT_RESPONSE,
     SUBSCRIBE_RESPONSE,
     Conn,
@@ -22,12 +21,9 @@ from cipple_acceptance.protocol import (
     decode_dispatch,
     decode_get,
     decode_retry,
-    encode_entity,
     get_request,
     put_request,
     subscribe_request,
-    sync_request,
-    sync_result,
 )
 from cipple_acceptance.runtime import Child, cmdline, reserve_ports
 
@@ -155,7 +151,7 @@ def failover(cluster: Cluster) -> None:
         cluster.stop(spare)
         probe = uuid.uuid4()
         decode_retry(cluster.request(first_follower, get_request(probe, APP, b"switch")), probe)
-        assert cluster.cli(first_follower, "put", "quorum-v1", request_id=initial)[:2] == (0, "OK\n")
+        assert cluster.cli(first_follower, "put", "quorum-before-election", request_id=initial)[:2] == (0, "OK\n")
         # The stopped node missed this write entirely. The surviving member must have it durably.
         cluster.stop(first)
         cluster.start(spare)
@@ -163,14 +159,14 @@ def failover(cluster: Cluster) -> None:
         assert second != first
         cluster.observations.append(f"leader {first + 1} terminated, elected {second + 1}")
 
-        assert cluster.cli(second, "get")[:2] == (0, "quorum-v1\n")
-        assert watcher.wait_for("quorum-v1", 10, "stdout"), watcher.text()
-        assert cluster.cli(second, "put", "quorum-v1", request_id=initial)[:2] == (0, "OK\n")
+        assert cluster.cli(second, "get")[:2] == (0, "quorum-before-election\n")
+        assert watcher.wait_for("quorum-before-election", 10, "stdout"), watcher.text()
+        assert cluster.cli(second, "put", "quorum-before-election", request_id=initial)[:2] == (0, "OK\n")
         assert cluster.cli(second, "put", "conflict", request_id=initial)[0] != 0
-        assert cluster.cli(second, "get")[:2] == (0, "quorum-v1\n")
-        assert cluster.cli(second, "put", "quorum-v2")[:2] == (0, "OK\n")
-        assert watcher.wait_for("quorum-v2", 10, "stdout"), watcher.text()
-        assert watcher.text("stdout").splitlines().count("quorum-v1") == 1, watcher.text()
+        assert cluster.cli(second, "get")[:2] == (0, "quorum-before-election\n")
+        assert cluster.cli(second, "put", "quorum-after-election")[:2] == (0, "OK\n")
+        assert watcher.wait_for("quorum-after-election", 10, "stdout"), watcher.text()
+        assert watcher.text("stdout").splitlines().count("quorum-before-election") == 1, watcher.text()
         assert watcher.text("stdout").splitlines().count("before-failover") == 1, watcher.text()
 
         # Keep the elected leader's application socket reachable after losing the majority.
@@ -182,14 +178,9 @@ def failover(cluster: Cluster) -> None:
         decode_retry(cluster.request(second, get_request(probe, APP, b"switch")), probe)
         assert cluster.event(second, isolated) is None, "minority entry reached the state machine"
 
-        legacy_id = uuid.uuid4()
-        encoded = encode_entity(legacy_id, OP_UPDATE, APP, b"old-sync", value=b"minority", server_id=first + 1)
-        assert sync_result(cluster.request(second, sync_request(uuid.uuid4(), encoded, first + 1))) == 2
-        assert cluster.event(second, legacy_id) is None, "legacy SyncRequest bypassed consensus"
-
         cluster.start(first)
         cluster.start(last_follower)
-        assert cluster.cli(cluster.leader(), "get")[:2] == (0, "quorum-v2\n")
+        assert cluster.cli(cluster.leader(), "get")[:2] == (0, "quorum-after-election\n")
     finally:
         watcher.kill()
         cluster.observations.append(watcher.text())

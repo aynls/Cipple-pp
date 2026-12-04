@@ -69,11 +69,9 @@ def parse_entity(buf: bytes, pos: int):
         pass
     else:
         raise ValueError("unknown op " + op)
-    (last,) = struct.unpack_from(">q", buf, pos)
+    (log_index,) = struct.unpack_from(">q", buf, pos)
     pos += 8
-    (sid,) = struct.unpack_from(">i", buf, pos)
-    pos += 4
-    return {"uuid": euuid, "op": op, "app": app, "key": key, "value": val}, pos
+    return {"uuid": euuid, "op": op, "app": app, "key": key, "value": val, "log_index": log_index}, pos
 
 
 def parse_dispatch(body: bytes):

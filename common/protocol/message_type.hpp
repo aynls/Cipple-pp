@@ -8,8 +8,6 @@ namespace cipple::message
   {
     kHeartbeatRequest = 0,
     kHeartbeatResponse = 1,
-    kSyncRequest = 2,
-    kSyncResponse = 3,
     kDeleteRequest = 4,
     kDeleteResponse = 5,
     kGetRequest = 6,

@@ -548,7 +548,7 @@ namespace cipple::raft
     if (const auto* request{dynamic_cast<const message::PutRequest*>(decoded.get())})
     {
       const entity::EntityMessage version{
-        request->uuid(), request->application_name(), request->key(), sqlite_index, 0,
+        request->uuid(), request->application_name(), request->key(), sqlite_index,
         entity::EntityMessage::Update{request->value()}
       };
       const auto applied{_writer->apply_raft_mutation(version, command_hash, sqlite_index)};
@@ -558,7 +558,7 @@ namespace cipple::raft
     else if (const auto* request{dynamic_cast<const message::DeleteRequest*>(decoded.get())})
     {
       const entity::EntityMessage version{
-        request->uuid(), request->application_name(), request->key(), sqlite_index, 0,
+        request->uuid(), request->application_name(), request->key(), sqlite_index,
         entity::EntityMessage::Delete{}
       };
       const auto applied{_writer->apply_raft_mutation(version, command_hash, sqlite_index)};
@@ -568,7 +568,7 @@ namespace cipple::raft
     else if (const auto* request{dynamic_cast<const message::IncrementalUpdateRequest*>(decoded.get())})
     {
       const entity::EntityMessage version{
-        request->uuid(), request->application_name(), request->key(), sqlite_index, 0,
+        request->uuid(), request->application_name(), request->key(), sqlite_index,
         entity::EntityMessage::IncrementalUpdate{
           request->base_message_uuid(), request->atomic_operation(), request->value()
         }

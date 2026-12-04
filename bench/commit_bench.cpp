@@ -39,7 +39,7 @@ namespace
   {
     // Each synthetic command has a fresh UUID, so its digest is never compared with a retry.
     constexpr std::array<std::uint8_t, 32> command_hash{};
-    if (!storage.apply_raft_mutation(message, command_hash, message.last_update()).data_changed)
+    if (!storage.apply_raft_mutation(message, command_hash, message.log_index()).data_changed)
     {
       throw std::runtime_error{"commit benchmark write was not applied"};
     }
@@ -66,7 +66,7 @@ namespace cipple::bench
       for (std::size_t i{0}; i < ops; ++i)
       {
         messages.emplace_back(Uuid::generate(), "bench-app", "bench-key",
-                              static_cast<std::int64_t>(i) + 1, 0,
+                              static_cast<std::int64_t>(i) + 1,
                               entity::EntityMessage::Update{"v"});
       }
       std::vector<double> probes, commits;

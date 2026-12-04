@@ -21,13 +21,13 @@ namespace
 
   EntityMessage update(const std::int64_t index)
   {
-    return {Uuid::generate(), "app", "key", index, 0, EntityMessage::Update{"base"}};
+    return {Uuid::generate(), "app", "key", index, EntityMessage::Update{"base"}};
   }
 
   EntityMessage increment(const Uuid& base, const std::int64_t index)
   {
     return {
-      Uuid::generate(), "app", "key", index, 0,
+      Uuid::generate(), "app", "key", index,
       EntityMessage::IncrementalUpdate{base, AtomicOperation::kAddEntry, "+delta"}
     };
   }
@@ -123,8 +123,8 @@ namespace
   TEST_F(SqliteStorageTest, RejectsIncrementsWithoutARetainedFullBaseForTheSameKey)
   {
     SqliteStorage storage{_path};
-    const EntityMessage other{Uuid::generate(), "app", "other", 1, 0, EntityMessage::Update{"other"}};
-    const EntityMessage deletion{Uuid::generate(), "app", "key", 2, 0, EntityMessage::Delete{}};
+    const EntityMessage other{Uuid::generate(), "app", "other", 1, EntityMessage::Update{"other"}};
+    const EntityMessage deletion{Uuid::generate(), "app", "key", 2, EntityMessage::Delete{}};
     ASSERT_TRUE(storage.apply_raft_mutation(other, kCommandHash, 1).data_changed);
     ASSERT_TRUE(storage.apply_raft_mutation(deletion, kCommandHash, 2).data_changed);
 

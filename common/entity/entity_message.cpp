@@ -9,13 +9,11 @@
 namespace cipple::entity
 {
   EntityMessage::EntityMessage(const Uuid uuid, std::string application_name, std::string key,
-                               const std::int64_t last_update, const std::int32_t last_update_server_id,
-                               Payload payload)
+                               const std::int64_t log_index, Payload payload)
     : _uuid{uuid}
       , _application_name{std::move(application_name)}
       , _key{std::move(key)}
-      , _last_update{last_update}
-      , _last_update_server_id{last_update_server_id}
+      , _log_index{log_index}
       , _payload{std::move(payload)}
   {
   }
@@ -35,14 +33,9 @@ namespace cipple::entity
     return _key;
   }
 
-  std::int64_t EntityMessage::last_update() const noexcept
+  std::int64_t EntityMessage::log_index() const noexcept
   {
-    return _last_update;
-  }
-
-  std::int32_t EntityMessage::last_update_server_id() const noexcept
-  {
-    return _last_update_server_id;
+    return _log_index;
   }
 
   OperationType EntityMessage::operation_type() const noexcept
@@ -85,8 +78,7 @@ namespace cipple::entity
     case OperationType::kDelete:
       break;
     }
-    writer.write_i64(_last_update);
-    writer.write_i32(_last_update_server_id);
+    writer.write_i64(_log_index);
   }
 
   EntityMessage EntityMessage::decode(tcp::BufferReader& reader)
@@ -122,11 +114,10 @@ namespace cipple::entity
       break;
     }
 
-    const auto last_update{reader.read_i64()};
-    const auto last_update_server_id{reader.read_i32()};
+    const auto log_index{reader.read_i64()};
     return EntityMessage{
       uuid, std::move(application_name), std::move(key),
-      last_update, last_update_server_id, std::move(payload)
+      log_index, std::move(payload)
     };
   }
 }

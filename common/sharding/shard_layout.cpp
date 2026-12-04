@@ -126,8 +126,8 @@ namespace cipple::sharding
 
     std::string make_identity(const std::vector<Shard>& shards)
     {
-      std::string identity{"cipple-shard-layout/v1\n"};
-      identity += "route-hash=fnv1a64-u64be-length-prefixed/v1\n";
+      std::string identity{"cipple-shard-layout\n"};
+      identity += "route-hash=fnv1a64-u64be-length-prefixed\n";
       for (const auto& shard : shards)
       {
         for (const auto& member : shard.members)

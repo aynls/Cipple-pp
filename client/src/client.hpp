@@ -59,7 +59,7 @@ namespace cipple::client
     std::function<void(const entity::EntityMessage&)> on_update;
     // When set, handles the delivery in place of on_update. Return true only
     // after accepting the update, so the session can send a successful receipt.
-    std::function<bool(const boost::asio::ip::tcp::endpoint &, const message::DispatchRequest &)> on_delivery{};
+    std::function<bool(const message::DispatchRequest&)> on_delivery{};
   };
 
   struct ClientOptions
