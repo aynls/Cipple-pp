@@ -66,8 +66,9 @@ namespace cipple::message
     {
       throw std::out_of_range{"GetResponse::decode: negative items count"};
     }
-    // The shortest entity is a deletion with empty application/key strings.
-    constexpr std::size_t kMinItemSize{16 + (8 + 6) + 8 + 8 + 8 + 4};
+    // The shortest entity is a deletion with empty application/key strings:
+    // 16-byte UUID + "delete" string + application string + key string + log_index.
+    constexpr std::size_t kMinItemSize{16 + (8 + 6) + 8 + 8 + 8};
     if (static_cast<std::size_t>(count) > reader.remaining() / kMinItemSize)
     {
       throw std::out_of_range{"GetResponse::decode: items count exceeds remaining data"};
