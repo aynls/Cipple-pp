@@ -19,7 +19,7 @@ namespace cipple::tcp
     std::int32_t read_i32();
     std::int64_t read_i64();
     bool read_bool(); // 单字节，1 为 true
-    std::string read_string(); // u64 长度前缀 + UTF-8 字节
+    std::string read_string(); // u64 长度前缀 + 原始字节，不校验编码
     std::span<const std::uint8_t> read_bytes(std::size_t n); // 裸字节，零拷贝
 
     // 定长裸字节，如 uuid 的 16 字节；返回定长 extent 供 from_bytes 直接用
