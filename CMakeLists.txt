@@ -29,6 +29,10 @@ add_subdirectory(tests)
 add_subdirectory(bench)
 
 if (MSVC)
+    # Keep arguments and filenames in UTF-8 even on localized Windows systems.
+    foreach (program IN ITEMS cipple_server cipple_client cipple_bench)
+        target_sources(${program} PRIVATE cmake/utf8.manifest)
+    endforeach ()
     foreach (target IN ITEMS
             cipple_common
             cipple_server_lib
@@ -39,5 +43,6 @@ if (MSVC)
             cipple_bench
     )
         target_compile_options(${target} PRIVATE /utf-8)
+        target_compile_definitions(${target} PRIVATE _WIN32_WINNT=0x0A00)
     endforeach ()
 endif ()

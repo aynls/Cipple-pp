@@ -97,6 +97,7 @@ def run_single_node(server_bin: Path, client_bin: Path, work: Path, env: dict[st
     finally:
         server.kill()
     cases.append(_cli_options(server_bin, client_bin, env, work))
+    cases.append(_cli_unicode(server_bin, client_bin, env, work))
     cases.append(_connection_limits(server_bin, client_bin, env, work))
     cases.append(_wal_pressure(server_bin, env, work))
     cases.append(_database_pair(server_bin, env, work))
@@ -124,6 +125,31 @@ def _cli_options(server_bin: Path, client_bin: Path, env: dict[str, str], work: 
     except (AssertionError, OSError):
         return _case("cli_options", "fail", traceback.format_exc(), commands, observations)
     return _case("cli_options", "pass", "帮助命令成功，非法限额和超时在启动前被拒绝。", commands, observations)
+
+
+def _cli_unicode(server_bin: Path, client_bin: Path, env: dict[str, str], work: Path) -> dict:
+    commands = []
+    try:
+        db = work / "带空格的路径 🚅" / "配置.db"
+        app, key, value = "示例", "模式→区域", "上海 λ 🚅"
+        child, port = _start_server(server_bin, db, env, work)
+        try:
+            code, out, error, command = _cli(client_bin, [str(port), "put", app, key, value], env, work)
+            commands.append(command)
+            assert code == 0 and db.is_file(), (out, error)
+            with closing(Conn("127.0.0.1", port)) as conn:
+                state = decode_get(conn.request(get_request(uuid.uuid4(), app.encode(), key.encode())))
+                assert state.value == value.encode(), state
+                reply = conn.request(put_request(write_id(), app.encode(), key.encode(), "重建 🦦".encode()))
+                assert decode_write(reply, PUT_RESPONSE).status == 1
+            code, out, error, command = _cli(client_bin, [str(port), "get", app, key], env, work)
+            commands.append(command)
+            assert code == 0 and out == "重建 🦦\n", (out, error)
+        finally:
+            child.kill()
+    except (AssertionError, EOFError, OSError, ProtocolError, RuntimeError):
+        return _case("cli_unicode", "fail", traceback.format_exc(), commands, [])
+    return _case("cli_unicode", "pass", "非 ASCII 数据库路径可用，命令行和协议按 UTF-8 交换键和值。", commands, [])
 
 
 def _database_pair(server_bin: Path, env: dict[str, str], work: Path) -> dict:
