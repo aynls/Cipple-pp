@@ -141,16 +141,12 @@ namespace cipple::raft
           {
             const auto& request{*static_cast<const nuraft::snapshot_sync_req*>(event->ctx)};
             const auto& snapshot{request.get_snapshot()};
-            if (!state_machine->accepts_snapshot_object(snapshot, request.get_offset()))
+            if (!snapshot.get_last_config() || !state_machine->begin_snapshot_object(snapshot, request.get_offset()))
             {
               return nuraft::cb_func::ReturnCode::ReturnNull;
             }
             if (request.is_done())
             {
-              if (!snapshot.get_last_config())
-              {
-                return nuraft::cb_func::ReturnCode::ReturnNull;
-              }
               state_mgr->check_config(*snapshot.get_last_config());
               log_store->expect_snapshot(snapshot.get_last_log_idx(), snapshot.get_last_log_term());
             }

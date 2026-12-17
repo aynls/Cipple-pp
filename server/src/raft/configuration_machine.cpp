@@ -36,6 +36,8 @@ namespace cipple::raft
 {
   namespace
   {
+    // Allow more time than NuRaft's 2.5 s default sender context timeout.
+    constexpr auto kReceiveIdleTimeout{std::chrono::seconds{5}};
     constexpr std::size_t kSnapshotChunkSize{256u << 10};
     constexpr std::size_t kMaximumSnapshotMetadata{1u << 20};
     constexpr std::array<std::uint8_t, 8> kSnapshotMagic{'C', 'I', 'P', 'P', 'S', 'N', 'P', '1'};
@@ -307,6 +309,7 @@ namespace cipple::raft
     nuraft::ptr<nuraft::snapshot> snapshot;
     std::unique_ptr<FileHandle> output;
     std::uint64_t next_object{1};
+    std::chrono::steady_clock::time_point expires_at;
     bool complete{false};
   };
 
@@ -448,18 +451,46 @@ namespace cipple::raft
     }
   }
 
-  bool ConfigurationMachine::accepts_snapshot_object(const nuraft::snapshot& snapshot,
-                                                     const nuraft::ulong object) const noexcept
+  bool ConfigurationMachine::begin_snapshot_object(const nuraft::snapshot& snapshot,
+                                                   const nuraft::ulong object) noexcept
   {
     const std::lock_guard lock{_snapshot_mutex};
     if (_failed.load() || (_incoming && _incoming->complete))
     {
       return false;
     }
-    return object == 0 ||
-           (_incoming && object <= _incoming->next_object &&
-            _incoming->snapshot->get_last_log_idx() == snapshot.get_last_log_idx() &&
-            _incoming->snapshot->get_last_log_term() == snapshot.get_last_log_term());
+    if (object == 0)
+    {
+      return true;
+    }
+    if (!_incoming || object > _incoming->next_object ||
+        _incoming->snapshot->get_last_log_idx() != snapshot.get_last_log_idx() ||
+        _incoming->snapshot->get_last_log_term() != snapshot.get_last_log_term())
+    {
+      return false;
+    }
+    // NuRaft calls save_logical_snp_obj after the admission callback. Do not
+    // expire the preceding chunks between those two calls.
+    _incoming->expires_at = std::chrono::steady_clock::time_point::max();
+    return true;
+  }
+
+  void ConfigurationMachine::expire_partial_snapshot(const std::chrono::steady_clock::time_point now) noexcept
+  {
+    // The Asio timer should never wait for disk I/O in a Raft callback.
+    const std::unique_lock lock{_snapshot_mutex, std::try_to_lock};
+    if (!lock || !_incoming || _incoming->complete || now < _incoming->expires_at)
+    {
+      return;
+    }
+    try
+    {
+      discard_incoming();
+    }
+    catch (const std::exception& error)
+    {
+      std::cerr << "Removing partial snapshot failed: " << error.what() << '\n';
+    }
   }
 
   void ConfigurationMachine::save_logical_snp_obj(nuraft::snapshot& s, nuraft::ulong& obj_id,
@@ -486,6 +517,7 @@ namespace cipple::raft
         incoming->snapshot = deserialize_snapshot_metadata(incoming->header.metadata);
         discard_incoming();
         incoming->output = std::make_unique<FileHandle>(pending_snapshot_path(_database), true);
+        incoming->expires_at = std::chrono::steady_clock::now() + kReceiveIdleTimeout;
         _incoming = std::move(incoming);
         obj_id = 1;
         return;
@@ -524,6 +556,10 @@ namespace cipple::raft
         // the application DB and its embedded checkpoint are both durable.
         write_file_durable(pending_snapshot_done_path(_database), encode_snapshot_header(incoming.header));
         incoming.complete = true;
+      }
+      else
+      {
+        incoming.expires_at = std::chrono::steady_clock::now() + kReceiveIdleTimeout;
       }
       obj_id = incoming.next_object;
     }

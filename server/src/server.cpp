@@ -50,7 +50,7 @@ namespace cipple::server
     namespace asio = boost::asio;
     using message::MessageType;
 
-    constexpr auto kDeliveryCheckInterval{std::chrono::milliseconds{250}};
+    constexpr auto kDeadlineCheckInterval{std::chrono::milliseconds{250}};
     // A GET reply can be as large as a frame. Limit results pending I/O after commit.
     constexpr std::size_t kMaxPendingReads{4};
 
@@ -263,14 +263,14 @@ namespace cipple::server
     server->_subscriptions = std::make_unique<Subscriptions>(server->_machine->reader(), recovery);
     server->_raft = std::make_unique<raft::RaftNode>(options, server->_machine);
     server->accept_next();
-    server->check_delivery_deadlines();
+    server->check_deadlines();
     return server;
   }
 
   Server::Server(asio::io_context& context, const asio::ip::tcp::endpoint& endpoint)
     : _context{context}
       , _acceptor{context, endpoint, false}
-      , _delivery_timer{context}
+      , _deadline_timer{context}
       , _recovery_timer{context}
       , _local_endpoint{_acceptor.local_endpoint()}
   {
@@ -292,7 +292,7 @@ namespace cipple::server
     _acceptor.close(ignored);
     try
     {
-      _delivery_timer.cancel();
+      _deadline_timer.cancel();
       _recovery_timer.cancel();
     }
     catch (const boost::system::system_error&)
@@ -483,16 +483,17 @@ namespace cipple::server
     }
   }
 
-  void Server::check_delivery_deadlines()
+  void Server::check_deadlines()
   {
-    _delivery_timer.expires_after(kDeliveryCheckInterval);
-    _delivery_timer.async_wait([weak{weak_from_this()}](const boost::system::error_code error)
+    _deadline_timer.expires_after(kDeadlineCheckInterval);
+    _deadline_timer.async_wait([weak{weak_from_this()}](const boost::system::error_code error)
     {
       if (const auto self{weak.lock()}; self && !error && self->_acceptor.is_open())
       {
+        self->_machine->expire_partial_snapshot(std::chrono::steady_clock::now());
         self->_subscriptions->expire();
         self->schedule_dispatch();
-        self->check_delivery_deadlines();
+        self->check_deadlines();
       }
     });
   }

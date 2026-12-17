@@ -75,7 +75,7 @@ namespace cipple::server
     void submit(tcp::Session& session, const message::Message& command);
     void schedule_dispatch() noexcept;
     void schedule_recovery() noexcept;
-    void check_delivery_deadlines();
+    void check_deadlines();
 
     boost::asio::io_context& _context;
     std::unique_ptr<DatabaseLock> _database_lock;
@@ -84,7 +84,7 @@ namespace cipple::server
     std::unique_ptr<Subscriptions> _subscriptions;
     std::unique_ptr<raft::RaftNode> _raft;
     boost::asio::ip::tcp::acceptor _acceptor;
-    boost::asio::steady_timer _delivery_timer;
+    boost::asio::steady_timer _deadline_timer;
     boost::asio::steady_timer _recovery_timer;
     boost::asio::ip::tcp::endpoint _local_endpoint;
     std::uint64_t _next_connection_id{0};

@@ -134,7 +134,7 @@ namespace
       for (nuraft::ulong i{0}; i < count; ++i)
       {
         auto next{i};
-        ASSERT_TRUE(follower.accepts_snapshot_object(*_snapshot, i));
+        ASSERT_TRUE(follower.begin_snapshot_object(*_snapshot, i));
         follower.save_logical_snp_obj(*_snapshot, next, *_objects[i], i == 0, i + 1 == _objects.size());
         ASSERT_EQ(next, i + 1);
       }
@@ -172,10 +172,34 @@ namespace
     ConfigurationMachine follower{_db, [&](const auto& key) { woke_all = !key; }};
     ASSERT_NO_FATAL_FAILURE(receive(follower, _objects.size()));
     ASSERT_TRUE(std::filesystem::exists(_done));
-    EXPECT_FALSE(follower.accepts_snapshot_object(*_snapshot, 0));
+    follower.expire_partial_snapshot(std::chrono::steady_clock::now() + 1h);
+    EXPECT_FALSE(follower.begin_snapshot_object(*_snapshot, 0));
     EXPECT_FALSE(woke_all);
     ASSERT_TRUE(follower.apply_snapshot(*_snapshot));
     EXPECT_TRUE(woke_all);
+    check_installed(follower);
+  }
+
+  TEST_F(ConfigurationMachineTest, ExpiresOnlyIdlePartialTransfersAndAllowsAFreshHeader)
+  {
+    ASSERT_NO_FATAL_FAILURE(export_image());
+    ConfigurationMachine follower{_db, {}};
+    ASSERT_NO_FATAL_FAILURE(receive(follower, 2));
+    follower.expire_partial_snapshot(std::chrono::steady_clock::now());
+    ASSERT_TRUE(std::filesystem::exists(_pending));
+    ASSERT_TRUE(follower.begin_snapshot_object(*_snapshot, 2));
+    follower.expire_partial_snapshot(std::chrono::steady_clock::now() + 1h);
+    ASSERT_TRUE(std::filesystem::exists(_pending));
+    nuraft::ulong next{2};
+    follower.save_logical_snp_obj(*_snapshot, next, *_objects[2], false, false);
+    ASSERT_EQ(next, 3);
+
+    follower.expire_partial_snapshot(std::chrono::steady_clock::now() + 1h);
+    EXPECT_FALSE(std::filesystem::exists(_pending));
+    EXPECT_FALSE(follower.begin_snapshot_object(*_snapshot, 3));
+    EXPECT_EQ(follower.last_commit_index(), 0);
+    ASSERT_NO_FATAL_FAILURE(receive(follower, _objects.size()));
+    ASSERT_TRUE(follower.apply_snapshot(*_snapshot));
     check_installed(follower);
   }
 
@@ -186,9 +210,7 @@ namespace
       ConfigurationMachine follower{_db, {}};
       put(follower, 1, "original");
       ASSERT_NO_FATAL_FAILURE(receive(follower, 2));
-      EXPECT_TRUE(follower.accepts_snapshot_object(*_snapshot, 1));
-      EXPECT_TRUE(follower.accepts_snapshot_object(*_snapshot, 2));
-      EXPECT_FALSE(follower.accepts_snapshot_object(*_snapshot, 3));
+      EXPECT_FALSE(follower.begin_snapshot_object(*_snapshot, 3));
       ASSERT_TRUE(std::filesystem::exists(_pending));
       ASSERT_FALSE(std::filesystem::exists(_done));
     }
@@ -201,7 +223,7 @@ namespace
     EXPECT_FALSE(std::filesystem::exists(_directory / "follower.db.snapshot.pending.done.tmp"));
     // A stale continuation must be declined before it can enter NuRaft's
     // fatal installation error path. Restarting at zero still succeeds.
-    EXPECT_FALSE(reopened.accepts_snapshot_object(*_snapshot, 2));
+    EXPECT_FALSE(reopened.begin_snapshot_object(*_snapshot, 2));
     ASSERT_NO_FATAL_FAILURE(receive(reopened, _objects.size()));
     ASSERT_TRUE(reopened.apply_snapshot(*_snapshot));
     check_installed(reopened);

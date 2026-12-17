@@ -3,6 +3,7 @@
 #include <libnuraft/state_machine.hxx>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -43,7 +44,8 @@ namespace cipple::raft
     void serve_snapshot_requests(std::stop_token stop, const std::function<void()>& refresh);
     // NuRaft can resume at a nonzero offset after this process has restarted.
     // Declining that RPC makes the sender reopen the transfer at object zero.
-    bool accepts_snapshot_object(const nuraft::snapshot& snapshot, nuraft::ulong object) const noexcept;
+    bool begin_snapshot_object(const nuraft::snapshot& snapshot, nuraft::ulong object) noexcept;
+    void expire_partial_snapshot(std::chrono::steady_clock::time_point now) noexcept;
 
     nuraft::ptr<nuraft::buffer> commit(nuraft::ulong log_idx, nuraft::buffer& data) override;
     nuraft::ptr<nuraft::buffer> pre_commit(nuraft::ulong log_idx, nuraft::buffer& data) override;
@@ -80,7 +82,7 @@ namespace cipple::raft
     std::unique_ptr<storage::SqliteStorage> _reader;
 
     std::mutex _apply_mutex;
-    mutable std::mutex _snapshot_mutex;
+    std::mutex _snapshot_mutex;
     nuraft::ptr<nuraft::snapshot> _checkpoint;
     std::unique_ptr<SnapshotExporter> _exporter;
     std::unique_ptr<IncomingSnapshot> _incoming;
