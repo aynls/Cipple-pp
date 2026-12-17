@@ -121,7 +121,7 @@ int main(const int argc, char** argv)
               << "Either form accepts [--relay-bytes-per-second <bytes>] [--relay-burst-bytes <bytes>]\n"
               << "       [--max-connections <count>] [--max-subscriptions-per-connection <count>]\n"
               << "       [--max-subscriptions <count>] [--max-subscription-key-bytes <bytes>]\n"
-              << "       [--idle-timeout-ms <ms>]\n";
+              << "       [--max-buffer-bytes <bytes>] [--idle-timeout-ms <ms>]\n";
     return 2;
   }
 
@@ -184,6 +184,10 @@ int main(const int argc, char** argv)
       else if (flag == "--max-connections")
       {
         limits.max_connections = parse_integer<std::size_t>(value, "connection limit");
+      }
+      else if (flag == "--max-buffer-bytes")
+      {
+        limits.max_buffer_bytes = parse_integer<std::size_t>(value, "shared buffer byte limit");
       }
       else if (flag == "--max-subscriptions-per-connection")
       {

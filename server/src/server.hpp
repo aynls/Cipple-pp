@@ -24,6 +24,7 @@ namespace cipple::raft
 
 namespace cipple::tcp
 {
+  class BufferBudget;
   class Session;
 }
 
@@ -83,6 +84,7 @@ namespace cipple::server
     std::unique_ptr<DatabaseLock> _database_lock;
     std::optional<ShardOwnership> _shard;
     std::shared_ptr<raft::ConfigurationMachine> _machine;
+    std::shared_ptr<tcp::BufferBudget> _buffer_budget;
     std::unique_ptr<Subscriptions> _subscriptions;
     std::unique_ptr<raft::RaftNode> _raft;
     boost::asio::ip::tcp::acceptor _acceptor;

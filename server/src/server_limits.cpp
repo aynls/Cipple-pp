@@ -21,5 +21,9 @@ namespace cipple::server
     {
       throw std::invalid_argument{"subscription key byte limit must be positive and fit in one frame"};
     }
+    if (!max_buffer_bytes)
+    {
+      throw std::invalid_argument{"server buffer byte limit must be positive"};
+    }
   }
 }

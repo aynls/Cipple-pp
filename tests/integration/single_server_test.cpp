@@ -161,6 +161,7 @@ namespace
     EXPECT_THROW(start_server({.max_subscriptions_per_connection = 0}), std::invalid_argument);
     EXPECT_THROW(start_server({.max_subscriptions = 0}), std::invalid_argument);
     EXPECT_THROW(start_server({.max_subscription_key_bytes = 0}), std::invalid_argument);
+    EXPECT_THROW(start_server({.max_buffer_bytes = 0}), std::invalid_argument);
     EXPECT_THROW(start_server({.idle_timeout = std::chrono::milliseconds{0}}), std::invalid_argument);
     EXPECT_FALSE(std::filesystem::exists(_db));
   }

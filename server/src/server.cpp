@@ -41,6 +41,7 @@
 #include "sharding/shard_layout.hpp"
 #include "storage/sqlite_storage.hpp"
 #include "subscription/subscriptions.hpp"
+#include "tcp/buffer_budget.hpp"
 #include "tcp/session.hpp"
 
 namespace cipple::server
@@ -262,6 +263,7 @@ namespace cipple::server
     {
       throw std::runtime_error{"Raft database missing beside a previously applied state machine"};
     }
+    server->_buffer_budget = std::make_shared<tcp::BufferBudget>(limits.max_buffer_bytes);
     server->_subscriptions = std::make_unique<Subscriptions>(server->_machine->reader(), recovery, limits);
     server->_raft = std::make_unique<raft::RaftNode>(options, server->_machine);
     server->accept_next();
@@ -360,7 +362,7 @@ namespace cipple::server
                                 self->schedule_dispatch();
                               }
                             }
-                          })
+                          }, {.buffer_budget = _buffer_budget})
     };
     _subscriptions->attach(id, std::move(session), std::move(address));
   }
