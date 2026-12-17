@@ -37,6 +37,17 @@ Leader 在提交给 Raft 之前为命令记时。有效期内送入 Raft 的命�
 
 首次订阅从未知状态开始，一定推送当前值或缺失。服务端接受的订阅只在当前连接上生效。同一连接重复订阅同一键会替换原订阅。SDK 在内存中保存注册信息和已接受版本，断线后自动恢复，进程重启后由应用重新注册。`unsubscribe` 移除本地注册，在线时也通知服务端。`stop` 终止整个客户端。
 
+`SubscribeResponse` 的状态占一个字节。拒绝新订阅时，原有订阅保持有效。
+
+| 状态 | `on_registered` 的结果 | SDK 行为 |
+|---|---|---|
+| 1 已登记 | 无错误，`true` | 接收该键的状态 |
+| 2 单连接订阅已满 | `kSubscriptionLimit`，`false` | 移除本次登记。释放名额后可重新调用 `subscribe` |
+| 3 副本订阅总额已满 | `kServerBusy`，`false` | 保留该键，在原连接上从 250 毫秒开始逐次加倍重试，最长间隔 5 秒。退订会取消重试 |
+| 4 应用名与键合计过长 | `kSubscriptionKeyTooLong`，`false` | 移除本次登记。此限制只影响订阅 |
+
+SDK 默认在连续 5 秒没有发送消息时发送心跳。客户端连续三个心跳周期收不到完整消息就断开重连。服务端默认在连续 15 秒没有收到完整有效消息时关闭连接，每 250 毫秒检查一次。只发长度前缀或断续发送部分帧体都无法续期。普通请求、投递回执和心跳都可以维持连接。
+
 每个键最多有一次投递等待当前订阅者确认。`apply` 同步接收借用的 `const ConfigurationState&`，返回 `true` 后才推进已接受版本并回执。重复状态和更早的观察不会再次调用应用。回调返回 `false` 或抛出异常时，SDK 可通过 `on_rejected` 报告失败并发送否定回执。服务端对该订阅从 250 毫秒起指数退避，最长 5 秒，然后重新读取当前状态。其他订阅可以继续接收。应用应让回调可重复执行，避免长时间阻塞 I/O 线程。
 
 等待回执期间发生的多次修改可以合并。重连时若服务端已应用索引低于客户端的观察版本，返回 `RetryResponse`，SDK 尝试同分片的下一个端点。否则，修改版本相同或双方都确认缺失时，无需再传值。安装快照后，副本会重新核对现有订阅。
@@ -55,7 +66,7 @@ PUT、DELETE 的 16 字节 ID 必须使用 UUIDv7，前 6 字节是大端 Unix �
 | 4 `DeleteRequest` | 应用、键、条件 | 5 `DeleteResponse` | 写入结果 |
 | 6 `GetRequest` | 应用、键 | 7 `GetResponse` | 配置状态 |
 | 8 `PutRequest` | 应用、键、值、条件 | 9 `PutResponse` | 写入结果 |
-| 10 `SubscribeRequest` | 应用、键、已知版本对 | 11 `SubscribeResponse` | 成功标志 |
+| 10 `SubscribeRequest` | 应用、键、已知版本对 | 11 `SubscribeResponse` | 登记状态（u8，1 至 4） |
 | 12 `UnsubscribeRequest` | 应用、键 | 13 `UnsubscribeResponse` | 成功标志 |
 | 16 `DispatchRequest` | 配置状态 | 17 `DispatchResponse` | 处理结果 |
 | — | — | 18 `RetryResponse` | 无 |
