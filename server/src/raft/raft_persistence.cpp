@@ -36,12 +36,6 @@ namespace cipple::raft
         value BLOB NOT NULL
       ) WITHOUT ROWID;
 
-      CREATE TABLE raft_member (
-        ordinal INTEGER PRIMARY KEY,
-        node_id INTEGER NOT NULL UNIQUE,
-        endpoint TEXT NOT NULL
-      );
-
       CREATE TABLE raft_log (
         idx INTEGER PRIMARY KEY,
         term INTEGER NOT NULL,
@@ -63,7 +57,7 @@ namespace cipple::raft
     constexpr std::string_view kClusterConfigKey{"cluster_config"};
     constexpr std::string_view kShardIdMetaKey{"shard_id"};
     constexpr std::string_view kShardLayoutIdentityMetaKey{"shard_layout_identity"};
-    constexpr std::int64_t kFormatVersion{2};
+    constexpr std::int64_t kFormatVersion{3};
 
     using sqlite::execute_sql;
     using sqlite::Statement;
@@ -365,49 +359,6 @@ namespace cipple::raft
       return static_cast<nuraft::ulong>(*value);
     }
 
-    void write_members(sqlite3* db, const std::vector<RaftMember>& members)
-    {
-      execute_sql(db, "DELETE FROM raft_member", "clear Raft members");
-      const Statement insert{db, "INSERT INTO raft_member(ordinal, node_id, endpoint) VALUES (?1, ?2, ?3)"};
-      for (std::size_t index = 0; index < members.size(); ++index)
-      {
-        insert.bind(1, static_cast<std::int64_t>(index));
-        insert.bind(2, members[index].id);
-        insert.bind_text(3, members[index].endpoint);
-        insert.execute();
-        insert.reset();
-      }
-    }
-
-    std::vector<RaftMember> read_members(sqlite3* db)
-    {
-      const Statement query{db, "SELECT ordinal, node_id, endpoint FROM raft_member ORDER BY ordinal"};
-      std::vector<RaftMember> members;
-      while (query.next())
-      {
-        const auto ordinal{query.integer(0)};
-        if (ordinal != static_cast<std::int64_t>(members.size()))
-        {
-          throw std::runtime_error{"Raft SQLite member ordinals are not contiguous"};
-        }
-        const auto node_id{query.integer(1)};
-        if (node_id <= 0 || node_id > std::numeric_limits<std::int32_t>::max())
-        {
-          throw std::runtime_error{"Raft SQLite member id is outside the valid range"};
-        }
-        members.push_back({static_cast<std::int32_t>(node_id), query.text(2)});
-      }
-      return members;
-    }
-
-    bool same_members(const std::vector<RaftMember>& left, const std::vector<RaftMember>& right)
-    {
-      return left.size() == right.size()
-          && std::equal(left.begin(), left.end(), right.begin(), [](const RaftMember& a, const RaftMember& b) {
-               return a.id == b.id && a.endpoint == b.endpoint;
-             });
-    }
-
     nuraft::ptr<nuraft::buffer> buffer_from_bytes(const std::vector<std::uint8_t>& bytes)
     {
       auto buffer{nuraft::buffer::alloc(bytes.size())};
@@ -419,17 +370,6 @@ namespace cipple::raft
       return buffer;
     }
 
-    nuraft::ptr<nuraft::cluster_config> normalize_config(const nuraft::cluster_config& config)
-    {
-      auto serialized{config.serialize()};
-      auto copy{nuraft::cluster_config::deserialize(*serialized)};
-      copy->get_servers().sort([](const nuraft::ptr<nuraft::srv_config>& left,
-                                  const nuraft::ptr<nuraft::srv_config>& right) {
-        return left->get_id() < right->get_id();
-      });
-      return copy;
-    }
-
     void validate_fixed_config(const nuraft::cluster_config& config, const std::vector<RaftMember>& members)
     {
       if (config.is_async_replication())
@@ -439,7 +379,7 @@ namespace cipple::raft
       const auto& servers{config.get_servers()};
       if (servers.size() != members.size())
       {
-        throw std::runtime_error{"Raft cluster config membership count differs from the persisted fixed membership"};
+        throw std::runtime_error{"Raft cluster config member count differs from the requested fixed membership"};
       }
       auto member{members.begin()};
       for (const auto& server : servers)
@@ -450,7 +390,7 @@ namespace cipple::raft
         }
         if (member == members.end() || server->get_id() != member->id || server->get_endpoint() != member->endpoint)
         {
-          throw std::runtime_error{"Raft cluster config membership differs from the persisted fixed membership"};
+          throw std::runtime_error{"Raft cluster config differs from the requested fixed membership or endpoints"};
         }
         if (server->get_dc_id() != 0 || !server->get_aux().empty() || server->is_learner()
               || server->is_new_joiner() || server->get_priority() != nuraft::srv_config::INIT_PRIORITY)
@@ -461,14 +401,25 @@ namespace cipple::raft
       }
     }
 
-    nuraft::ptr<nuraft::cluster_config> deserialize_config(const std::vector<std::uint8_t>& bytes,
-                                                           const std::vector<RaftMember>& members)
+    nuraft::ptr<nuraft::cluster_config> checked_config(nuraft::buffer& data, const std::vector<RaftMember>& members)
     {
-      auto buffer{buffer_from_bytes(bytes)};
-      auto config{nuraft::cluster_config::deserialize(*buffer)};
-      auto normalized{normalize_config(*config)};
-      validate_fixed_config(*normalized, members);
-      return normalized;
+      auto config{nuraft::cluster_config::deserialize(data)};
+      config->get_servers().sort([](const auto& left, const auto& right)
+      {
+        return left->get_id() < right->get_id();
+      });
+      validate_fixed_config(*config, members);
+      return config;
+    }
+
+    nuraft::ptr<nuraft::cluster_config> read_config(sqlite3* db, const std::vector<RaftMember>& members)
+    {
+      const auto stored{read_meta_blob(db, kClusterConfigKey)};
+      if (!stored || stored->empty())
+      {
+        throw std::runtime_error{"Raft SQLite database has no persisted cluster config"};
+      }
+      return checked_config(*buffer_from_bytes(*stored), members);
     }
 
     void insert_log_entry(sqlite3* db, const nuraft::ulong index, const nuraft::log_entry& entry, const bool replace)
@@ -1038,7 +989,6 @@ namespace cipple::raft
         {
           write_shard_binding(db, *options.shard_binding);
         }
-        write_members(db, _members);
         nuraft::cluster_config initial;
         for (const auto& member : _members)
         {
@@ -1058,17 +1008,7 @@ namespace cipple::raft
         {
           throw std::runtime_error{"Raft database has logs but is missing its persisted term and vote"};
         }
-        const auto persisted_members{read_members(db)};
-        if (!same_members(persisted_members, _members))
-        {
-          throw std::runtime_error{"Raft database fixed membership or endpoints differ from the requested configuration"};
-        }
-        const auto stored_config{read_meta_blob(db, kClusterConfigKey)};
-        if (!stored_config)
-        {
-          throw std::runtime_error{"Raft SQLite database has no persisted cluster config"};
-        }
-        (void)deserialize_config(*stored_config, _members);
+        (void)read_config(db, _members);
       }
       transaction.commit();
     }
@@ -1080,24 +1020,17 @@ namespace cipple::raft
   nuraft::ptr<nuraft::cluster_config> RaftStateManager::load_config()
   {
     const std::lock_guard lock{_database->mutex};
-    const auto stored{read_meta_blob(_database->db(), kClusterConfigKey)};
-    if (!stored)
-    {
-      throw std::runtime_error{"Raft SQLite database has no persisted cluster config"};
-    }
-    return deserialize_config(*stored, _members);
+    return read_config(_database->db(), _members);
   }
 
   void RaftStateManager::save_config(const nuraft::cluster_config& config)
   {
-    auto normalized{normalize_config(config)};
-    validate_fixed_config(*normalized, _members);
+    const auto normalized{checked_config(*config.serialize(), _members)};
     const std::lock_guard lock{_database->mutex};
     auto* db{_database->db()};
     const Transaction transaction{db};
     auto serialized{normalized->serialize()};
     put_meta_blob(db, kClusterConfigKey, *serialized);
-    write_members(db, _members);
     transaction.commit();
   }
 
@@ -1151,7 +1084,7 @@ namespace cipple::raft
 
   void RaftStateManager::check_config(const nuraft::cluster_config& config) const
   {
-    validate_fixed_config(*normalize_config(config), _members);
+    (void)checked_config(*config.serialize(), _members);
   }
 
   const std::string& RaftStateManager::self_endpoint() const noexcept

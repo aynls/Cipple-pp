@@ -67,7 +67,6 @@ namespace cipple::sqlite
 
     bool next() const;
     void execute() const;
-    void reset() const;
 
     bool is_null(int column) const noexcept;
     int type(int column) const noexcept;

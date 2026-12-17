@@ -2,9 +2,12 @@
 #include <sqlite3.h>
 
 #include <libnuraft/buffer.hxx>
+#include <libnuraft/cluster_config.hxx>
+#include <libnuraft/srv_config.hxx>
 #include <libnuraft/log_entry.hxx>
 #include <libnuraft/srv_state.hxx>
 
+#include <algorithm>
 #include <filesystem>
 #include <limits>
 #include <system_error>
@@ -237,6 +240,30 @@ namespace
     EXPECT_EQ(store->start_index(), 4);
     EXPECT_EQ(store->next_slot(), 5);
     EXPECT_EQ(store->last_entry()->get_term(), 4);
+  }
+
+  TEST_F(RaftPersistenceTest, PersistsOneCanonicalMembershipAndRejectsReassignedEndpoints)
+  {
+    {
+      RaftStateManager state{_options, kDatabaseId};
+      const auto config{state.load_config()};
+      config->get_servers().reverse();
+      state.save_config(*config);
+    }
+    auto reordered{_options};
+    std::ranges::reverse(reordered.members);
+    {
+      RaftStateManager reopened{reordered, kDatabaseId};
+      const auto config{reopened.load_config()};
+      ASSERT_EQ(config->get_servers().size(), 3u);
+      EXPECT_EQ(config->get_servers().front()->get_id(), 1);
+      config->get_servers().pop_front();
+      EXPECT_THROW(reopened.save_config(*config), std::runtime_error);
+      EXPECT_EQ(reopened.load_config()->get_servers().size(), 3u);
+    }
+    std::swap(reordered.members[0].endpoint, reordered.members[1].endpoint);
+    EXPECT_THROW((RaftStateManager{reordered, kDatabaseId}), std::runtime_error);
+    EXPECT_NO_THROW((RaftStateManager{_options, kDatabaseId}));
   }
 
   TEST_F(RaftPersistenceTest, RejectsAnotherNodeIdentityInTheSameMembership)

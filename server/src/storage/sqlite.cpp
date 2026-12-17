@@ -224,11 +224,6 @@ namespace cipple::sqlite
     }
   }
 
-  void Statement::reset() const
-  {
-    check(db(), sqlite3_reset(_stmt), "reset statement");
-  }
-
   bool Statement::is_null(const int column) const noexcept
   {
     return type(column) == SQLITE_NULL;
