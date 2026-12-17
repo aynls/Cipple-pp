@@ -100,12 +100,12 @@ namespace cipple::client
 
   void ClientOptions::validate() const
   {
-    if (request_timeout <= std::chrono::steady_clock::duration::zero())
+    using Duration = std::chrono::steady_clock::duration;
+    if (request_timeout <= Duration::zero() || connect_timeout <= Duration::zero())
     {
-      throw std::invalid_argument{"client: request timeout must be positive"};
+      throw std::invalid_argument{"client: request and connect timeouts must be positive"};
     }
-    if (heartbeat_interval && (*heartbeat_interval <= std::chrono::steady_clock::duration::zero()
-        || *heartbeat_interval > std::chrono::steady_clock::duration::max() / 4))
+    if (heartbeat_interval <= Duration::zero() || heartbeat_interval > Duration::max() / 4)
     {
       throw std::invalid_argument{"client: invalid heartbeat interval"};
     }
@@ -128,9 +128,9 @@ namespace cipple::client
   }
 
   std::shared_ptr<Client> Client::start(asio::io_context& context, const asio::ip::tcp::endpoint& endpoint,
-                                        ClientHandlers handlers)
+                                        ClientHandlers handlers, const ClientOptions options)
   {
-    return start_any(context, {endpoint}, std::move(handlers));
+    return start_any(context, {endpoint}, std::move(handlers), options);
   }
 
   std::shared_ptr<Client> Client::start_any(asio::io_context& context,
@@ -170,7 +170,6 @@ namespace cipple::client
     : _context{context}
       , _handlers{std::move(handlers)}
       , _options{options}
-      , _heartbeat_interval{options.heartbeat_interval.value_or(std::chrono::seconds{5})}
       , _requests{std::make_shared<PendingRequests>(context, options)}
   {
   }
@@ -501,8 +500,8 @@ namespace cipple::client
   void Client::schedule_heartbeat()
   {
     // A single timer covers all watches. Normal traffic only moves timestamps.
-    const auto due{std::min(_session->last_enqueued() + _heartbeat_interval,
-                            _session->last_received() + 3 * _heartbeat_interval)};
+    const auto due{std::min(_session->last_enqueued() + _options.heartbeat_interval,
+                            _session->last_received() + 3 * _options.heartbeat_interval)};
     _heartbeat_timer.emplace(_context, due);
     _heartbeat_timer->async_wait(
       [weak{weak_from_this()}, session{std::weak_ptr<tcp::Session>{_session}}](const error_code error)
@@ -519,12 +518,12 @@ namespace cipple::client
   void Client::check_heartbeat(tcp::Session& session)
   {
     const auto now{std::chrono::steady_clock::now()};
-    if (now - session.last_received() >= 3 * _heartbeat_interval)
+    if (now - session.last_received() >= 3 * _options.heartbeat_interval)
     {
       session.close();
       return;
     }
-    if (now - session.last_enqueued() >= _heartbeat_interval)
+    if (now - session.last_enqueued() >= _options.heartbeat_interval)
     {
       _heartbeat_id = Uuid::generate();
       if (session.async_send(message::HeartbeatRequest{*_heartbeat_id}))

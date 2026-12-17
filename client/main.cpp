@@ -589,6 +589,18 @@ namespace
       std::clamp(options.timeout / endpoint_count,
                  std::chrono::milliseconds{1}, std::chrono::milliseconds{5000})
     };
+    cipple::client::ClientOptions sdk_options{
+      .request_timeout = options.timeout, .connect_timeout = connect_timeout,
+      .relay_member = options.relay_member, .relay_port = options.relay_port
+    };
+    if (options.heartbeat_interval)
+    {
+      sdk_options.heartbeat_interval = *options.heartbeat_interval;
+    }
+    if (options.relay_slots)
+    {
+      sdk_options.relay_slots = *options.relay_slots;
+    }
     client = Client::start_any(context, options.endpoints, {
                                  .on_connected = on_connected,
                                  .on_disconnected = [&](const error_code error)
@@ -603,12 +615,7 @@ namespace
                                    std::cerr << "Application rejected revision " << rejected.revision().observed()
                                      << "; awaiting retry\n";
                                  },
-                               }, {
-                                 .request_timeout = options.timeout, .connect_timeout = connect_timeout,
-                                 .heartbeat_interval = options.heartbeat_interval,
-                                 .relay_member = options.relay_member, .relay_port = options.relay_port,
-                                 .relay_slots = options.relay_slots.value_or(16)
-                               });
+                               }, sdk_options);
     if (watching)
     {
       client->subscribe(options.application, options.key,

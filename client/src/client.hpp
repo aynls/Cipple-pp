@@ -66,7 +66,7 @@ namespace cipple::client
     std::chrono::steady_clock::duration connect_timeout{std::chrono::seconds{5}};
     // Default to 5 s of outbound inactivity. Close after three intervals
     // without any complete inbound frame, even if requests are still sent.
-    std::optional<std::chrono::steady_clock::duration> heartbeat_interval{std::nullopt};
+    std::chrono::steady_clock::duration heartbeat_interval{std::chrono::seconds{5}};
     bool relay_member{false};
     std::optional<std::uint16_t> relay_port;
     std::uint16_t relay_slots{16};
@@ -102,7 +102,8 @@ namespace cipple::client
     using GetHandler = std::function<void(boost::system::error_code, const entity::ConfigurationState*)>;
 
     static std::shared_ptr<Client> start(boost::asio::io_context& context,
-                                         const boost::asio::ip::tcp::endpoint& endpoint, ClientHandlers handlers = {});
+                                         const boost::asio::ip::tcp::endpoint& endpoint,
+                                         ClientHandlers handlers = {}, ClientOptions options = {});
     // Starts at the first endpoint. A connection failure or loss advances through the list.
     static std::shared_ptr<Client> start_any(boost::asio::io_context& context,
                                              std::vector<boost::asio::ip::tcp::endpoint> endpoints,
@@ -155,7 +156,6 @@ namespace cipple::client
     boost::asio::io_context& _context;
     ClientHandlers _handlers;
     const ClientOptions _options;
-    std::chrono::steady_clock::duration _heartbeat_interval;
     std::optional<Uuid> _heartbeat_id;
     std::optional<boost::asio::steady_timer> _heartbeat_timer;
     std::optional<boost::asio::steady_timer> _watch_retry;

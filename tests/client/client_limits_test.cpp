@@ -52,7 +52,7 @@ namespace
           }
         });
       });
-      _client = Client::start_any(_io, {_listener.local_endpoint()}, {}, options);
+      _client = Client::start(_io, _listener.local_endpoint(), {}, options);
     }
 
     template <typename Predicate>
@@ -84,6 +84,9 @@ namespace
 
   TEST_F(ClientLimitsTest, RejectsInvalidLimitsAtStartup)
   {
+    EXPECT_THROW(ClientOptions{.request_timeout = 0s}.validate(), std::invalid_argument);
+    EXPECT_THROW(ClientOptions{.connect_timeout = -1ms}.validate(), std::invalid_argument);
+    EXPECT_THROW(ClientOptions{.heartbeat_interval = 0s}.validate(), std::invalid_argument);
     EXPECT_THROW(ClientOptions{.max_relay_buffer_bytes = 0}.validate(), std::invalid_argument);
     EXPECT_THROW(ClientOptions{.max_pending_requests = 0}.validate(), std::invalid_argument);
     EXPECT_THROW(ClientOptions{.max_pending_bytes = 0}.validate(), std::invalid_argument);
