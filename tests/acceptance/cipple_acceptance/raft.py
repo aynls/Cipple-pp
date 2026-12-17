@@ -56,11 +56,11 @@ def rows(path: Path, sql: str, parameters=()):
 
 
 class Cluster:
-    def __init__(self, server: Path, client: Path, directory: Path, env: dict[str, str]):
+    def __init__(self, server: Path, client: Path, directory: Path, env: dict[str, str], members: int = 3):
         directory.mkdir(parents=True)
         self.server, self.client, self.directory, self.env = server, client, directory, env
-        ports = reserve_ports(6)
-        self.app_ports, self.raft_ports = ports[:3], ports[3:]
+        ports = reserve_ports(2 * members)
+        self.app_ports, self.raft_ports = ports[:members], ports[members:]
         self.nodes: dict[int, Child] = {}
         self.commands: list[str] = []
         self.observations: list[str] = []
@@ -117,11 +117,11 @@ class Cluster:
         return eventually(find, "no node could commit a linearizable read")
 
     def start_all(self) -> None:
-        for node in range(3):
+        for node in range(len(self.app_ports)):
             self.start(node)
 
     def endpoints(self, first: int) -> str:
-        nodes = [first] + [node for node in range(3) if node != first]
+        nodes = [first] + [node for node in range(len(self.app_ports)) if node != first]
         return ",".join(f"127.0.0.1:{self.app_ports[node]}" for node in nodes)
 
     def cli(self, first: int, command: str, *fields: str, request_id: uuid.UUID | None = None):
@@ -260,6 +260,36 @@ def quorum_pressure(cluster: Cluster) -> None:
         assert result.status == 1 and decode_write(conn.request(request), PUT_RESPONSE) == result
     eventually(lambda: all(cluster.committed_index(n, mutation) == result.revision for n in cluster.nodes),
                "the retried request did not converge after both readers closed", timeout=25)
+
+
+def two_node_partition(cluster: Cluster) -> None:
+    # A two-member leader can retain its role indefinitely without the other vote.
+    cluster.start_all()
+    leader = cluster.leader()
+    follower = 1 - leader
+    log = Path(str(cluster.db(leader)) + ".raft")
+    before = log_range(log)[1]
+    cluster.stop(follower)
+    mutation = write_id()
+    request = put_request(mutation, APP, b"pending", b"x" * (2 << 20))
+    other = write_id()
+    probe = uuid.uuid4()
+    with closing(cluster.connect(leader, timeout=10)) as conn:
+        decode_retry(conn.request(request), mutation)
+        assert cluster.committed_index(leader, mutation) is None
+        for token, message in ((mutation, request), (other, delete_request(other, APP, b"pending")),
+                               (probe, get_request(probe, APP, b"pending"))):
+            decode_retry(conn.request(message), token)
+            tail = log_range(log)[1]
+            assert tail <= before + 1, f"uncommitted log grew from {before} to {tail}"
+    cluster.start(follower)
+    active = cluster.leader()
+    result = decode_write(cluster.request(active, request), PUT_RESPONSE)
+    assert result.status == 1
+    eventually(lambda: all(cluster.committed_index(n, mutation) == result.revision for n in cluster.nodes),
+               "the pending write did not converge after restoring the second vote")
+    assert all(cluster.committed_index(n, other) is None for n in cluster.nodes)
+    cluster.observations.append(f"log tail {before} -> {tail} without quorum, write committed at {result.revision}")
 
 
 def configuration_capacity(cluster: Cluster) -> None:
@@ -656,10 +686,11 @@ def run_raft(server: Path, client: Path, work: Path, env: dict[str, str]) -> lis
     cases = []
     for name, run in (("raft_rpc_limits", rpc_limits), ("configuration_capacity", configuration_capacity),
                       ("raft_follower_pressure", follower_pressure), ("raft_quorum_pressure", quorum_pressure),
-                      ("raft_failover", failover), ("raft_stale_prevote", stale_prevote),
+                      ("raft_two_node_partition", two_node_partition), ("raft_failover", failover),
+                      ("raft_stale_prevote", stale_prevote),
                       ("raft_expired_retry", expired_retry), ("raft_empty_log_election", empty_log_election),
                       ("raft_checkpoint_restart", checkpoint_restart), ("raft_snapshot_catchup", snapshot_catchup)):
-        cluster = Cluster(server, client, work / name, env)
+        cluster = Cluster(server, client, work / name, env, members=2 if run is two_node_partition else 3)
         status, detail = "pass", "通过"
         try:
             run(cluster)

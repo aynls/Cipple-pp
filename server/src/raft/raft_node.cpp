@@ -392,7 +392,11 @@ namespace cipple::raft
 
       try
       {
-        if (!_ready_for_append())
+        // A blocking append can time out while its entry is still awaiting
+        // quorum. In a two-member group NuRaft may keep this leader forever.
+        // Let replication catch up before the sole worker adds another entry.
+        if (!_ready_for_append()
+            || (!_standalone && _server->get_last_log_idx() > _server->get_target_committed_log_idx()))
         {
           complete(request);
           return;
