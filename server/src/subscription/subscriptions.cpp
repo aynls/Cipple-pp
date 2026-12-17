@@ -158,6 +158,7 @@ namespace cipple::server
       if (const auto entry{subscriptions.find(key)}; entry != subscriptions.end())
       {
         auto& subscription{entry->second};
+        connection->second.deferred.erase(key);
         if (const auto topic{_subscribers.find(key)}; topic != _subscribers.end())
         {
           topic->second.erase(id);
@@ -292,6 +293,37 @@ namespace cipple::server
     {
       wake(key);
     }
+  }
+
+  bool Subscriptions::can_push(const Connection& connection, const std::size_t bytes) const noexcept
+  {
+    // Leave the other half of the socket queue for RPCs, heartbeats and control
+    // messages. A single maximum frame can always start on an empty socket.
+    const auto window{std::min(tcp::kDefaultMaxFrameLength + tcp::kFrameLengthPrefixSize,
+                               _limits.max_buffer_bytes / 2)};
+    const auto queued{connection.session->queued_bytes()};
+    return connection.deferred.empty() && (!queued || queued + bytes <= window);
+  }
+
+  bool Subscriptions::defer(const ConnectionId id, const ConfigKey& key, const std::size_t bytes)
+  {
+    auto& connection{_connections.at(id)};
+    if (can_push(connection, bytes))
+    {
+      return false;
+    }
+    connection.deferred.insert(key);
+    return true;
+  }
+
+  void Subscriptions::resume(const ConnectionId id)
+  {
+    auto& deferred{_connections.at(id).deferred};
+    for (const auto& key : deferred)
+    {
+      _ready[key].insert(id);
+    }
+    deferred.clear();
   }
 
   Subscriptions::Subscription* Subscriptions::find_subscription(const ConnectionId id,
@@ -622,6 +654,10 @@ namespace cipple::server
       {
         continue;
       }
+      if (!can_push(_connections.at(captain), frame->size()))
+      {
+        continue; // A busy captain can still serve its branch in the next round.
+      }
       if (!send_frame(*_connections.at(captain).session, frame))
       {
         retire_captain(key, branch);
@@ -648,14 +684,20 @@ namespace cipple::server
   {
     try
     {
+      std::erase_if(recipients, [&](const ConnectionId id)
+      {
+        auto* sub{find_subscription(id, key)};
+        return !sub || sub->pending || sub->queued || sub->waiting || sub->retry_after != Clock::time_point{}
+          || defer(id, key, 0);
+      });
+      if (recipients.empty())
+      {
+        return;
+      }
       const auto state{_reader.read_state(key.first, key.second)};
       std::erase_if(recipients, [&](const ConnectionId id)
       {
         auto* sub{find_subscription(id, key)};
-        if (!sub || sub->pending || sub->queued || sub->waiting || sub->retry_after != Clock::time_point{})
-        {
-          return true;
-        }
         sub->dirty = false;
         return !sub->retry && sub->acknowledged && sub->acknowledged->modified() == state.revision().modified();
       });
@@ -678,6 +720,10 @@ namespace cipple::server
         if (!frame)
         {
           frame = tcp::encode_frame_shared(message::DispatchRequest{reply_id, state});
+        }
+        if (defer(id, key, frame->size()))
+        {
+          continue;
         }
         if (!send_frame(*_connections.at(id).session, frame))
         {
@@ -776,6 +822,12 @@ namespace cipple::server
           const auto state{_reader.read_state(task.key.first, task.key.second)};
           const auto attempt{Uuid::generate()};
           const auto frame{tcp::encode_frame_shared(message::DispatchRequest{attempt, state})};
+          if (defer(id, task.key, frame->size()))
+          {
+            sub->queued = false;
+            _recovery_queue.pop_front();
+            continue;
+          }
           const auto now{Clock::now()};
           _tokens = std::min(_burst_bytes,
             _tokens + std::chrono::duration<double>{now - _refill_at}.count() * _bytes_per_second);

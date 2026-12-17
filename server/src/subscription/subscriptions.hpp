@@ -54,6 +54,7 @@ namespace cipple::server
     void enable_relay(std::uint64_t id, const ConfigKey& key);
     void unsubscribe(std::uint64_t id, const ConfigKey& key) noexcept;
     void acknowledge(std::uint64_t id, const Uuid& reply_id, bool success);
+    void resume(std::uint64_t id);
 
     void wake(const ConfigKey& key);
     void wake_all();
@@ -100,6 +101,7 @@ namespace cipple::server
       std::uint16_t port{0};
       std::uint16_t slots{0};
       std::uint16_t used_slots{0};
+      std::set<ConfigKey> deferred;
     };
 
     struct Branch
@@ -144,6 +146,8 @@ namespace cipple::server
     };
 
     void disconnect(ConnectionId id) noexcept;
+    bool can_push(const Connection& connection, std::size_t bytes) const noexcept;
+    bool defer(ConnectionId id, const ConfigKey& key, std::size_t bytes);
     Subscription* find_subscription(ConnectionId id, const ConfigKey& key) noexcept;
     bool send_control(ConnectionId id, const message::Message& message) const noexcept;
     void join_branch(ConnectionId id, const ConfigKey& key, Subscription& subscription);

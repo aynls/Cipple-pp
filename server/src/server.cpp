@@ -352,7 +352,14 @@ namespace cipple::server
                                 self->schedule_dispatch();
                               }
                             }
-                          }, {.buffer_budget = _buffer_budget})
+                          }, {.buffer_budget = _buffer_budget}, [weak, id]
+                          {
+                            if (const auto self{weak.lock()}; self && self->_listener.is_open())
+                            {
+                              self->_subscriptions->resume(id);
+                              self->schedule_dispatch();
+                            }
+                          })
     };
     _subscriptions->attach(id, std::move(session), std::move(address));
   }

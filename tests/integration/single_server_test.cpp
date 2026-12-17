@@ -3,6 +3,7 @@
 #include <boost/asio/error.hpp>
 #include <boost/asio/io_context.hpp>
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <expected>
@@ -21,10 +22,14 @@
 #include "protocol/configuration/get_request.hpp"
 #include "protocol/configuration/put_request.hpp"
 #include "protocol/frame_codec.hpp"
+#include "protocol/subscription/dispatch_request.hpp"
+#include "protocol/subscription/subscribe_response.hpp"
 #include "raft/configuration_machine.hpp"
 #include "raft/raft_node.hpp"
 #include "server.hpp"
 #include "storage/sqlite_storage.hpp"
+#include "subscription/subscriptions.hpp"
+#include "tcp/session.hpp"
 
 namespace
 {
@@ -426,6 +431,95 @@ namespace
     const auto fresh{Client::start(_io, _server->local_endpoint())};
     ASSERT_TRUE(run_until([&] { return fresh->is_connected(); }));
     EXPECT_TRUE(reads(*fresh, std::string{}));
+  }
+
+  TEST_F(SingleServerTest, InitialSubscriptionsCanExceedTheSocketQueueWithoutReconnecting)
+  {
+    start_server();
+    constexpr int keys{4};
+    constexpr std::size_t size{8u << 20};
+    const auto writer{Client::start(_io, _server->local_endpoint())};
+    ASSERT_TRUE(run_until([&] { return writer->is_connected(); }));
+    for (int i{0}; i < keys; ++i)
+    {
+      ASSERT_EQ(written([&](auto done)
+      {
+        writer->put("app", std::to_string(i), std::string(size, static_cast<char>('a' + i)), std::move(done));
+      }), true);
+    }
+    writer->stop();
+
+    int connections{0};
+    int delivered{0};
+    const auto reader{Client::start(_io, _server->local_endpoint(), {.on_connected = [&] { ++connections; }})};
+    for (int i{0}; i < keys; ++i)
+    {
+      reader->subscribe("app", std::to_string(i), [&, i](const ConfigurationState& state)
+      {
+        EXPECT_EQ(state.key(), std::to_string(i));
+        EXPECT_TRUE(state.value() && state.value()->size() == size && state.value()->front() == 'a' + i);
+        ++delivered;
+        return true;
+      });
+    }
+    EXPECT_TRUE(run_until([&] { return delivered == keys || connections > 1; }));
+    EXPECT_EQ(delivered, keys);
+    EXPECT_EQ(connections, 1);
+    reader->stop();
+  }
+
+  TEST_F(SingleServerTest, DrainingOneConnectionRechecksDeferredKeysAndHonorsUnsubscribe)
+  {
+    using cipple::message::DispatchRequest;
+    using cipple::message::SubscribeStatus;
+    using cipple::tcp::Session;
+    SqliteStorage database{_db};
+    const auto put{[&](const std::int64_t index, const std::string& key, const std::string& value)
+    {
+      constexpr std::int64_t now{1'700'000'000'000};
+      const std::array<std::uint8_t, 32> hash{};
+      EXPECT_TRUE(database.apply_raft_mutation({Uuid::generate_v7(now), "app", key, value},
+                                              hash, {index, now}).data_changed);
+    }};
+    put(1, "a", std::string(180, 'a'));
+    put(2, "b", std::string(180, 'b'));
+    cipple::server::Subscriptions watches{database, {}, {.max_buffer_bytes = 512}};
+    asio::ip::tcp::acceptor listener{_io, {asio::ip::address_v4::loopback(), 0}};
+    asio::ip::tcp::socket peer{_io};
+    peer.connect(listener.local_endpoint());
+    const auto sender{Session::start(listener.accept(), [](auto&, auto) {}, {}, {}, [&] { watches.resume(1); })};
+    watches.attach(1, sender, "127.0.0.1");
+    for (const auto key : {"a", "b", "c"})
+    {
+      ASSERT_EQ(watches.subscribe(1, {"app", key}, {}), SubscribeStatus::kAccepted);
+    }
+    // Hold the write completion in the event loop. Only the first key fits.
+    watches.dispatch_ready();
+    EXPECT_GT(sender->queued_bytes(), 180u);
+    EXPECT_LE(sender->queued_bytes(), 256u);
+    EXPECT_FALSE(watches.has_ready());
+    put(3, "b", "changed");
+    watches.wake({"app", "b"});
+    watches.dispatch_ready();
+    watches.unsubscribe(1, {"app", "c"});
+    EXPECT_FALSE(watches.has_ready());
+
+    std::vector<ConfigurationState> received;
+    const auto reader{Session::start(std::move(peer), [&](auto&, auto message)
+    {
+      const auto* dispatch{dynamic_cast<const DispatchRequest*>(message.get())};
+      ASSERT_NE(dispatch, nullptr);
+      received.push_back(dispatch->state());
+    })};
+    ASSERT_TRUE(run_until([&] { return watches.has_ready(); }));
+    watches.dispatch_ready();
+    const DispatchRequest latest{Uuid::generate(), database.read_state("app", "b")};
+    EXPECT_EQ(sender->queued_bytes(), cipple::tcp::encode_frame(latest).size());
+    ASSERT_TRUE(run_until([&] { return received.size() == 2; }));
+    EXPECT_EQ(received.front().key(), "a");
+    EXPECT_EQ(received.back(), latest.state());
+    watches.stop();
+    reader->close();
   }
 
   TEST_F(SingleServerTest, RetriesRejectedCallbacksIndependentlyWithTheLatestState)
