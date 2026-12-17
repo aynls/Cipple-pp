@@ -76,6 +76,7 @@ def run_single_node(server_bin: Path, client_bin: Path, work: Path, env: dict[st
         cases.append(_conditional_writes(client_bin, port, env, work))
         cases.append(_protocol_bytes_and_subscription(port))
         cases.append(_subscriber_ack(port))
+        cases.append(_unchanged_reconnect(port))
         cases.append(_fresh_subscriber(client_bin, port, env, work))
         cases.append(_reconcile_deleted(port))
     finally:
@@ -290,6 +291,36 @@ def _subscriber_ack(port: int) -> dict:
             restored.send(dispatch_response(final.uuid, True))
     return _case("subscriber_ack", "pass", "等待确认期间合并多次更新，拒绝后重试最新值，丢失回执后重连。", [],
                  [f"observed revisions: {first.state.observed}, {latest.state.observed}, {final.state.observed}"])
+
+
+def _unchanged_reconnect(port: int) -> dict:
+    key, value = b"reconnect", b"same"
+    with closing(Conn("127.0.0.1", port)) as writer, closing(Conn("127.0.0.1", port)) as reader:
+        first = put_request(uuid.uuid4(), APP, key, value, expected=0)
+        original = decode_write(writer.request(first), PUT_RESPONSE)
+        assert original.revision
+        known = decode_get(writer.request(get_request(uuid.uuid4(), APP, key)))
+        assert known.modified == original.revision
+        decode_get(writer.request(get_request(uuid.uuid4(), APP, b"other")))
+        request = subscribe_request(uuid.uuid4(), APP, key, known=(known.observed, known.modified))
+        assert decode_bool_response(reader.request(request), SUBSCRIBE_RESPONSE)
+        assert decode_write(writer.request(first), PUT_RESPONSE) == original
+        stale = put_request(uuid.uuid4(), APP, key, b"conflict", expected=known.observed)
+        assert decode_write(writer.request(stale), PUT_RESPONSE).status == 2
+        try:
+            reader.read_frame(0.25)
+            raise AssertionError("unchanged state generated a duplicate dispatch")
+        except TimeoutError:
+            pass
+        # A new committed write with the same bytes has its own modification revision.
+        next_write = put_request(uuid.uuid4(), APP, key, value, expected=known.modified)
+        latest = decode_write(writer.request(next_write), PUT_RESPONSE)
+        assert latest.revision > known.observed
+        update = decode_dispatch(reader.read_frame())
+        assert update.state.value == value and update.state.modified == latest.revision, update
+        reader.send(dispatch_response(update.uuid, True))
+    return _case("unchanged_reconnect", "pass", "原版本重连和幂等重试保持静默，新版本即使内容相同也会送达。",
+                 [], [f"original={original.revision}, replacement={latest.revision}"])
 
 
 def _fresh_subscriber(client_bin: Path, port: int, env: dict[str, str], work: Path) -> dict:
