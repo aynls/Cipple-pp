@@ -4,6 +4,7 @@
 #include <boost/system/error_code.hpp>
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -14,6 +15,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "entity/configuration_state.hpp"
 #include "entity/configuration_write.hpp"
 #include "subscription/subscription.hpp"
 #include "uuid.hpp"
@@ -68,6 +70,11 @@ namespace cipple::client
     bool relay_member{false};
     std::optional<std::uint16_t> relay_port;
     std::uint16_t relay_slots{16};
+    // Count desired subscriptions even while disconnected or waiting for capacity.
+    std::size_t max_subscriptions{entity::kDefaultSubscriptionsPerConnection};
+    std::size_t max_subscription_key_bytes{entity::kDefaultSubscriptionKeyBytes};
+
+    void validate() const;
   };
 
   struct WriteOptions
@@ -155,12 +162,9 @@ namespace cipple::client
 
     boost::asio::io_context& _context;
     ClientHandlers _handlers;
-    std::chrono::steady_clock::duration _request_timeout;
+    const ClientOptions _options;
     std::chrono::steady_clock::duration _heartbeat_interval;
     std::optional<Uuid> _heartbeat_id;
-    bool _relay_member;
-    std::optional<std::uint16_t> _relay_port;
-    std::uint16_t _relay_slots;
     std::optional<boost::asio::steady_timer> _heartbeat_timer;
     std::uint64_t _request_generation{0};
     std::unordered_map<Uuid, PendingResponse> _pending;

@@ -221,7 +221,7 @@ namespace cipple::server
       path,
       [&context, weak{server->weak_from_this()}, changes, limits](std::optional<ConfigKey> key)
       {
-        if (key && !limits.allows_subscription_key(key->first.size(), key->second.size()))
+        if (key && !entity::key_fits(*key, limits.max_subscription_key_bytes))
         {
           return;
         }

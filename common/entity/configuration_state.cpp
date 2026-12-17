@@ -8,6 +8,11 @@
 
 namespace cipple::entity
 {
+  bool key_fits(const ConfigKey& key, const std::size_t max_bytes) noexcept
+  {
+    return key.first.size() <= max_bytes && key.second.size() <= max_bytes - key.first.size();
+  }
+
   StateRevision::StateRevision(const std::int64_t observed, const std::optional<std::int64_t> modified)
     : _observed{observed}
       , _modified{modified}

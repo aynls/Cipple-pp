@@ -100,6 +100,27 @@ namespace cipple::client
     return {static_cast<int>(error), category};
   }
 
+  void ClientOptions::validate() const
+  {
+    if (request_timeout <= std::chrono::steady_clock::duration::zero())
+    {
+      throw std::invalid_argument{"client: request timeout must be positive"};
+    }
+    if (heartbeat_interval && (*heartbeat_interval <= std::chrono::steady_clock::duration::zero()
+        || *heartbeat_interval > std::chrono::steady_clock::duration::max() / 4))
+    {
+      throw std::invalid_argument{"client: invalid heartbeat interval"};
+    }
+    if (relay_port && (!relay_slots || relay_slots > message::kMaxRelaySlots))
+    {
+      throw std::invalid_argument{"client: relay slots must be between 1 and 64"};
+    }
+    if (!max_subscriptions || !max_subscription_key_bytes || max_subscription_key_bytes > tcp::kDefaultMaxFrameLength)
+    {
+      throw std::invalid_argument{"client: invalid subscription limits"};
+    }
+  }
+
   std::shared_ptr<Client> Client::start(asio::io_context& context, const asio::ip::tcp::endpoint& endpoint,
                                         ClientHandlers handlers)
   {
@@ -110,19 +131,7 @@ namespace cipple::client
                                             std::vector<asio::ip::tcp::endpoint> endpoints,
                                             ClientHandlers handlers, const ClientOptions options)
   {
-    if (options.request_timeout <= std::chrono::steady_clock::duration::zero())
-    {
-      throw std::invalid_argument{"client: request timeout must be positive"};
-    }
-    if (options.heartbeat_interval && (*options.heartbeat_interval <= std::chrono::steady_clock::duration::zero()
-        || *options.heartbeat_interval > std::chrono::steady_clock::duration::max() / 4))
-    {
-      throw std::invalid_argument{"client: invalid heartbeat interval"};
-    }
-    if (options.relay_port && (!options.relay_slots || options.relay_slots > message::kMaxRelaySlots))
-    {
-      throw std::invalid_argument{"client: relay slots must be between 1 and 64"};
-    }
+    options.validate();
     auto client{std::shared_ptr<Client>{new Client{context, std::move(handlers), options}}};
     const auto weak{client->weak_from_this()};
     client->_connector = tcp::Connector::start_any(context, std::move(endpoints), {
@@ -188,11 +197,8 @@ namespace cipple::client
   Client::Client(asio::io_context& context, ClientHandlers handlers, const ClientOptions options)
     : _context{context}
       , _handlers{std::move(handlers)}
-      , _request_timeout{options.request_timeout}
+      , _options{options}
       , _heartbeat_interval{options.heartbeat_interval.value_or(std::chrono::seconds{5})}
-      , _relay_member{options.relay_member}
-      , _relay_port{options.relay_port}
-      , _relay_slots{options.relay_slots}
   {
   }
 
@@ -267,15 +273,32 @@ namespace cipple::client
   void Client::subscribe(std::string application_name, std::string key, Subscription::Handler apply,
                          StatusHandler on_registered)
   {
-    if (!_connector || !tcp::state_fits_frame(application_name.size(), key.size()))
+    const entity::ConfigKey topic{std::move(application_name), std::move(key)};
+    error_code error;
+    if (!_connector)
+    {
+      error = asio::error::operation_aborted;
+    }
+    else if (!entity::key_fits(topic, _options.max_subscription_key_bytes))
+    {
+      error = ClientError::kSubscriptionKeyTooLong;
+    }
+    else if (!tcp::state_fits_frame(topic.first.size(), topic.second.size()))
+    {
+      error = asio::error::message_size;
+    }
+    else if (_watches.size() >= _options.max_subscriptions && !_watches.contains(topic))
+    {
+      error = ClientError::kSubscriptionLimit;
+    }
+    if (error)
     {
       if (on_registered)
       {
-        on_registered(_connector ? asio::error::message_size : asio::error::operation_aborted, false);
+        on_registered(error, false);
       }
       return;
     }
-    const entity::ConfigKey topic{std::move(application_name), std::move(key)};
     auto watch{std::make_shared<Watch>(Watch{Subscription{std::move(apply)}, std::move(on_registered)})};
     if (_relay && _watches.contains(topic))
     {
@@ -437,7 +460,7 @@ namespace cipple::client
       _pending.emplace(request.uuid(),
                        PendingResponse{
                          response_type, std::move(on_done), generation,
-                         asio::steady_timer{_context, _request_timeout},
+                         asio::steady_timer{_context, _options.request_timeout},
                          std::move(frame), uses_cluster_retry(response_type), false
                        }).first
     };
@@ -543,7 +566,7 @@ namespace cipple::client
 
   void Client::start_relay(const std::shared_ptr<tcp::Session>& session)
   {
-    if (!_relay_member && !_relay_port)
+    if (!_options.relay_member && !_options.relay_port)
     {
       return;
     }
@@ -559,7 +582,7 @@ namespace cipple::client
         }
       })};
     _relay = relay;
-    relay->start(_connector->endpoint().address().is_v6(), _relay_port, _relay_slots);
+    relay->start(_connector->endpoint().address().is_v6(), _options.relay_port, _options.relay_slots);
   }
 
   void Client::deliver(tcp::Session& session, const message::DispatchRequest& dispatch)

@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -13,6 +14,11 @@ namespace cipple::tcp
 namespace cipple::entity
 {
   using ConfigKey = std::pair<std::string, std::string>;
+
+  inline constexpr std::size_t kDefaultSubscriptionsPerConnection{256};
+  inline constexpr std::size_t kDefaultSubscriptionKeyBytes{1024};
+
+  bool key_fits(const ConfigKey& key, std::size_t max_bytes) noexcept;
 
   // A missing modification revision denotes a known absence at the observed
   // index. A subscriber with no observation at all holds no StateRevision.

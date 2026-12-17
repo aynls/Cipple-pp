@@ -26,11 +26,4 @@ namespace cipple::server
       throw std::invalid_argument{"server buffer byte limit must be positive"};
     }
   }
-
-  bool ServerLimits::allows_subscription_key(const std::size_t application_bytes,
-                                              const std::size_t key_bytes) const noexcept
-  {
-    return application_bytes <= max_subscription_key_bytes
-      && key_bytes <= max_subscription_key_bytes - application_bytes;
-  }
 }
