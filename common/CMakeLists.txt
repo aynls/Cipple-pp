@@ -2,6 +2,7 @@ add_library(cipple_common STATIC
         uuid.cpp
         binary/buffer_reader.cpp
         binary/buffer_writer.cpp
+        entity/configuration_state.cpp
         entity/atomic_operation.cpp
         entity/entity_message.cpp
         entity/operation_type.cpp

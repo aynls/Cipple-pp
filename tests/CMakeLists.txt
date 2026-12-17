@@ -3,6 +3,7 @@ find_package(GTest CONFIG REQUIRED)
 add_executable(cipple_tests
         common/buffer_reader_test.cpp
         common/buffer_writer_test.cpp
+        common/configuration_state_test.cpp
         common/message_protocol_test.cpp
         common/shard_layout_test.cpp
         common/tcp_transport_test.cpp
