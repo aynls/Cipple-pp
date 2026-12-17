@@ -6,15 +6,16 @@
 #include <windows.h>
 
 #include <algorithm>
-#include <cstring>
-#include <fstream>
+#include <array>
 #include <iostream>
 #include <limits>
+#include <span>
 #include <stdexcept>
-#include <string_view>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 #include "binary/buffer_reader.hpp"
 #include "binary/buffer_writer.hpp"
@@ -28,25 +29,17 @@
 #include "protocol/message.hpp"
 #include "protocol/message_decoder.hpp"
 #include "raft/sha256.hpp"
+#include "raft/snapshot_exporter.hpp"
 #include "storage/sqlite_storage.hpp"
 
 namespace cipple::raft
 {
-  struct ConfigurationMachineSnapshot
-  {
-    std::filesystem::path path;
-    std::uint64_t size{0};
-    std::array<std::uint8_t, 32> sha256{};
-    std::vector<std::uint8_t> metadata;
-    nuraft::ptr<nuraft::snapshot> snapshot;
-  };
-
   namespace
   {
     constexpr std::size_t kSnapshotChunkSize{256u << 10};
     constexpr std::size_t kMaximumSnapshotMetadata{1u << 20};
     constexpr std::array<std::uint8_t, 8> kSnapshotMagic{'C', 'I', 'P', 'P', 'S', 'N', 'P', '1'};
-    constexpr std::uint32_t kSnapshotFormatVersion{1};
+    constexpr std::uint32_t kSnapshotFormatVersion{2};
 
     using storage::SqliteStorage;
 
@@ -54,16 +47,6 @@ namespace cipple::raft
     {
       path += suffix;
       return path;
-    }
-
-    std::filesystem::path snapshot_path(const std::filesystem::path& database, const std::uint64_t index)
-    {
-      return append_suffix(database, ".snapshot." + std::to_string(index));
-    }
-
-    std::filesystem::path snapshot_temp_path(const std::filesystem::path& database, const std::uint64_t index)
-    {
-      return append_suffix(database, ".snapshot." + std::to_string(index) + ".tmp");
     }
 
     std::filesystem::path pending_snapshot_path(const std::filesystem::path& database)
@@ -162,12 +145,13 @@ namespace cipple::raft
 
     struct OutgoingSnapshot
     {
-      explicit OutgoingSnapshot(const ConfigurationMachineSnapshot& snapshot)
-        : image{snapshot}, file{snapshot.path, false}
+      OutgoingSnapshot(std::shared_ptr<const SnapshotExporter::Image> source, nuraft::ptr<nuraft::snapshot> boundary)
+        : image{std::move(source)}, checkpoint{std::move(boundary)}, file{image->path, false}
       {
       }
 
-      ConfigurationMachineSnapshot image;
+      std::shared_ptr<const SnapshotExporter::Image> image;
+      nuraft::ptr<nuraft::snapshot> checkpoint;
       FileHandle file;
     };
 
@@ -196,14 +180,17 @@ namespace cipple::raft
       std::filesystem::remove(pending_snapshot_path(database));
     }
 
-    std::vector<std::uint8_t> read_file(const std::filesystem::path& path)
+    std::vector<std::uint8_t> read_marker(const std::filesystem::path& path)
     {
-      std::ifstream input{path, std::ios::binary};
-      if (!input)
+      const auto size{std::filesystem::file_size(path)};
+      constexpr auto overhead{kSnapshotMagic.size() + 4 + 8 + 8 + 32};
+      if (size <= overhead || size > kMaximumSnapshotMetadata + overhead)
       {
-        throw std::runtime_error{"cannot open snapshot metadata file"};
+        throw std::runtime_error{"invalid pending snapshot marker size"};
       }
-      return {std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+      std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+      FileHandle{path, false}.read_at(0, bytes);
+      return bytes;
     }
 
     struct SnapshotHeader
@@ -262,9 +249,9 @@ namespace cipple::raft
 
     nuraft::ptr<nuraft::snapshot> deserialize_snapshot_metadata(const std::vector<std::uint8_t>& metadata)
     {
-      if (metadata.empty())
+      if (metadata.empty() || metadata.size() > kMaximumSnapshotMetadata)
       {
-        throw std::invalid_argument{"empty Raft snapshot metadata"};
+        throw std::invalid_argument{"invalid Raft checkpoint metadata size"};
       }
       auto encoded{nuraft::buffer::alloc(metadata.size())};
       encoded->put_raw(metadata.data(), metadata.size());
@@ -277,25 +264,13 @@ namespace cipple::raft
       return snapshot;
     }
 
-    void validate_metadata_matches(const nuraft::snapshot& expected, const std::vector<std::uint8_t>& metadata)
+    SqliteStorage::RaftCheckpoint checkpoint_for(nuraft::snapshot& snapshot)
     {
-      const auto decoded{deserialize_snapshot_metadata(metadata)};
-      if (decoded->get_last_log_idx() != expected.get_last_log_idx() ||
-        decoded->get_last_log_term() != expected.get_last_log_term())
+      if (!snapshot.get_last_config() || snapshot.get_type() != nuraft::snapshot::logical_object)
       {
-        throw std::invalid_argument{"snapshot metadata does not match the Raft envelope"};
+        throw std::invalid_argument{"invalid Raft checkpoint type or membership"};
       }
-    }
-
-    SqliteStorage::RaftSnapshotInfo snapshot_info(const ConfigurationMachineSnapshot& snapshot)
-    {
-      return {
-        .log_index = snapshot.snapshot->get_last_log_idx(),
-        .log_term = snapshot.snapshot->get_last_log_term(),
-        .file_size = snapshot.size,
-        .sha256 = snapshot.sha256,
-        .metadata = snapshot.metadata,
-      };
+      return {snapshot.get_last_log_idx(), snapshot.get_last_log_term(), serialize_snapshot_metadata(snapshot)};
     }
 
     std::int64_t checked_log_index(const nuraft::ulong index)
@@ -324,61 +299,27 @@ namespace cipple::raft
       result->pos(0);
       return result;
     }
-
-    void copy_snapshot_bytes(const std::filesystem::path& from, const std::filesystem::path& to)
-    {
-      std::ifstream input{from, std::ios::binary};
-      if (!input)
-      {
-        throw std::runtime_error{"cannot open pending snapshot image"};
-      }
-      FileHandle output{to, true};
-      std::array<char, 256u << 10> chunk{};
-      std::uint64_t offset{0};
-      while (input)
-      {
-        input.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
-        const auto count{input.gcount()};
-        if (count > 0)
-        {
-          output.write_at(offset, {reinterpret_cast<const std::uint8_t*>(chunk.data()), static_cast<std::size_t>(count)});
-          offset += static_cast<std::uint64_t>(count);
-        }
-      }
-      if (!input.eof())
-      {
-        throw std::runtime_error{"cannot read pending snapshot image"};
-      }
-      output.flush();
-      output.close();
-    }
   }
 
   struct ConfigurationMachine::IncomingSnapshot
   {
-    ConfigurationMachineSnapshot image;
-    std::vector<std::uint8_t> header_bytes;
+    SnapshotHeader header;
+    nuraft::ptr<nuraft::snapshot> snapshot;
     std::unique_ptr<FileHandle> output;
     std::uint64_t next_object{1};
     bool complete{false};
   };
 
-  ConfigurationMachine::ConfigurationMachine(const std::filesystem::path& database, const std::int32_t node_id,
-                                             AppliedHandler on_applied)
+  ConfigurationMachine::ConfigurationMachine(const std::filesystem::path& database, AppliedHandler on_applied)
     : _database{database}
-      , _node_id{node_id}
       , _on_applied{std::move(on_applied)}
   {
-    if (node_id <= 0)
-    {
-      throw std::invalid_argument{"Raft state machine requires a positive node id"};
-    }
     _writer = std::make_unique<SqliteStorage>(database);
     recover_pending_snapshot();
-    load_durable_snapshot();
+    load_checkpoint();
+    _exporter = std::make_unique<SnapshotExporter>(_database);
     _reader = std::make_unique<SqliteStorage>(database);
     _last_commit_index.store(static_cast<std::uint64_t>(_writer->raft_applied_index()));
-    cleanup_snapshot_files();
   }
 
   ConfigurationMachine::~ConfigurationMachine() noexcept = default;
@@ -513,73 +454,64 @@ namespace cipple::raft
   {
     try
     {
-    ensure_open();
-    const std::span<const std::uint8_t> bytes{data.data_begin(), data.size()};
-    const std::lock_guard lock{_snapshot_mutex};
-    if (obj_id == 0)
-    {
-      if (!is_first_obj)
+      ensure_open();
+      const std::span<const std::uint8_t> bytes{data.data_begin(), data.size()};
+      const std::lock_guard lock{_snapshot_mutex};
+      if (obj_id == 0)
       {
-        throw std::invalid_argument{"snapshot header was not marked as the first object"};
+        if (!is_first_obj || is_last_obj)
+        {
+          throw std::invalid_argument{"invalid snapshot header flags"};
+        }
+        auto incoming{std::make_unique<IncomingSnapshot>()};
+        incoming->header = decode_snapshot_header(bytes);
+        if (incoming->header.metadata != checkpoint_for(s).metadata)
+        {
+          throw std::invalid_argument{"snapshot metadata does not match the Raft envelope"};
+        }
+        incoming->snapshot = deserialize_snapshot_metadata(incoming->header.metadata);
+        discard_incoming();
+        incoming->output = std::make_unique<FileHandle>(pending_snapshot_path(_database), true);
+        _incoming = std::move(incoming);
+        obj_id = 1;
+        return;
       }
-      auto header{decode_snapshot_header(bytes)};
-      validate_metadata_matches(s, header.metadata);
-      discard_incoming();
 
-      auto incoming{std::make_unique<IncomingSnapshot>()};
-      incoming->image.path = pending_snapshot_path(_database);
-      incoming->image.size = header.file_size;
-      incoming->image.sha256 = header.sha256;
-      incoming->image.metadata = std::move(header.metadata);
-      incoming->image.snapshot = deserialize_snapshot_metadata(incoming->image.metadata);
-      incoming->header_bytes.assign(bytes.begin(), bytes.end());
-      incoming->output = std::make_unique<FileHandle>(incoming->image.path, true);
-      _incoming = std::move(incoming);
-      obj_id = 1;
-      return;
-    }
-
-    if (!_incoming || _incoming->image.snapshot->get_last_log_idx() != s.get_last_log_idx() ||
-      _incoming->image.snapshot->get_last_log_term() != s.get_last_log_term() || _incoming->complete)
-    {
-      throw std::invalid_argument{"snapshot chunk has no matching pending transfer"};
-    }
-    auto& incoming{*_incoming};
-    const auto chunk_count{(incoming.image.size + kSnapshotChunkSize - 1) / kSnapshotChunkSize};
-    if (obj_id == 0 || obj_id > chunk_count)
-    {
-      throw std::invalid_argument{"snapshot chunk object id is out of range"};
-    }
-    const auto chunk_index{obj_id - 1};
-    const auto offset{chunk_index * kSnapshotChunkSize};
-    const auto expected{static_cast<std::size_t>(std::min<std::uint64_t>(kSnapshotChunkSize, incoming.image.size - offset))};
-    if (bytes.size() != expected)
-    {
-      throw std::invalid_argument{"snapshot chunk size does not match its manifest"};
-    }
-    incoming.output->write_at(offset, bytes);
-    incoming.next_object = std::max(incoming.next_object, obj_id + 1);
-
-    const bool final_chunk{chunk_index + 1 == chunk_count};
-    if (final_chunk != is_last_obj)
-    {
-      throw std::invalid_argument{"snapshot final-object flag does not match its manifest"};
-    }
-    if (final_chunk)
-    {
-      incoming.output->flush();
-      incoming.output->close();
-      if (sha256_file(incoming.image.path, incoming.image.size) != incoming.image.sha256)
+      if (!_incoming || _incoming->snapshot->get_last_log_idx() != s.get_last_log_idx() ||
+          _incoming->snapshot->get_last_log_term() != s.get_last_log_term() || _incoming->complete)
       {
-        throw std::runtime_error{"received snapshot image digest mismatch"};
+        throw std::invalid_argument{"snapshot chunk has no matching pending transfer"};
       }
-      // This durable completion marker is the recovery boundary. NuRaft compacts
-      // the log before apply_snapshot(), so after this point a restart must be
-      // able to finish installation without any log prefix.
-      write_file_durable(pending_snapshot_done_path(_database), incoming.header_bytes);
-      incoming.complete = true;
-    }
-    obj_id = incoming.next_object;
+      auto& incoming{*_incoming};
+      const auto size{incoming.header.file_size};
+      const auto chunk_count{1 + (size - 1) / kSnapshotChunkSize};
+      if (is_first_obj || obj_id > chunk_count || obj_id > incoming.next_object)
+      {
+        throw std::invalid_argument{"snapshot chunk object id is out of range"};
+      }
+      const auto offset{(obj_id - 1) * kSnapshotChunkSize};
+      const auto expected{static_cast<std::size_t>(std::min<std::uint64_t>(kSnapshotChunkSize, size - offset))};
+      if (bytes.size() != expected || (obj_id == chunk_count) != is_last_obj)
+      {
+        throw std::invalid_argument{"snapshot chunk does not match its manifest"};
+      }
+      incoming.output->write_at(offset, bytes);
+      incoming.next_object = std::max(incoming.next_object, obj_id + 1);
+      if (is_last_obj)
+      {
+        incoming.output->flush();
+        incoming.output.reset();
+        if (sha256_file(pending_snapshot_path(_database), size) != incoming.header.sha256)
+        {
+          throw std::runtime_error{"received snapshot image digest mismatch"};
+        }
+        // NuRaft compacts before calling apply_snapshot. Persist the recovery
+        // marker before acknowledging the last chunk, and remove it only once
+        // the application DB and its embedded checkpoint are both durable.
+        write_file_durable(pending_snapshot_done_path(_database), encode_snapshot_header(incoming.header));
+        incoming.complete = true;
+      }
+      obj_id = incoming.next_object;
     }
     catch (...)
     {
@@ -597,17 +529,15 @@ namespace cipple::raft
       std::unique_ptr<IncomingSnapshot> incoming;
       {
         const std::lock_guard snapshot_lock{_snapshot_mutex};
-        if (!_incoming || !_incoming->complete ||
-          _incoming->image.snapshot->get_last_log_idx() != s.get_last_log_idx() ||
-          _incoming->image.snapshot->get_last_log_term() != s.get_last_log_term())
+        if (!_incoming || !_incoming->complete || _incoming->header.metadata != checkpoint_for(s).metadata)
         {
           throw std::runtime_error{"complete pending snapshot is missing at apply time"};
         }
         incoming = std::move(_incoming);
       }
-      install_recovered_snapshot(incoming->image);
+      install_received_snapshot(*incoming);
       remove_pending_files(_database);
-      _last_commit_index.store(static_cast<std::uint64_t>(_writer->raft_applied_index()));
+      _last_commit_index.store(s.get_last_log_idx());
       notify_applied(std::nullopt);
       return true;
     }
@@ -619,69 +549,93 @@ namespace cipple::raft
     }
   }
 
+  void ConfigurationMachine::serve_snapshot_requests(const std::stop_token stop, const std::function<void()>& refresh)
+  {
+    _exporter->run(stop, [this, &refresh]
+    {
+      {
+        const std::lock_guard lock{_apply_mutex};
+        ensure_open();
+        const auto checkpoint{last_snapshot()};
+        if (checkpoint && checkpoint->get_last_log_idx() == _last_commit_index.load())
+        {
+          _exporter->pin_if_requested(checked_log_index(checkpoint->get_last_log_idx()));
+          return;
+        }
+      }
+      // No historical images exist. NuRaft must select a fresh index, term
+      // and membership and retry object zero under that new identity. Calling
+      // it inside read_logical_snp_obj would re-enter Raft under a peer lock.
+      refresh();
+    });
+  }
+
   int ConfigurationMachine::read_logical_snp_obj(nuraft::snapshot& s, void*& user_snp_ctx, const nuraft::ulong obj_id,
                                                  nuraft::ptr<nuraft::buffer>& data_out, bool& is_last_obj)
   {
     try
     {
+      ensure_open();
+      data_out = nullptr;
+      is_last_obj = false;
       if (!user_snp_ctx)
       {
         const std::lock_guard lock{_snapshot_mutex};
-        const auto entry{_snapshots.find(s.get_last_log_idx())};
-        if (entry == _snapshots.end())
+        if (obj_id != 0 || !_checkpoint || checkpoint_for(*_checkpoint) != checkpoint_for(s))
         {
-          throw std::runtime_error{"requested snapshot is no longer available"};
+          return -1;
         }
-        user_snp_ctx = new OutgoingSnapshot{entry->second};
+        auto image{_exporter->acquire(s.get_last_log_idx())};
+        if (!image)
+        {
+          // NuRaft resets this peer's context and tries again on a heartbeat.
+          return -1;
+        }
+        auto outgoing{std::make_unique<OutgoingSnapshot>(std::move(image), _checkpoint)};
+        user_snp_ctx = outgoing.release();
       }
       const auto& outgoing{*static_cast<const OutgoingSnapshot*>(user_snp_ctx)};
-      const auto& snapshot{outgoing.image};
-      const auto chunk_count{(snapshot.size + kSnapshotChunkSize - 1) / kSnapshotChunkSize};
-      if (obj_id == 0)
+      const auto& image{*outgoing.image};
+      if (s.get_last_log_idx() != image.index || s.get_last_log_term() != outgoing.checkpoint->get_last_log_term())
       {
-        const SnapshotHeader header{snapshot.size, snapshot.sha256, snapshot.metadata};
-        const auto encoded{encode_snapshot_header(header)};
-        data_out = nuraft_buffer(encoded);
-        is_last_obj = false;
-        return 0;
-      }
-      if (obj_id > chunk_count)
-      {
-        data_out = nullptr;
-        is_last_obj = true;
         return -1;
       }
-      const auto chunk_index{obj_id - 1};
-      const auto offset{chunk_index * kSnapshotChunkSize};
-      const auto amount{static_cast<std::size_t>(std::min<std::uint64_t>(kSnapshotChunkSize, snapshot.size - offset))};
-      std::vector<std::uint8_t> bytes(amount);
-      outgoing.file.read_at(offset, bytes);
-      data_out = nuraft_buffer(bytes);
-      is_last_obj = chunk_index + 1 == chunk_count;
+      if (obj_id == 0)
+      {
+        const SnapshotHeader header{image.size, image.sha256, serialize_snapshot_metadata(*outgoing.checkpoint)};
+        data_out = nuraft_buffer(encode_snapshot_header(header));
+        return 0;
+      }
+      const auto chunk_count{1 + (image.size - 1) / kSnapshotChunkSize};
+      if (obj_id > chunk_count)
+      {
+        return -1;
+      }
+      const auto offset{(obj_id - 1) * kSnapshotChunkSize};
+      const auto amount{static_cast<std::size_t>(std::min<std::uint64_t>(kSnapshotChunkSize, image.size - offset))};
+      data_out = nuraft::buffer::alloc(amount);
+      outgoing.file.read_at(offset, {data_out->data_begin(), amount});
+      is_last_obj = obj_id == chunk_count;
       return 0;
     }
-    catch (...)
+    catch (const std::exception& error)
     {
+      std::cerr << "Reading snapshot failed: " << error.what() << '\n';
       data_out = nullptr;
-      is_last_obj = true;
       return -1;
     }
   }
 
   void ConfigurationMachine::free_user_snp_ctx(void*& user_snp_ctx)
   {
-    delete static_cast<OutgoingSnapshot*>(user_snp_ctx);
-    user_snp_ctx = nullptr;
+    const std::lock_guard lock{_snapshot_mutex};
+    const std::unique_ptr<OutgoingSnapshot> outgoing{static_cast<OutgoingSnapshot*>(std::exchange(user_snp_ctx, nullptr))};
   }
 
   nuraft::ptr<nuraft::snapshot> ConfigurationMachine::last_snapshot()
   {
     const std::lock_guard lock{_snapshot_mutex};
-    if (_snapshots.empty())
-    {
-      return nullptr;
-    }
-    return _snapshots.rbegin()->second.snapshot;
+    return _checkpoint;
   }
 
   nuraft::ulong ConfigurationMachine::last_commit_index()
@@ -698,43 +652,21 @@ namespace cipple::raft
     {
       const std::lock_guard lock{_apply_mutex};
       ensure_open();
-      if (s.get_last_log_idx() != _last_commit_index.load() || s.get_last_log_idx() == 0)
-      {
-        when_done(succeeded, error);
-        return;
-      }
-
       const auto index{s.get_last_log_idx()};
-      const auto temporary{snapshot_temp_path(_database, index)};
-      const auto final{snapshot_path(_database, index)};
-      std::error_code ignored;
-      std::filesystem::remove(temporary, ignored);
-      SqliteStorage::ReadSnapshot{_database, checked_log_index(index)}.backup_to(temporary);
-      const auto size{std::filesystem::file_size(temporary)};
-      const auto digest{sha256_file(temporary, size)};
-      rename_replace(temporary, final);
-
-      ConfigurationMachineSnapshot snapshot;
-      snapshot.path = final;
-      snapshot.size = size;
-      snapshot.sha256 = digest;
-      snapshot.metadata = serialize_snapshot_metadata(s);
-      snapshot.snapshot = deserialize_snapshot_metadata(snapshot.metadata);
-      if (snapshot.snapshot->get_last_log_idx() != index || snapshot.snapshot->get_last_log_term() != s.get_last_log_term())
+      if (index != 0 && index == _last_commit_index.load())
       {
-        throw std::runtime_error{"serialized Raft snapshot metadata changed while snapshotting"};
-      }
-      _writer->record_raft_snapshot(snapshot_info(snapshot));
-      {
-        const std::lock_guard snapshot_lock{_snapshot_mutex};
-        _snapshots[index] = snapshot;
-        for (auto it{_snapshots.begin()}; it != _snapshots.end() && _snapshots.size() > 1;)
+        const auto info{checkpoint_for(s)};
+        auto checkpoint{deserialize_snapshot_metadata(info.metadata)};
+        // The durable state machine already contains this prefix. The metadata
+        // alone authorizes prefix compaction, even if no peer needs a copy.
+        _writer->record_raft_checkpoint(info);
         {
-          it = _snapshots.erase(it);
+          const std::lock_guard snapshot_lock{_snapshot_mutex};
+          _checkpoint = std::move(checkpoint);
         }
+        _exporter->pin_if_requested(checked_log_index(index));
+        succeeded = true;
       }
-      cleanup_snapshot_files();
-      succeeded = true;
     }
     catch (const std::exception& failure)
     {
@@ -746,7 +678,7 @@ namespace cipple::raft
 
   bool ConfigurationMachine::chk_create_snapshot()
   {
-    return !_failed.load();
+    return !_failed.load() && _exporter->can_checkpoint();
   }
 
   bool ConfigurationMachine::allow_leadership_transfer()
@@ -760,155 +692,63 @@ namespace cipple::raft
     remove_pending_files(_database);
   }
 
-  void ConfigurationMachine::install_recovered_snapshot(const ConfigurationMachineSnapshot& snapshot)
+  void ConfigurationMachine::install_received_snapshot(const IncomingSnapshot& incoming)
   {
-    const auto info{snapshot_info(snapshot)};
-    const auto index{info.log_index};
+    const auto checkpoint{checkpoint_for(*incoming.snapshot)};
     const auto applied{static_cast<std::uint64_t>(_writer->raft_applied_index())};
-    if (applied < index)
+    if (applied < checkpoint.log_index)
     {
-      _writer->restore_raft_snapshot(snapshot.path, info);
+      _writer->restore_raft_snapshot(pending_snapshot_path(_database), checkpoint);
     }
-    else if (applied == index)
+    else if (applied == checkpoint.log_index)
     {
-      const auto current{_writer->raft_snapshot_info()};
-      if (!current || current->log_index < index)
-      {
-        _writer->record_raft_snapshot(info);
-      }
-      else if (current->log_index == index && (current->sha256 != info.sha256 || current->metadata != info.metadata))
-      {
-        throw std::runtime_error{"durable Raft snapshot metadata conflicts with the pending image"};
-      }
+      // Restart after the atomic SQLite restore but before retiring the marker.
+      _writer->record_raft_checkpoint(checkpoint);
     }
     else
     {
       throw std::runtime_error{"cannot install a snapshot older than the applied state"};
     }
-
-    const auto final{snapshot_path(_database, index)};
-    const auto temporary{snapshot_temp_path(_database, index)};
-    bool valid_final{false};
-    std::error_code error;
-    if (std::filesystem::exists(final, error) && std::filesystem::file_size(final) == info.file_size)
-    {
-      valid_final = sha256_file(final, info.file_size) == info.sha256;
-    }
-    if (!valid_final)
-    {
-      std::filesystem::remove(temporary, error);
-      copy_snapshot_bytes(snapshot.path, temporary);
-      rename_replace(temporary, final);
-      if (sha256_file(final, info.file_size) != info.sha256)
-      {
-        throw std::runtime_error{"published snapshot image digest mismatch"};
-      }
-    }
-
-    ConfigurationMachineSnapshot durable{snapshot};
-    durable.path = final;
     const std::lock_guard lock{_snapshot_mutex};
-    _snapshots[index] = durable;
-    for (auto it{_snapshots.begin()}; it != _snapshots.end() && _snapshots.size() > 1;)
-    {
-      it = _snapshots.erase(it);
-    }
+    _checkpoint = incoming.snapshot;
   }
 
   void ConfigurationMachine::recover_pending_snapshot()
   {
-    const auto done_path{pending_snapshot_done_path(_database)};
-    const auto image_path{pending_snapshot_path(_database)};
-    std::error_code error;
-    if (!std::filesystem::exists(done_path, error))
+    const auto done{pending_snapshot_done_path(_database)};
+    const auto image{pending_snapshot_path(_database)};
+    std::filesystem::remove(append_suffix(done, ".tmp"));
+    if (!std::filesystem::exists(done))
     {
-      std::filesystem::remove(image_path, error);
+      std::filesystem::remove(image);
       return;
     }
-
-    const auto header{decode_snapshot_header(read_file(done_path))};
-    ConfigurationMachineSnapshot pending;
-    pending.path = image_path;
-    pending.size = header.file_size;
-    pending.sha256 = header.sha256;
-    pending.metadata = header.metadata;
-    pending.snapshot = deserialize_snapshot_metadata(pending.metadata);
-    if (!std::filesystem::exists(image_path, error) || sha256_file(image_path, pending.size) != pending.sha256)
+    IncomingSnapshot pending;
+    pending.header = decode_snapshot_header(read_marker(done));
+    pending.snapshot = deserialize_snapshot_metadata(pending.header.metadata);
+    if (sha256_file(image, pending.header.file_size) != pending.header.sha256)
     {
-      throw std::runtime_error{"complete pending Raft snapshot is missing or corrupt; refusing to open state machine"};
+      throw std::runtime_error{"complete pending Raft snapshot is corrupt; refusing to open state machine"};
     }
-
-    const auto index{pending.snapshot->get_last_log_idx()};
-    const auto applied{static_cast<std::uint64_t>(_writer->raft_applied_index())};
-    const auto current{_writer->raft_snapshot_info()};
-    if (applied > index || (current && current->log_index > index))
+    if (static_cast<std::uint64_t>(_writer->raft_applied_index()) <= pending.snapshot->get_last_log_idx())
     {
-      remove_pending_files(_database);
-      return;
+      install_received_snapshot(pending);
     }
-    install_recovered_snapshot(pending);
     remove_pending_files(_database);
   }
 
-  void ConfigurationMachine::load_durable_snapshot()
+  void ConfigurationMachine::load_checkpoint()
   {
-    const auto info{_writer->raft_snapshot_info()};
+    const auto info{_writer->raft_checkpoint()};
     if (!info)
     {
       return;
     }
-    const auto path{snapshot_path(_database, info->log_index)};
-    std::error_code error;
-    if (!std::filesystem::exists(path, error) || sha256_file(path, info->file_size) != info->sha256)
+    auto checkpoint{deserialize_snapshot_metadata(info->metadata)};
+    if (checkpoint_for(*checkpoint) != *info)
     {
-      throw std::runtime_error{"durable Raft snapshot image is missing or corrupt"};
+      throw std::runtime_error{"Raft checkpoint does not match the persisted state machine"};
     }
-    ConfigurationMachineSnapshot snapshot;
-    snapshot.path = path;
-    snapshot.size = info->file_size;
-    snapshot.sha256 = info->sha256;
-    snapshot.metadata = info->metadata;
-    snapshot.snapshot = deserialize_snapshot_metadata(snapshot.metadata);
-    if (snapshot.snapshot->get_last_log_idx() != info->log_index || snapshot.snapshot->get_last_log_term() != info->log_term)
-    {
-      throw std::runtime_error{"durable Raft snapshot metadata does not match storage state"};
-    }
-    const std::lock_guard lock{_snapshot_mutex};
-    _snapshots[info->log_index] = std::move(snapshot);
-  }
-
-  void ConfigurationMachine::cleanup_snapshot_files() const noexcept
-  {
-    std::error_code error;
-    const auto parent{_database.parent_path()};
-    if (parent.empty() || !std::filesystem::exists(parent, error))
-    {
-      return;
-    }
-    const auto prefix{_database.filename().wstring() + L".snapshot."};
-    const auto pending{pending_snapshot_path(_database).filename().wstring()};
-    const auto pending_done{pending_snapshot_done_path(_database).filename().wstring()};
-    std::vector<std::wstring> keep;
-    {
-      const std::lock_guard lock{_snapshot_mutex};
-      for (const auto& [index, snapshot] : _snapshots)
-      {
-        keep.push_back(snapshot_path(_database, index).filename().wstring());
-      }
-    }
-    for (const auto& entry : std::filesystem::directory_iterator{parent, error})
-    {
-      if (error || !entry.is_regular_file(error))
-      {
-        continue;
-      }
-      const auto name{entry.path().filename().wstring()};
-      if (!name.starts_with(prefix) || name == pending || name == pending_done ||
-        std::ranges::find(keep, name) != keep.end())
-      {
-        continue;
-      }
-      std::filesystem::remove(entry.path(), error);
-    }
+    _checkpoint = std::move(checkpoint);
   }
 }

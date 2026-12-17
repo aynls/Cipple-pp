@@ -1,5 +1,4 @@
 #pragma once
-#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -45,14 +44,13 @@ namespace cipple::storage
       bool data_changed{false};
     };
 
-    struct RaftSnapshotInfo
+    struct RaftCheckpoint
     {
       std::uint64_t log_index{0};
       std::uint64_t log_term{0};
-      std::uint64_t file_size{0};
-      std::array<std::uint8_t, 32> sha256{};
       // Serialized nuraft::snapshot, including its log index, term and cluster config.
       std::vector<std::uint8_t> metadata;
+      bool operator==(const RaftCheckpoint&) const noexcept;
     };
 
     // Opens a file-backed Raft state machine and requires WAL mode.
@@ -70,12 +68,10 @@ namespace cipple::storage
     void apply_raft_progress(std::int64_t log_index);
 
     std::int64_t raft_applied_index() const;
-    std::optional<RaftSnapshotInfo> raft_snapshot_info() const;
-    void record_raft_snapshot(const RaftSnapshotInfo& snapshot);
-    // Restores a complete SQLite snapshot image, then records its Raft metadata.
-    // A crash between those two durable steps is repaired from the pending image
-    // before the state machine is opened again.
-    void restore_raft_snapshot(const std::filesystem::path& image, const RaftSnapshotInfo& snapshot);
+    std::optional<RaftCheckpoint> raft_checkpoint() const;
+    void record_raft_checkpoint(const RaftCheckpoint& checkpoint);
+    // The image already contains its exact checkpoint. Restore both atomically.
+    void restore_raft_snapshot(const std::filesystem::path& image, const RaftCheckpoint& checkpoint);
 
     // A dedicated WAL reader fixes one applied prefix while the live writer advances.
     class ReadSnapshot;

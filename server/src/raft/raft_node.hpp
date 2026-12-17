@@ -8,13 +8,10 @@
 #include <string>
 #include <vector>
 
-namespace nuraft
-{
-  class state_machine;
-}
-
 namespace cipple::raft
 {
+  class ConfigurationMachine;
+
   using Completion = std::function<void(std::optional<std::vector<std::uint8_t>>)>;
 
   struct RaftMember
@@ -46,7 +43,7 @@ namespace cipple::raft
   class RaftNode final
   {
   public:
-    RaftNode(const RaftOptions& options, std::shared_ptr<nuraft::state_machine> state_machine);
+    RaftNode(const RaftOptions& options, std::shared_ptr<ConfigurationMachine> state_machine);
     ~RaftNode() noexcept;
 
     RaftNode(const RaftNode&) = delete;

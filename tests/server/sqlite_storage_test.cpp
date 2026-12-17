@@ -105,6 +105,58 @@ namespace
     EXPECT_FALSE(retry.data_changed);
   }
 
+  TEST_F(SqliteStorageTest, OnlyCheckpointsTheExactAppliedPrefixAndKeepsItAcrossRestart)
+  {
+    const SqliteStorage::RaftCheckpoint checkpoint{12, 3, {1, 2, 3}};
+    {
+      SqliteStorage writer{_path};
+      EXPECT_FALSE(writer.raft_checkpoint());
+      writer.apply_raft_progress(11);
+      EXPECT_THROW(writer.record_raft_checkpoint(checkpoint), std::runtime_error);
+      writer.apply_raft_progress(12);
+      writer.record_raft_checkpoint(checkpoint);
+      writer.record_raft_checkpoint(checkpoint);
+      EXPECT_THROW(writer.record_raft_checkpoint({12, 4, {1, 2, 3}}), std::runtime_error);
+      EXPECT_THROW(writer.record_raft_checkpoint({12, 3, {4}}), std::runtime_error);
+      writer.apply_raft_progress(13);
+      EXPECT_THROW(writer.record_raft_checkpoint(checkpoint), std::runtime_error);
+    }
+    SqliteStorage reopened{_path};
+    EXPECT_EQ(reopened.raft_applied_index(), 13);
+    EXPECT_EQ(reopened.raft_checkpoint(), checkpoint);
+    EXPECT_FALSE(std::filesystem::exists(_image));
+  }
+
+  TEST_F(SqliteStorageTest, InstallsCheckpointAndDataTogetherOnlyForMatchingNewerImages)
+  {
+    const SqliteStorage::RaftCheckpoint checkpoint{8, 2, {1, 2}};
+    const auto original{update("recovered")};
+    {
+      SqliteStorage source{_image};
+      ASSERT_TRUE(source.apply_raft_mutation(original, kCommandHash, {8, kNowMs}).data_changed);
+      source.record_raft_checkpoint(checkpoint);
+    }
+    SqliteStorage destination{_path};
+    ASSERT_TRUE(destination.apply_raft_mutation(update("local"), kCommandHash, {3, kNowMs - 1}).data_changed);
+    EXPECT_THROW(destination.restore_raft_snapshot(_image, {9, 2, {1, 2}}), std::runtime_error);
+    EXPECT_THROW(destination.restore_raft_snapshot(_image, {8, 3, {1, 2}}), std::runtime_error);
+    EXPECT_THROW(destination.restore_raft_snapshot(_image, {8, 2, {1, 3}}), std::runtime_error);
+    EXPECT_EQ(destination.read_state("app", "key").value(), "local");
+    EXPECT_FALSE(destination.raft_checkpoint());
+
+    destination.restore_raft_snapshot(_image, checkpoint);
+    EXPECT_EQ(destination.raft_applied_index(), 8);
+    EXPECT_EQ(destination.raft_checkpoint(), checkpoint);
+    EXPECT_EQ(destination.read_state("app", "key").value(), "recovered");
+    EXPECT_EQ(scalar("SELECT applied_time_ms FROM raft_state"), kNowMs);
+    EXPECT_EQ(scalar("SELECT COUNT(*) FROM request_result"), 1);
+    const auto retry{destination.apply_raft_mutation(original, kCommandHash, {9, kNowMs - 5})};
+    EXPECT_EQ(retry.result.revision(), 8);
+    EXPECT_FALSE(retry.data_changed);
+    EXPECT_THROW(destination.restore_raft_snapshot(_image, checkpoint), std::runtime_error);
+    EXPECT_EQ(destination.raft_applied_index(), 9);
+  }
+
   TEST_F(SqliteStorageTest, RollsBackRaftMutationWhenCommitFails)
   {
     SqliteStorage writer{_path};

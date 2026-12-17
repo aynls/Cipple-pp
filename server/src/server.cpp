@@ -215,7 +215,7 @@ namespace cipple::server
 
     const auto changes{std::make_shared<PendingChanges>()};
     server->_machine = std::make_shared<raft::ConfigurationMachine>(
-      path, options.node_id,
+      path,
       [&context, weak{server->weak_from_this()}, changes](std::optional<ConfigKey> key)
       {
         const std::lock_guard lock{changes->mutex};

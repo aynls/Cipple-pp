@@ -2,16 +2,14 @@
 #include <libnuraft/snapshot.hxx>
 #include <libnuraft/state_machine.hxx>
 
-#include <array>
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <vector>
+#include <stop_token>
 
 #include "entity/configuration_state.hpp"
 
@@ -22,7 +20,7 @@ namespace cipple::storage
 
 namespace cipple::raft
 {
-  struct ConfigurationMachineSnapshot;
+  class SnapshotExporter;
 
   // Persistent state machine for committed application messages. Construct this
   // before RaftNode: construction synchronously reconciles any complete inbound
@@ -35,11 +33,14 @@ namespace cipple::raft
     // A full snapshot invalidates every subscribed key.
     using AppliedHandler = std::function<void(std::optional<entity::ConfigKey>)>;
 
-    ConfigurationMachine(const std::filesystem::path& database, std::int32_t node_id,
-                         AppliedHandler on_applied);
+    ConfigurationMachine(const std::filesystem::path& database, AppliedHandler on_applied);
     ~ConfigurationMachine() noexcept override;
 
     storage::SqliteStorage& reader() const noexcept;
+
+    // Run outside NuRaft callbacks. refresh asks Raft for the current applied
+    // index, term and membership if the previous checkpoint is already stale.
+    void serve_snapshot_requests(std::stop_token stop, const std::function<void()>& refresh);
 
     nuraft::ptr<nuraft::buffer> commit(nuraft::ulong log_idx, nuraft::buffer& data) override;
     nuraft::ptr<nuraft::buffer> pre_commit(nuraft::ulong log_idx, nuraft::buffer& data) override;
@@ -63,23 +64,22 @@ namespace cipple::raft
     struct IncomingSnapshot;
 
     void recover_pending_snapshot();
-    void install_recovered_snapshot(const ConfigurationMachineSnapshot& snapshot);
-    void load_durable_snapshot();
-    void cleanup_snapshot_files() const noexcept;
+    void install_received_snapshot(const IncomingSnapshot& incoming);
+    void load_checkpoint();
     void discard_incoming();
     void notify_applied(std::optional<entity::ConfigKey> key) const noexcept;
     void fail() noexcept;
     void ensure_open() const;
 
     const std::filesystem::path _database;
-    const std::int32_t _node_id;
     AppliedHandler _on_applied;
     std::unique_ptr<storage::SqliteStorage> _writer;
     std::unique_ptr<storage::SqliteStorage> _reader;
 
     std::mutex _apply_mutex;
     mutable std::mutex _snapshot_mutex;
-    std::map<std::uint64_t, ConfigurationMachineSnapshot> _snapshots;
+    nuraft::ptr<nuraft::snapshot> _checkpoint;
+    std::unique_ptr<SnapshotExporter> _exporter;
     std::unique_ptr<IncomingSnapshot> _incoming;
     std::atomic<std::uint64_t> _last_commit_index{0};
     std::atomic_bool _failed{false};

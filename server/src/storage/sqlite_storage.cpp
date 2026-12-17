@@ -3,6 +3,7 @@
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -44,14 +45,11 @@ namespace cipple::storage
         applied_time_ms INTEGER NOT NULL DEFAULT 0 CHECK (applied_time_ms >= 0),
         snapshot_log_index INTEGER NOT NULL,
         snapshot_log_term INTEGER NOT NULL,
-        snapshot_file_size INTEGER NOT NULL,
-        snapshot_sha256 BLOB,
         snapshot_metadata BLOB,
+        CHECK (snapshot_log_index BETWEEN 0 AND applied_index),
         CHECK (
-          (snapshot_log_index = 0 AND snapshot_log_term = 0 AND snapshot_file_size = 0
-            AND snapshot_sha256 IS NULL AND snapshot_metadata IS NULL)
-          OR (snapshot_log_index > 0 AND snapshot_file_size > 0
-            AND typeof(snapshot_sha256) = 'blob' AND length(snapshot_sha256) = 32
+          (snapshot_log_index = 0 AND snapshot_log_term = 0 AND snapshot_metadata IS NULL)
+          OR (snapshot_log_index > 0 AND snapshot_log_term > 0
             AND typeof(snapshot_metadata) = 'blob' AND length(snapshot_metadata) > 0)
         )
       ) WITHOUT ROWID;
@@ -211,8 +209,7 @@ namespace cipple::storage
         SELECT application_name, key, value, modification_revision FROM configuration LIMIT 0;
         SELECT uuid, command_hash, status, log_index FROM request_result LIMIT 0;
         SELECT id, applied_index, applied_time_ms,
-               snapshot_log_index, snapshot_log_term, snapshot_file_size,
-               snapshot_sha256, snapshot_metadata
+               snapshot_log_index, snapshot_log_term, snapshot_metadata
           FROM raft_state LIMIT 0;
       )sql", "check storage schema");
     }
@@ -220,7 +217,7 @@ namespace cipple::storage
     struct RaftStateRow
     {
       std::int64_t applied_index{0};
-      SqliteStorage::RaftSnapshotInfo snapshot;
+      SqliteStorage::RaftCheckpoint checkpoint;
     };
 
     std::array<std::uint8_t, kSha256Length> copy_sha256(const std::string_view bytes, const char* what)
@@ -239,8 +236,7 @@ namespace cipple::storage
       const Statement query{
         db, R"sql(
         SELECT applied_index,
-               snapshot_log_index, snapshot_log_term, snapshot_file_size,
-               snapshot_sha256, snapshot_metadata
+               snapshot_log_index, snapshot_log_term, snapshot_metadata
         FROM raft_state WHERE id = 1
       )sql"
       };
@@ -257,23 +253,20 @@ namespace cipple::storage
       }
       const auto snapshot_index{query.integer(1)};
       const auto snapshot_term{query.integer(2)};
-      const auto snapshot_size{query.integer(3)};
-      if (snapshot_index < 0 || snapshot_term < 0 || snapshot_size < 0)
+      if (snapshot_index < 0 || snapshot_index > state.applied_index || snapshot_term < 0)
       {
-        throw std::runtime_error{"Raft snapshot state contains a negative value"};
+        throw std::runtime_error{"Raft checkpoint is outside the applied prefix"};
       }
-      state.snapshot.log_index = static_cast<std::uint64_t>(snapshot_index);
-      state.snapshot.log_term = static_cast<std::uint64_t>(snapshot_term);
-      state.snapshot.file_size = static_cast<std::uint64_t>(snapshot_size);
       if (snapshot_index != 0)
       {
-        state.snapshot.sha256 = copy_sha256(query.bytes(4), "raft_state.snapshot_sha256");
-        const auto metadata{query.bytes(5)};
-        state.snapshot.metadata.assign(metadata.begin(), metadata.end());
-        if (state.snapshot.metadata.empty())
+        const auto metadata{query.bytes(3)};
+        if (snapshot_term == 0 || metadata.empty())
         {
-          throw std::runtime_error{"Raft snapshot metadata is empty"};
+          throw std::runtime_error{"Raft checkpoint is incomplete"};
         }
+        state.checkpoint.log_index = static_cast<std::uint64_t>(snapshot_index);
+        state.checkpoint.log_term = static_cast<std::uint64_t>(snapshot_term);
+        state.checkpoint.metadata.assign(metadata.begin(), metadata.end());
       }
       return state;
     }
@@ -282,10 +275,8 @@ namespace cipple::storage
     {
       const Statement insert{
         db, R"sql(
-        INSERT INTO raft_state(id, applied_index,
-                               snapshot_log_index, snapshot_log_term, snapshot_file_size,
-                               snapshot_sha256, snapshot_metadata)
-        VALUES (1, 0, 0, 0, 0, NULL, NULL)
+        INSERT INTO raft_state(id, applied_index, snapshot_log_index, snapshot_log_term)
+        VALUES (1, 0, 0, 0)
       )sql"
       };
       insert.execute();
@@ -460,16 +451,18 @@ namespace cipple::storage
       check(destination, finished, "finish SQLite backup");
     }
 
-    void validate_snapshot_info(const SqliteStorage::RaftSnapshotInfo& snapshot)
+    void validate_checkpoint(const SqliteStorage::RaftCheckpoint& checkpoint)
     {
       constexpr auto max{static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())};
-      if (snapshot.log_index == 0 || snapshot.log_index > max || snapshot.log_term > max ||
-        snapshot.file_size == 0 || snapshot.file_size > max || snapshot.metadata.empty())
+      if (checkpoint.log_index == 0 || checkpoint.log_index > max || checkpoint.log_term == 0 ||
+          checkpoint.log_term > max || checkpoint.metadata.empty())
       {
-        throw std::invalid_argument{"invalid Raft snapshot metadata"};
+        throw std::invalid_argument{"invalid Raft checkpoint"};
       }
     }
   }
+
+  bool SqliteStorage::RaftCheckpoint::operator==(const RaftCheckpoint&) const noexcept = default;
 
   SqliteStorage::SqliteStorage(const std::filesystem::path& path)
   {
@@ -610,41 +603,37 @@ namespace cipple::storage
     return read_raft_state(_db.get()).applied_index;
   }
 
-  std::optional<SqliteStorage::RaftSnapshotInfo> SqliteStorage::raft_snapshot_info() const
+  std::optional<SqliteStorage::RaftCheckpoint> SqliteStorage::raft_checkpoint() const
   {
     const std::lock_guard lock{_mutex};
-    auto snapshot{read_raft_state(_db.get()).snapshot};
-    if (snapshot.log_index == 0)
+    auto checkpoint{read_raft_state(_db.get()).checkpoint};
+    if (checkpoint.log_index == 0)
     {
       return std::nullopt;
     }
-    return snapshot;
+    return checkpoint;
   }
 
-  void SqliteStorage::record_raft_snapshot(const RaftSnapshotInfo& snapshot)
+  void SqliteStorage::record_raft_checkpoint(const RaftCheckpoint& checkpoint)
   {
-    validate_snapshot_info(snapshot);
+    validate_checkpoint(checkpoint);
     const std::lock_guard lock{_mutex};
     auto* db{_db.get()};
     const Transaction transaction{db};
     const Statement update{
       db, R"sql(
-      UPDATE raft_state SET snapshot_log_index = ?1, snapshot_log_term = ?2,
-                            snapshot_file_size = ?3, snapshot_sha256 = ?4, snapshot_metadata = ?5
-      WHERE id = 1
+      UPDATE raft_state SET snapshot_log_index = ?1, snapshot_log_term = ?2, snapshot_metadata = ?3
+      WHERE id = 1 AND applied_index = ?1
+        AND (snapshot_log_index < ?1 OR (snapshot_log_term = ?2 AND snapshot_metadata = ?3))
     )sql"
     };
-    update.bind(1, static_cast<std::int64_t>(snapshot.log_index));
-    update.bind(2, static_cast<std::int64_t>(snapshot.log_term));
-    update.bind(3, static_cast<std::int64_t>(snapshot.file_size));
-    const std::string_view digest{reinterpret_cast<const char*>(snapshot.sha256.data()), snapshot.sha256.size()};
-    update.bind_bytes(4, digest);
-    const std::string_view metadata{reinterpret_cast<const char*>(snapshot.metadata.data()), snapshot.metadata.size()};
-    update.bind_bytes(5, metadata);
+    update.bind(1, static_cast<std::int64_t>(checkpoint.log_index));
+    update.bind(2, static_cast<std::int64_t>(checkpoint.log_term));
+    update.bind_bytes(3, {reinterpret_cast<const char*>(checkpoint.metadata.data()), checkpoint.metadata.size()});
     update.execute();
     if (sqlite3_changes(db) != 1)
     {
-      throw std::runtime_error{"Raft snapshot metadata update did not affect exactly one row"};
+      throw std::runtime_error{"Raft checkpoint does not match the applied prefix"};
     }
     transaction.commit();
   }
@@ -687,31 +676,33 @@ namespace cipple::storage
     }
   }
 
-  void SqliteStorage::restore_raft_snapshot(const std::filesystem::path& image, const RaftSnapshotInfo& snapshot)
+  void SqliteStorage::restore_raft_snapshot(const std::filesystem::path& image, const RaftCheckpoint& checkpoint)
   {
-    validate_snapshot_info(snapshot);
+    validate_checkpoint(checkpoint);
+    const std::lock_guard lock{_mutex};
+    const auto utf8_path{image.u8string()};
+    sqlite3* raw_source{nullptr};
+    const auto open_result{
+      sqlite3_open_v2(reinterpret_cast<const char*>(utf8_path.c_str()), &raw_source, SQLITE_OPEN_READONLY, nullptr)
+    };
+    const std::unique_ptr<sqlite3, CloseDatabase> source_db{raw_source};
+    check(raw_source, open_result, "open Raft snapshot image");
+    execute_sql(raw_source, "BEGIN", "pin incoming snapshot");
+    check_schema(raw_source);
+    const auto source{read_raft_state(raw_source)};
+    if (source.applied_index != static_cast<std::int64_t>(checkpoint.log_index) || source.checkpoint != checkpoint)
     {
-      const std::lock_guard lock{_mutex};
-      const auto utf8_path{image.u8string()};
-      sqlite3* raw_source{nullptr};
-      const auto open_result{
-        sqlite3_open_v2(reinterpret_cast<const char*>(utf8_path.c_str()), &raw_source,
-                        SQLITE_OPEN_READONLY, nullptr)
-      };
-      const std::unique_ptr<sqlite3, decltype(&sqlite3_close)> source_db{raw_source, sqlite3_close};
-      check(raw_source, open_result, "open Raft snapshot image");
-      check_schema(raw_source);
-      if (read_raft_state(raw_source).applied_index != static_cast<std::int64_t>(snapshot.log_index))
-      {
-        throw std::runtime_error{"Raft snapshot image applied index does not match its metadata"};
-      }
-
-      copy_database(raw_source, _db.get());
-      if (read_raft_state(_db.get()).applied_index != static_cast<std::int64_t>(snapshot.log_index))
-      {
-        throw std::runtime_error{"restored Raft snapshot has an unexpected applied index"};
-      }
+      throw std::runtime_error{"Raft snapshot image does not match its checkpoint"};
     }
-    record_raft_snapshot(snapshot);
+    if (read_raft_state(_db.get()).applied_index >= source.applied_index)
+    {
+      throw std::runtime_error{"Raft snapshot must advance the applied prefix"};
+    }
+    copy_database(raw_source, _db.get());
+    const auto restored{read_raft_state(_db.get())};
+    if (restored.applied_index != source.applied_index || restored.checkpoint != checkpoint)
+    {
+      throw std::runtime_error{"restored Raft snapshot has an unexpected checkpoint"};
+    }
   }
 }

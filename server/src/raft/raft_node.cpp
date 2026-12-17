@@ -1,6 +1,7 @@
 #include "raft/raft_node.hpp"
 
 #include "binary/buffer_writer.hpp"
+#include "raft/configuration_machine.hpp"
 #include "raft/raft_persistence.hpp"
 
 #include <libnuraft/asio_service.hxx>
@@ -83,7 +84,7 @@ namespace cipple::raft
   class RaftNode::Impl
   {
   public:
-    Impl(const RaftOptions& options, std::shared_ptr<nuraft::state_machine> state_machine)
+    Impl(const RaftOptions& options, std::shared_ptr<ConfigurationMachine> state_machine)
       : _state{std::make_shared<SharedState>()}
         , _standalone{options.members.size() == 1}
     {
@@ -100,7 +101,7 @@ namespace cipple::raft
       {
         _state_manager = std::make_shared<RaftStateManager>(options);
         const auto log_store{std::static_pointer_cast<RaftLogStore>(_state_manager->load_log_store())};
-        reconcile_snapshot(*state_machine, *log_store);
+        reconcile_checkpoint(*state_machine, *log_store);
 
         _logger = nuraft::cs_new<RaftEventLogger>();
         nuraft::asio_service::options asio_options;
@@ -154,7 +155,7 @@ namespace cipple::raft
         };
 
         nuraft::ptr<nuraft::state_mgr> state_mgr{_state_manager};
-        nuraft::ptr<nuraft::state_machine> machine{std::move(state_machine)};
+        nuraft::ptr<nuraft::state_machine> machine{state_machine};
         nuraft::ptr<nuraft::rpc_listener> listener{_listener};
         nuraft::ptr<nuraft::logger> logger{_logger};
         nuraft::ptr<nuraft::rpc_client_factory> client_factory{_asio_service};
@@ -165,6 +166,18 @@ namespace cipple::raft
         }};
         if (_listener)
         {
+          _snapshot_worker = std::jthread{[this, state_machine](const std::stop_token stop)
+          {
+            state_machine->serve_snapshot_requests(stop, [this]
+            {
+              if (_server->is_leader())
+              {
+                nuraft::raft_server::create_snapshot_options refresh;
+                refresh.serialize_commit_ = true;
+                _server->create_snapshot(refresh);
+              }
+            });
+          }};
           _listener->listen(_server);
         }
         _worker = std::thread{[this] { run(); }};
@@ -254,21 +267,21 @@ namespace cipple::raft
     }
 
   private:
-    void reconcile_snapshot(nuraft::state_machine& machine, RaftLogStore& store) const
+    void reconcile_checkpoint(nuraft::state_machine& machine, RaftLogStore& store) const
     {
       const auto applied{machine.last_commit_index()};
-      const auto snapshot{machine.last_snapshot()};
-      if (snapshot)
+      const auto checkpoint{machine.last_snapshot()};
+      if (checkpoint)
       {
-        const auto index{snapshot->get_last_log_idx()};
-        const auto& config{snapshot->get_last_config()};
+        const auto index{checkpoint->get_last_log_idx()};
+        const auto& config{checkpoint->get_last_config()};
         if (index > applied || index < store.start_index() - 1 || !config)
         {
-          throw std::runtime_error{"Raft snapshot does not match the persisted state machine and log"};
+          throw std::runtime_error{"Raft checkpoint does not match the persisted state machine and log"};
         }
         _state_manager->check_config(*config);
         // Complete a crash-interrupted install before NuRaft starts elections.
-        store.expect_snapshot(index, snapshot->get_last_log_term());
+        store.expect_snapshot(index, checkpoint->get_last_log_term());
         store.compact(index);
         if (config->get_log_idx() > _state_manager->load_config()->get_log_idx())
         {
@@ -277,11 +290,11 @@ namespace cipple::raft
       }
       else if (store.start_index() > 1)
       {
-        throw std::runtime_error{"Raft log was compacted without an available state machine snapshot"};
+        throw std::runtime_error{"Raft log was compacted without an available state machine checkpoint"};
       }
       if (applied < store.start_index() - 1 || applied >= store.next_slot())
       {
-        throw std::runtime_error{"Raft state machine index is outside the persisted log and snapshot"};
+        throw std::runtime_error{"Raft state machine index is outside the persisted log and checkpoint"};
       }
     }
 
@@ -427,6 +440,11 @@ namespace cipple::raft
 
     void shutdown_nuraft() noexcept
     {
+      if (_snapshot_worker.joinable())
+      {
+        _snapshot_worker.request_stop();
+        _snapshot_worker.join();
+      }
       if (_listener)
       {
         close_nuraft_part([this] { _listener->stop(); });
@@ -461,12 +479,13 @@ namespace cipple::raft
     nuraft::ptr<nuraft::rpc_listener> _listener;
     mutable std::mutex _server_mutex;
     nuraft::ptr<nuraft::raft_server> _server;
+    std::jthread _snapshot_worker;
     std::thread _worker;
     std::mutex _stop_mutex;
     bool _stop_started{false};
   };
 
-  RaftNode::RaftNode(const RaftOptions& options, std::shared_ptr<nuraft::state_machine> state_machine)
+  RaftNode::RaftNode(const RaftOptions& options, std::shared_ptr<ConfigurationMachine> state_machine)
     : _impl{std::make_unique<Impl>(options, std::move(state_machine))}
   {
   }
