@@ -162,7 +162,9 @@ namespace cipple::raft
         // Ask the state machine after every commit. It checks both distance
         // and payload bytes, including the applied prefix recovered at startup.
         params.snapshot_distance_ = 1;
-        params.reserved_log_items_ = 1;
+        // The checkpoint carries its own last term. Keeping its payload
+        // would allow NuRaft to request a predecessor term already removed.
+        params.reserved_log_items_ = 0;
         params.client_req_timeout_ = kClientRequestTimeoutMs;
         params.auto_forwarding_ = false;
         params.auto_adjust_quorum_for_small_cluster_ = false;

@@ -71,6 +71,30 @@ namespace
     EXPECT_EQ(log->payload_bytes_after(3, 3), 0);
   }
 
+  TEST_F(RaftPersistenceTest, CompactedPrefixRetainsOnlyItsFinalTermAcrossRestart)
+  {
+    {
+      RaftStateManager state{_options};
+      vote_for_self(state);
+      const auto store{state.load_log_store()};
+      append(*store, 4);
+      append(*store, 5);
+      ASSERT_TRUE(store->compact(2));
+      EXPECT_FALSE(store->entry_at(2));
+      EXPECT_EQ(store->next_slot(), 3);
+      EXPECT_EQ(store->term_at(2), 5);
+      EXPECT_EQ(store->log_entries_ext(2, 3, -1), nullptr);
+    }
+    RaftStateManager reopened{_options};
+    const auto store{reopened.load_log_store()};
+    EXPECT_EQ(store->last_entry()->get_term(), 5);
+    EXPECT_EQ(store->term_at(1), 0);
+    EXPECT_EQ(store->term_at(2), 5);
+    append(*store, 6);
+    EXPECT_EQ(store->term_at(2), 5);
+    EXPECT_EQ(store->term_at(3), 6);
+  }
+
   TEST_F(RaftPersistenceTest, InstalledSnapshotDiscardsConflictingSuffixAndKeepsTermAfterReopen)
   {
     {

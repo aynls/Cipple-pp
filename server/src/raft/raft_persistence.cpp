@@ -718,7 +718,7 @@ namespace cipple::raft
       throw std::invalid_argument{"Raft log range end precedes start"};
     }
     auto result{nuraft::cs_new<std::vector<nuraft::ptr<nuraft::log_entry>>>()};
-    if (start == end || batch_size_hint_in_bytes < 0)
+    if (start == end)
     {
       return result;
     }
@@ -726,6 +726,10 @@ namespace cipple::raft
     if (start < _start_index.load())
     {
       return nullptr;
+    }
+    if (batch_size_hint_in_bytes < 0)
+    {
+      return result;
     }
     const Statement query{
       _database->db(), R"sql(
@@ -783,18 +787,13 @@ namespace cipple::raft
 
   nuraft::ulong RaftLogStore::term_at(const nuraft::ulong index)
   {
-    if (index < _start_index.load())
-    {
-      return 0;
-    }
     const std::lock_guard lock{_database->mutex};
-    const Statement query{_database->db(), "SELECT term FROM raft_log WHERE idx = ?1"};
-    query.bind(1, checked_i64(index, "log index"));
-    if (!query.next())
+    const auto start{_start_index.load()};
+    if (index < start)
     {
-      return 0;
+      return index == start - 1 ? _boundary_term : 0;
     }
-    return checked_ulong(query.integer(0), "term");
+    return term_unlocked(_database->db(), index);
   }
 
   nuraft::ptr<nuraft::buffer> RaftLogStore::pack(const nuraft::ulong index, const nuraft::int32 cnt)

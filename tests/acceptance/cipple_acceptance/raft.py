@@ -379,9 +379,40 @@ def expired_retry(cluster: Cluster) -> None:
 
 
 def log_range(path: Path) -> tuple[int, int]:
-    # The minimum retained log index must pass the stopped node's last entry.
-    minimum, maximum = rows(path, "SELECT MIN(idx), MAX(idx) FROM raft_log")[0]
-    return minimum or 0, maximum or 0
+    # A fully compacted suffix is empty. Its next slot still follows the checkpoint.
+    start, minimum, maximum = rows(path, "SELECT (SELECT value FROM raft_meta WHERE key='start_index'), "
+                                         "MIN(idx), MAX(idx) FROM raft_log")[0]
+    assert minimum is None or minimum == start, (minimum, start)
+    return start, maximum if maximum is not None else start - 1
+
+
+def empty_log_election(cluster: Cluster) -> None:
+    def start_all():
+        for node in range(3):
+            cluster.start(node, "--snapshot-distance", "1")
+
+    start_all()
+    leader = cluster.leader()
+    for run in range(2):
+        value = bytes([run])
+        mutation = write_id()
+        result = decode_write(cluster.request(leader, put_request(mutation, APP, b"empty", value)), PUT_RESPONSE)
+        assert result.status == 1, result
+
+        def compacted():
+            return all(cluster.committed_index(node, mutation) == result.revision
+                       and log_range(Path(str(cluster.db(node)) + ".raft")) == (result.revision + 1, result.revision)
+                       for node in cluster.nodes)
+
+        eventually(compacted, "the checkpoint did not retire the entire prefix")
+        if run == 0:
+            cluster.close()
+            start_all()
+        else:
+            cluster.stop(leader)
+        leader = cluster.leader()
+        current = decode_get(cluster.request(leader, get_request(uuid.uuid4(), APP, b"empty")))
+        assert current.value == value and current.modified == result.revision, current
 
 
 def checkpoint_restart(cluster: Cluster) -> None:
@@ -415,7 +446,7 @@ def checkpoint_restart(cluster: Cluster) -> None:
                                               "length(snapshot_metadata) FROM raft_state")[0]
         first, last = log_range(Path(str(db) + ".raft"))
         assert 0 <= applied - index < 16 and index >= 48 * (run + 1), (index, applied)
-        assert term > 0 and size > 0 and index <= first <= last == applied, (term, size, first, last)
+        assert term > 0 and size > 0 and index + 1 == first and last == applied, (term, size, first, last)
         assert notes.read_bytes() == b"unrelated"
         assert list(cluster.directory.glob("*.snapshot.*")) == [notes]
         cluster.observations.append(f"run {run + 1}, checkpoint {index}, term {term}, "
@@ -531,7 +562,7 @@ def run_raft(server: Path, client: Path, work: Path, env: dict[str, str]) -> lis
     cases = []
     for name, run in (("raft_rpc_limits", rpc_limits), ("configuration_capacity", configuration_capacity),
                       ("raft_follower_pressure", follower_pressure), ("raft_failover", failover),
-                      ("raft_expired_retry", expired_retry),
+                      ("raft_expired_retry", expired_retry), ("raft_empty_log_election", empty_log_election),
                       ("raft_checkpoint_restart", checkpoint_restart), ("raft_snapshot_catchup", snapshot_catchup)):
         cluster = Cluster(server, client, work / name, env)
         status, detail = "pass", "通过"
