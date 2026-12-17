@@ -298,23 +298,29 @@ def _fresh_subscriber(client_bin: Path, port: int, env: dict[str, str], work: Pa
     client_dir = work / "fresh-client"
     client_dir.mkdir()
     with closing(Conn("127.0.0.1", port)) as writer:
-        def put(value: bytes) -> None:
-            assert decode_write(writer.request(put_request(uuid.uuid4(), APP, b"mask", value)), PUT_RESPONSE).revision
+        def put(value: bytes) -> int:
+            result = decode_write(writer.request(put_request(uuid.uuid4(), APP, b"mask", value)), PUT_RESPONSE)
+            assert result.revision
+            return result.revision
 
-        def observe(expected: str) -> None:
-            code, out, err, cmd = _cli(client_bin, ["--unsubscribe-after", "1", endpoint, "subscribe", "acc", "mask"],
-                                       env, client_dir)
+        def observe(expected: str, revision: int | None = None) -> None:
+            args = ["--verbose", "--unsubscribe-after", "1", endpoint, "subscribe", "acc", "mask"]
+            code, out, err, cmd = _cli(client_bin, args, env, client_dir)
             commands.append(cmd)
             observations.append(f"exit={code} stdout={out!r} stderr={err.strip()!r}")
             assert code == 0 and out.splitlines() == ["Subscribed", expected, "Unsubscribed"], observations
 
-        put(b"initial")
-        observe("initial")
+            assert "Observed revision " in err
+            if revision is None:
+                assert "modification revision" not in err
+            else:
+                assert f"modification revision {revision}\n" in err
+
+        observe("initial", put(b"initial"))
         put(b"superseded")
         assert decode_write(writer.request(delete_request(uuid.uuid4(), APP, b"mask")), DELETE_RESPONSE).revision
         observe("<absent>")
-        put(b"recreated")
-        observe("recreated")
+        observe("recreated", put(b"recreated"))
     assert not list(client_dir.glob("*.db*"))
     return _case("fresh_subscriber", "pass", "客户端重启后直接获得当前状态，覆盖值未回放，无本地数据库。",
                  commands, observations)

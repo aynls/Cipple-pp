@@ -491,6 +491,18 @@ namespace
       }
     });
 
+    const auto report_revision{[&](const cipple::entity::StateRevision& revision)
+    {
+      if (options.verbose)
+      {
+        std::cerr << "Observed revision " << revision.observed();
+        if (const auto modified{revision.modified()})
+        {
+          std::cerr << ", modification revision " << *modified;
+        }
+        std::cerr << '\n';
+      }
+    }};
     const auto display{
       [&](const error_code error, const cipple::entity::ConfigurationState* result)
       {
@@ -504,15 +516,7 @@ namespace
         }
         else
         {
-          if (options.verbose)
-          {
-            std::cerr << "Observed revision " << result->revision().observed();
-            if (const auto modified{result->revision().modified()})
-            {
-              std::cerr << ", modification revision " << *modified;
-            }
-            std::cerr << '\n';
-          }
+          report_revision(result->revision());
           if (!result->value())
           {
             std::cerr << "Configuration not found\n";
@@ -601,10 +605,7 @@ namespace
           {
             return false;
           }
-          if (options.verbose)
-          {
-            std::cerr << "Observed revision " << state.revision().observed() << '\n';
-          }
+          report_revision(state.revision());
           if (state.value())
           {
             std::cout << *state.value() << std::endl;
