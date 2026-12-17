@@ -627,6 +627,22 @@ namespace cipple::raft
       throw std::runtime_error{"Raft log has no durable compaction boundary term"};
     }
     _boundary_term = checked_ulong(*term, "compaction boundary term");
+
+    // MAX(idx) alone also describes a log with holes. Validate the retained
+    // suffix before NuRaft can vote or answer an append using its last term.
+    auto expected{_start_index.load()};
+    auto previous{_boundary_term};
+    const Statement suffix{_database->db(), "SELECT idx, term FROM raft_log ORDER BY idx"};
+    while (suffix.next())
+    {
+      const auto current{checked_ulong(suffix.integer(1), "log term")};
+      if (checked_ulong(suffix.integer(0), "log index") != expected || !current || current < previous)
+      {
+        throw std::runtime_error{"Raft log has a missing index or invalid term at " + std::to_string(expected)};
+      }
+      previous = current;
+      ++expected;
+    }
   }
 
   RaftLogStore::~RaftLogStore() noexcept = default;

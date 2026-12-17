@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <sqlite3.h>
 
 #include <libnuraft/buffer.hxx>
 #include <libnuraft/log_entry.hxx>
@@ -8,6 +9,7 @@
 #include <system_error>
 
 #include "raft/raft_persistence.hpp"
+#include "storage/sqlite.hpp"
 #include "uuid.hpp"
 
 namespace
@@ -81,6 +83,23 @@ namespace
     EXPECT_EQ(log->payload_bytes_after(1, 2), 5 << 20);
     EXPECT_EQ(log->payload_bytes_after(2, 3), 1);
     EXPECT_EQ(log->payload_bytes_after(3, 3), 0);
+  }
+
+  TEST_F(RaftPersistenceTest, RejectsHolesAndDecreasingTermsBeforeServingTheTail)
+  {
+    {
+      RaftStateManager state{_options, kDatabaseId};
+      vote_for_self(state);
+      const auto store{state.load_log_store()};
+      append(*store, 3);
+      append(*store, 4);
+      append(*store, 5);
+    }
+    const auto db{cipple::sqlite::open(_options.database, SQLITE_OPEN_READWRITE, "open test store")};
+    cipple::sqlite::execute_sql(db.get(), "UPDATE raft_log SET term = 2 WHERE idx = 2", "regress term");
+    EXPECT_THROW((RaftStateManager{_options, kDatabaseId}), std::runtime_error);
+    cipple::sqlite::execute_sql(db.get(), "DELETE FROM raft_log WHERE idx = 2", "remove middle index");
+    EXPECT_THROW((RaftStateManager{_options, kDatabaseId}), std::runtime_error);
   }
 
   TEST_F(RaftPersistenceTest, CompactedPrefixRetainsOnlyItsFinalTermAcrossRestart)
