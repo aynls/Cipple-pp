@@ -12,6 +12,7 @@ from pathlib import Path
 from cipple_acceptance.protocol import (
     DELETE_RESPONSE,
     GET_RESPONSE,
+    PUT_REQUEST,
     PUT_RESPONSE,
     SUBSCRIBE_RESPONSE,
     Conn,
@@ -150,6 +151,18 @@ def failover(cluster: Cluster) -> None:
         sequences = [eventually(lambda: cluster.committed_index(node, previous), f"node {node + 1} did not apply")
                      for node in cluster.nodes]
         assert len(set(sequences)) == 1, sequences
+        # The internal Raft entry starts with the leader's time. It is not part
+        # of the request that the SDK can send or of its deduplication hash.
+        entries = [rows(Path(str(cluster.db(node)) + ".raft"),
+                        "SELECT payload FROM raft_log WHERE idx=?", (sequences[0],))[0][0]
+                   for node in cluster.nodes]
+        assert len(set(entries)) == 1
+        assert entries[0][8:25] == bytes([PUT_REQUEST]) + previous.bytes
+        leader_ms = int.from_bytes(entries[0][:8], "big", signed=True)
+        clocks = [rows(cluster.db(node), "SELECT applied_time_ms FROM raft_state")[0][0]
+                  for node in cluster.nodes]
+        assert leader_ms > 0 and clocks == [leader_ms] * 3, (leader_ms, clocks)
+        cluster.observations.append(f"replicated admission time {leader_ms} ms at index {sequences[0]}")
 
         # Acknowledge a new write while only a bare majority is running.
         cluster.stop(spare)

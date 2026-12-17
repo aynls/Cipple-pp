@@ -535,11 +535,12 @@ namespace cipple::raft
     try
     {
       ensure_open();
-      const auto* first{data.data_begin()};
-      const std::span<const std::uint8_t> command{first, data.size()};
-      const auto command_hash{sha256(command)};
+      tcp::BufferReader entry{{data.data_begin(), data.size()}};
+      const storage::ApplyContext context{checked_log_index(log_idx), entry.read_i64()};
+      // Leader timestamps differ between attempts. Only the client bytes
+      // identify the original operation for the UUID conflict check.
+      const auto command{entry.read_bytes(entry.remaining())};
       auto decoded{tcp::decode_message(command)};
-      const auto sqlite_index{checked_log_index(log_idx)};
 
       std::vector<std::uint8_t> response;
       std::optional<entity::ConfigKey> changed;
@@ -547,7 +548,7 @@ namespace cipple::raft
       {
         const storage::Mutation mutation{request.uuid(), request.application_name(), request.key(), value,
                                          request.condition()};
-        const auto applied{_writer->apply_raft_mutation(mutation, command_hash, sqlite_index)};
+        const auto applied{_writer->apply_raft_mutation(mutation, sha256(command), context)};
         if (applied.data_changed)
         {
           changed.emplace(request.application_name(), request.key());
@@ -564,7 +565,7 @@ namespace cipple::raft
       }
       else if (const auto* request{dynamic_cast<const message::GetRequest*>(decoded.get())})
       {
-        auto state{_writer->apply_raft_get(request->application_name(), request->key(), sqlite_index)};
+        auto state{_writer->apply_raft_get(request->application_name(), request->key(), context)};
         response = encode_message(message::GetResponse{request->uuid(), std::move(state)});
         if (response.size() > tcp::kDefaultMaxFrameLength)
         {

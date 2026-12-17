@@ -1,5 +1,6 @@
 #include "raft/raft_node.hpp"
 
+#include "binary/buffer_writer.hpp"
 #include "raft/raft_persistence.hpp"
 
 #include <libnuraft/asio_service.hxx>
@@ -368,7 +369,14 @@ namespace cipple::raft
 
       try
       {
-        auto command_buffer{nuraft::buffer::alloc(request.command.size())};
+        // Stamp after the leader check and queue wait. Every replica, including
+        // one replaying the log much later, must use this same admission time.
+        const auto now{std::chrono::system_clock::now().time_since_epoch()};
+        tcp::BufferWriter header;
+        header.reserve(sizeof(std::int64_t));
+        header.write_i64(std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+        auto command_buffer{nuraft::buffer::alloc(header.size() + request.command.size())};
+        command_buffer->put_raw(header.bytes().data(), header.size());
         if (!request.command.empty())
         {
           command_buffer->put_raw(request.command.data(), request.command.size());

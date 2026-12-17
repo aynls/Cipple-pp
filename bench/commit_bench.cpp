@@ -39,7 +39,8 @@ namespace
   {
     // Each synthetic command has a fresh UUID, so its digest is never compared with a retry.
     constexpr std::array<std::uint8_t, 32> command_hash{};
-    if (!storage.apply_raft_mutation(mutation, command_hash, static_cast<std::int64_t>(i) + 1).data_changed)
+    const cipple::storage::ApplyContext context{static_cast<std::int64_t>(i) + 1, *mutation.uuid.timestamp_ms()};
+    if (!storage.apply_raft_mutation(mutation, command_hash, context).data_changed)
     {
       throw std::runtime_error{"commit benchmark write was not applied"};
     }

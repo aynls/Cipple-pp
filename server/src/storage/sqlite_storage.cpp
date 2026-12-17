@@ -40,6 +40,7 @@ namespace cipple::storage
       CREATE TABLE raft_state (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         applied_index INTEGER NOT NULL,
+        applied_time_ms INTEGER NOT NULL DEFAULT 0 CHECK (applied_time_ms >= 0),
         snapshot_log_index INTEGER NOT NULL,
         snapshot_log_term INTEGER NOT NULL,
         snapshot_file_size INTEGER NOT NULL,
@@ -208,7 +209,7 @@ namespace cipple::storage
       execute_sql(db, R"sql(
         SELECT application_name, key, value, modification_revision FROM configuration LIMIT 0;
         SELECT uuid, command_hash, status, log_index FROM request_result LIMIT 0;
-        SELECT id, applied_index,
+        SELECT id, applied_index, applied_time_ms,
                snapshot_log_index, snapshot_log_term, snapshot_file_size,
                snapshot_sha256, snapshot_metadata
           FROM raft_state LIMIT 0;
@@ -382,15 +383,29 @@ namespace cipple::storage
       insert.execute();
     }
 
-    void advance_applied_index(sqlite3* db, const std::int64_t log_index)
+    std::int64_t advance_applied_index(sqlite3* db, const ApplyContext context)
     {
-      const Statement update{db, "UPDATE raft_state SET applied_index = ?1 WHERE id = 1 AND applied_index < ?1"};
-      update.bind(1, log_index);
-      update.execute();
-      if (sqlite3_changes(db) != 1)
+      if (context.leader_time_ms < 0)
+      {
+        throw std::invalid_argument{"Raft command timestamp cannot be negative"};
+      }
+      // A leader change or a clock correction must never reopen an expired window.
+      const Statement update{
+        db, R"sql(
+        UPDATE raft_state SET applied_index = ?1, applied_time_ms = MAX(applied_time_ms, ?2)
+        WHERE id = 1 AND applied_index < ?1
+        RETURNING applied_time_ms
+      )sql"
+      };
+      update.bind(1, context.log_index);
+      update.bind(2, context.leader_time_ms);
+      if (!update.next())
       {
         throw std::runtime_error{"Raft applied index must advance on the existing state row"};
       }
+      const auto now{update.integer(0)};
+      update.execute();
+      return now;
     }
 
     void validate_snapshot_info(const SqliteStorage::RaftSnapshotInfo& snapshot)
@@ -461,7 +476,7 @@ namespace cipple::storage
   }
 
   SqliteStorage::RaftMutationResult SqliteStorage::apply_raft_mutation(
-    const Mutation& mutation, const std::span<const std::uint8_t> command_hash, const std::int64_t log_index)
+    const Mutation& mutation, const std::span<const std::uint8_t> command_hash, const ApplyContext context)
   {
     if (command_hash.size() != kSha256Length)
     {
@@ -470,7 +485,7 @@ namespace cipple::storage
     const std::lock_guard lock{_mutex};
     auto* db{_db.get()};
     const Transaction transaction{db};
-    advance_applied_index(db, log_index);
+    advance_applied_index(db, context);
     RaftMutationResult applied;
     // Replay the first result before inspecting the current version. A retry may
     // arrive after this request or another writer has invalidated the condition.
@@ -488,10 +503,10 @@ namespace cipple::storage
       }
       else if (tcp::state_fits_frame(mutation.application_name.size(), mutation.key.size(), size))
       {
-        applied.data_changed = write_configuration(db, mutation, log_index);
-        applied.result = WriteResult{WriteStatus::kApplied, log_index};
+        applied.data_changed = write_configuration(db, mutation, context.log_index);
+        applied.result = WriteResult{WriteStatus::kApplied, context.log_index};
       }
-      insert_request_result(db, mutation.uuid, command_hash, applied.result.status(), log_index);
+      insert_request_result(db, mutation.uuid, command_hash, applied.result.status(), context.log_index);
     }
     transaction.commit();
     return applied;
@@ -506,12 +521,12 @@ namespace cipple::storage
 
   entity::ConfigurationState SqliteStorage::apply_raft_get(const std::string_view application_name,
                                                            const std::string_view key,
-                                                           const std::int64_t log_index)
+                                                           const ApplyContext context)
   {
     const std::lock_guard lock{_mutex};
     auto* db{_db.get()};
     const Transaction transaction{db};
-    advance_applied_index(db, log_index);
+    advance_applied_index(db, context);
     auto result{load_state(db, application_name, key)};
     transaction.commit();
     return result;
@@ -522,7 +537,7 @@ namespace cipple::storage
     const std::lock_guard lock{_mutex};
     auto* db{_db.get()};
     const Transaction transaction{db};
-    advance_applied_index(db, log_index);
+    advance_applied_index(db, {log_index, 0});
     transaction.commit();
   }
 

@@ -18,6 +18,13 @@ struct sqlite3;
 
 namespace cipple::storage
 {
+  // Both fields come from the replicated entry, never the applying replica's clock.
+  struct ApplyContext
+  {
+    std::int64_t log_index;
+    std::int64_t leader_time_ms;
+  };
+
   // Borrowed for one synchronous application of a committed command.
   // nullopt deletes the row. An empty string is an ordinary value.
   struct Mutation
@@ -55,11 +62,10 @@ namespace cipple::storage
     // Raft state-machine operations. Each apply variant persists the applied log
     // index in the same FULL synchronous transaction as its state-machine effect.
     // command_hash is the SHA-256 digest of the original encoded request.
-    RaftMutationResult apply_raft_mutation(const Mutation& mutation,
-                                           std::span<const std::uint8_t> command_hash,
-                                           std::int64_t log_index);
+    RaftMutationResult apply_raft_mutation(const Mutation& mutation, std::span<const std::uint8_t> command_hash,
+                                           ApplyContext context);
     entity::ConfigurationState apply_raft_get(std::string_view application_name, std::string_view key,
-                                               std::int64_t log_index);
+                                              ApplyContext context);
     entity::ConfigurationState read_state(std::string_view application_name, std::string_view key) const;
     void apply_raft_progress(std::int64_t log_index);
 
