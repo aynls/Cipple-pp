@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <memory>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <string_view>
 
@@ -174,13 +175,27 @@ namespace
     EXPECT_LT(std::filesystem::file_size(_path), full_size / 4);
   }
 
+  TEST_F(SqliteStorageTest, CancelledExportImmediatelyReleasesItsPinnedReadTransaction)
+  {
+    SqliteStorage writer{_path};
+    writer.apply_raft_progress(1);
+    SqliteStorage::ReadSnapshot view{_path, 1};
+    writer.apply_raft_progress(2);
+    std::stop_source stop;
+    stop.request_stop();
+    EXPECT_THROW(view.backup_to(_image, stop.get_token()), std::runtime_error);
+    EXPECT_THROW(view.backup_to(_image), std::logic_error);
+    EXPECT_EQ(scalar("PRAGMA wal_checkpoint(TRUNCATE)"), 0);
+    EXPECT_EQ(writer.raft_applied_index(), 2);
+  }
+
   TEST_F(SqliteStorageTest, ExportsThePinnedPrefixWhileNewWritesCommit)
   {
     SqliteStorage writer{_path};
     const auto first{update("before")};
     ASSERT_TRUE(writer.apply_raft_mutation(first, kCommandHash, {1, kNowMs}).data_changed);
     {
-      const SqliteStorage::ReadSnapshot view{_path, 1};
+      SqliteStorage::ReadSnapshot view{_path, 1};
       ASSERT_TRUE(writer.apply_raft_mutation(update("after"), kCommandHash, {2, kNowMs + 1}).data_changed);
       EXPECT_THROW((SqliteStorage::ReadSnapshot{_path, 1}), std::runtime_error);
       view.backup_to(_image);

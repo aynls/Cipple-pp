@@ -121,9 +121,11 @@ namespace cipple::raft
       return {};
     }
     auto image{std::make_shared<Image>(_path, index)};
-    view->backup_to(_path);
-    // Release the WAL reader before hashing, waiting or sending any chunks.
-    view.reset();
+    view->backup_to(_path, stop);
+    if (stop.stop_requested())
+    {
+      return {};
+    }
     image->size = std::filesystem::file_size(_path);
     image->sha256 = sha256_file(_path, image->size);
     return image;
@@ -143,7 +145,10 @@ namespace cipple::raft
       }
       catch (const std::exception& error)
       {
-        std::cerr << "Exporting snapshot failed: " << error.what() << '\n';
+        if (!stop.stop_requested())
+        {
+          std::cerr << "Exporting snapshot failed: " << error.what() << '\n';
+        }
       }
       lock.lock();
       _view.reset();

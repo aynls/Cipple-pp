@@ -345,7 +345,10 @@ namespace cipple::storage
       return now;
     }
 
-    void copy_database(sqlite3* source, sqlite3* destination)
+    using Clock = std::chrono::steady_clock;
+
+    void copy_database(sqlite3* source, sqlite3* destination, const std::stop_token stop = {},
+                       const Clock::time_point deadline = Clock::time_point::max())
     {
       auto* raw{sqlite3_backup_init(destination, "main", source, "main")};
       if (!raw)
@@ -357,6 +360,10 @@ namespace cipple::storage
       std::size_t busy_retries{0};
       while (step == SQLITE_OK || step == SQLITE_BUSY || step == SQLITE_LOCKED)
       {
+        if (stop.stop_requested() || Clock::now() >= deadline)
+        {
+          throw std::runtime_error{"SQLite snapshot export cancelled or timed out"};
+        }
         step = sqlite3_backup_step(backup.get(), 512);
         if (step == SQLITE_BUSY || step == SQLITE_LOCKED)
         {
@@ -557,6 +564,7 @@ namespace cipple::storage
   }
 
   SqliteStorage::ReadSnapshot::ReadSnapshot(const std::filesystem::path& database, const std::int64_t expected_index)
+    : _deadline{Clock::now() + std::chrono::seconds{30}}
   {
     _db = sqlite::open(database, SQLITE_OPEN_READONLY, "open snapshot reader");
     auto* db{_db.get()};
@@ -568,13 +576,19 @@ namespace cipple::storage
     }
   }
 
-  void SqliteStorage::ReadSnapshot::backup_to(const std::filesystem::path& destination) const
+  void SqliteStorage::ReadSnapshot::backup_to(const std::filesystem::path& destination, const std::stop_token stop)
   {
+    auto view{std::move(_db)};
+    if (!view)
+    {
+      throw std::logic_error{"Snapshot read transaction already closed"};
+    }
     const auto output{sqlite::open(destination, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, "open backup destination")};
     auto* raw_destination{output.get()};
     execute_sql(raw_destination, "PRAGMA synchronous = FULL", "set backup synchronous mode");
 
-    copy_database(_db.get(), raw_destination);
+    copy_database(view.get(), raw_destination, stop, _deadline);
+    view.reset();
     // Only the main file is transferred. Opening it on the receiver must not
     // depend on a WAL or create read-only WAL sidecars next to the pending file.
     const Statement journal_mode{raw_destination, "PRAGMA journal_mode = DELETE"};

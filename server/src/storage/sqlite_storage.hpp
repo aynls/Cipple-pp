@@ -1,10 +1,12 @@
 #pragma once
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -89,9 +91,11 @@ namespace cipple::storage
   {
   public:
     ReadSnapshot(const std::filesystem::path& database, std::int64_t expected_index);
-    void backup_to(const std::filesystem::path& destination) const;
+    // Consumes the read transaction, even if copying is cancelled or fails.
+    void backup_to(const std::filesystem::path& destination, std::stop_token stop = {});
 
   private:
+    const std::chrono::steady_clock::time_point _deadline;
     sqlite::Database _db;
   };
 }
