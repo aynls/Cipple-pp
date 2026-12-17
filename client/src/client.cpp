@@ -169,6 +169,8 @@ namespace cipple::client
                                                          for (const auto& [topic, watch] : self->_watches)
                                                          {
                                                            watch->active = false;
+                                                           watch->retry.reset();
+                                                           watch->retry_delay = {};
                                                          }
                                                          self->fail_session_pending(reason);
                                                          if (self->_connector && self->_handlers.on_disconnected)
@@ -309,19 +311,50 @@ namespace cipple::client
            const auto result{error ? error : subscription_error(
              static_cast<const message::SubscribeResponse&>(*response).status())};
            watch->active = !result;
-           if (!watch->active)
+           if (result == ClientError::kServerBusy)
+           {
+             self->retry_watch(topic, watch);
+           }
+           else if (!watch->active)
            {
              self->_watches.erase(entry);
            }
-           else if (self->_relay)
+           else
            {
-             self->_relay->track(topic, true);
+             watch->retry_delay = {};
+             if (self->_relay)
+             {
+               self->_relay->track(topic, true);
+             }
            }
            if (watch->on_registered)
            {
              watch->on_registered(result, watch->active);
            }
          });
+  }
+
+  void Client::retry_watch(const entity::ConfigKey& topic, const std::shared_ptr<Watch>& watch)
+  {
+    using namespace std::chrono_literals;
+    watch->retry_delay = std::clamp(watch->retry_delay * 2, 250ms, 5000ms);
+    watch->retry = std::make_unique<asio::steady_timer>(_context, watch->retry_delay);
+    watch->retry->async_wait([weak{weak_from_this()}, pending{std::weak_ptr<Watch>{watch}},
+                              session{std::weak_ptr<tcp::Session>{_session}}, topic](const error_code error)
+    {
+      const auto self{weak.lock()};
+      const auto current{pending.lock()};
+      if (error || !self || !current || !self->_session || session.lock() != self->_session)
+      {
+        return;
+      }
+      const auto entry{self->_watches.find(topic)};
+      if (entry != self->_watches.end() && entry->second == current)
+      {
+        current->retry.reset();
+        self->register_watch(topic, current);
+      }
+    });
   }
 
   void Client::restore_watches()

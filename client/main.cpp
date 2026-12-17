@@ -353,6 +353,7 @@ namespace
     std::uint64_t deliveries{0};
     bool command_started{false};
     bool unsubscribing{false};
+    bool waiting_for_capacity{false};
     bool finished{false};
 
     const auto finish{
@@ -640,7 +641,14 @@ namespace
         },
         [&](const error_code error, const bool success)
         {
-          if (error)
+          if (error == cipple::client::ClientError::kServerBusy)
+          {
+            if (!std::exchange(waiting_for_capacity, true))
+            {
+              std::cerr << "Subscription capacity exhausted, retrying\n";
+            }
+          }
+          else if (error)
           {
             report_error(error);
           }
@@ -652,6 +660,7 @@ namespace
           else
           {
             deadline.cancel();
+            waiting_for_capacity = false;
             std::cout << "Subscribed" << std::endl;
             if (options.unsubscribe_after && *options.unsubscribe_after == 0)
             {

@@ -107,6 +107,7 @@ namespace cipple::client
 
     // Register once, even before connecting. The SDK restores the last accepted
     // revision after a disconnect. on_registered reports each registration.
+    // kServerBusy keeps the watch and retries only this key with backoff.
     void subscribe(std::string application_name, std::string key, Subscription::Handler apply,
                    StatusHandler on_registered = {});
     void unsubscribe(std::string application_name, std::string key, StatusHandler on_done);
@@ -119,6 +120,8 @@ namespace cipple::client
       Subscription subscription;
       StatusHandler on_registered;
       bool active{false};
+      std::unique_ptr<boost::asio::steady_timer> retry;
+      std::chrono::milliseconds retry_delay{0};
     };
 
     struct PendingResponse
@@ -142,6 +145,7 @@ namespace cipple::client
     void send_heartbeat();
     void on_message(tcp::Session& session, const message::Message& message);
     void register_watch(const entity::ConfigKey& topic, const std::shared_ptr<Watch>& watch);
+    void retry_watch(const entity::ConfigKey& topic, const std::shared_ptr<Watch>& watch);
     void restore_watches();
     void start_relay(const std::shared_ptr<tcp::Session>& session);
     void deliver(tcp::Session& session, const message::DispatchRequest& dispatch);
