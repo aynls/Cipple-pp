@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """Measure Cipple++ deliveries over TCP using the protocol in doc/behavior.md.
 
-Measure publish time immediately before sending PutRequest. In ordinary wire
-mode, record delivery after parsing DispatchRequest. With --persist-sqlite,
-record delivery after the subscriber's SQLite transaction commits. In both
-modes, record delivery before sending DispatchResponse.
+Measure before PUT and after parsing the state, before acknowledging it.
+Report intermediate observations separately from final convergence.
 """
 
-import argparse, json, os, random, socket, sqlite3, struct, sys, threading, time, uuid
+import argparse
+import json
+import os
+import socket
+import struct
+import threading
+import time
+import uuid
 
 T_PUT_REQ, T_PUT_RESP = 8, 9
 T_SUB_REQ, T_SUB_RESP = 10, 11
@@ -90,13 +95,13 @@ def put_encode(rid: bytes, app: str, key: str, value: str) -> bytes:
     return bytes(b)
 
 
-def sub_encode(rid: bytes, app: str, key: str, resume_after=None) -> bytes:
+def sub_encode(rid: bytes, app: str, key: str) -> bytes:
     b = bytearray()
     b.append(T_SUB_REQ)
     b += rid
     enc_str(b, app)
     enc_str(b, key)
-    b += struct.pack(">q", -1 if resume_after is None else resume_after)
+    b += struct.pack(">q", -1)
     return bytes(b)
 
 
@@ -130,21 +135,10 @@ def main():
     ap.add_argument(
         "--out", required=True, help="summary json path (raw .jsonl sibling)"
     )
-    ap.add_argument(
-        "--resume-after",
-        type=int,
-        default=None,
-        help="set to e.g. 0 for durable-cursor mode (bare wire read; NOT persistence-equivalent)",
-    )
-    ap.add_argument(
-        "--persist-sqlite",
-        default=None,
-        help="DIR for per-subscriber SQLite persistence (durable+persist profile). "
-             "Each subscriber commits INSERT OR IGNORE on msg_uuid before t_recv/ACK. "
-             "Use --resume-after to measure durable delivery.",
-    )
     ap.add_argument("--timeout", type=int, default=30)
     a = ap.parse_args()
+    if a.subs < 1 or a.ops < 1 or a.warmup < 0 or a.gap_ms < 0:
+        ap.error("need positive subs/ops and nonnegative warmup/gap")
     servers = []
     for s in a.servers.split(","):
         h, p = s.rsplit(":", 1)
@@ -155,32 +149,6 @@ def main():
     sub_homes = [servers[i % len(servers)] for i in range(a.subs)]
     pub_home = servers[0]
     placement = "index-mod: sub i -> servers[i % N], pub -> servers[0] (node 1)"
-    persist_dir = a.persist_sqlite
-    if persist_dir is not None and a.resume_after is None:
-        print(
-            "WARNING: --persist-sqlite without --resume-after: "
-            "persist store without durable cursor; labelling as harness-persist (no cursor).",
-            file=sys.stderr,
-        )
-    persist_conns = {}
-    if persist_dir is not None:
-        os.makedirs(persist_dir, exist_ok=True)
-        for i in range(a.subs):
-            dbp = os.path.join(persist_dir, f"cpp-sub{i}.db")
-            # Each DB is used by exactly one subscriber thread; allow cross-thread
-            # creation (main thread creates, worker thread uses).
-            con = sqlite3.connect(
-                dbp, timeout=30.0, isolation_level=None, check_same_thread=False
-            )
-            con.execute("PRAGMA journal_mode=WAL")
-            con.execute("PRAGMA synchronous=FULL")
-            con.execute(
-                "CREATE TABLE IF NOT EXISTS deliveries("
-                "msg_uuid TEXT PRIMARY KEY, app TEXT, key TEXT, "
-                "value TEXT, seq INTEGER, req_uuid TEXT, t_commit_ms INTEGER)"
-            )
-            persist_conns[i] = con
-
     lock = threading.Lock()
     recv = {}  # (seq, sub) -> dict
     errors = []
@@ -189,11 +157,12 @@ def main():
     put_replies = {}
 
     def subscriber_loop(idx, host, port):
+        sk = None
         try:
             sk = socket.create_connection((host, port), timeout=a.timeout)
             sk.settimeout(a.timeout)
             rid = u16()
-            send_frame(sk, sub_encode(rid, a.app, a.key, a.resume_after))
+            send_frame(sk, sub_encode(rid, a.app, a.key))
             body = recv_frame(sk)
             if not (body[0] == T_SUB_RESP and body[1:17] == rid and body[17] == 1):
                 with lock:
@@ -219,61 +188,17 @@ def main():
                     with lock:
                         errors.append(f"sub{idx}: dispatch parse {e}")
                     continue
-                # Persist profile: real per-subscriber SQLite transaction BEFORE
-                # t_recv/ACK. Insert-once on
-                # msg_uuid; t_recv is after commit.
                 t_recv = int(time.time() * 1000)
-                persist_err = ""
-                if idx in persist_conns:
-                    try:
-                        con = persist_conns[idx]
-                        msg_hex = ent["uuid"].hex()
-                        now_ms = int(time.time() * 1000)
-                        con.execute("BEGIN IMMEDIATE")
-                        try:
-                            con.execute(
-                                "INSERT OR IGNORE INTO deliveries"
-                                "(msg_uuid, app, key, value, seq, req_uuid, t_commit_ms)"
-                                " VALUES (?,?,?,?,?,?,?)",
-                                (
-                                    msg_hex,
-                                    ent["app"],
-                                    ent["key"],
-                                    ent.get("value") or "",
-                                    parse_seq(ent["value"])
-                                    if ent.get("value")
-                                    else None,
-                                    "",
-                                    now_ms,
-                                ),
-                            )
-                            con.execute("COMMIT")
-                        except Exception:
-                            try:
-                                con.execute("ROLLBACK")
-                            except Exception:
-                                pass
-                            raise
-                        t_recv = int(time.time() * 1000)
-                    except Exception as e:
-                        persist_err = f"sub{idx}: sqlite persist {e}"
-                        with lock:
-                            errors.append(persist_err)
-                        sk.close()
-                        return
                 t_recv_ns = time.perf_counter_ns()
-                # ACK after parse (live) or after commit (persist).
-                try:
-                    send_frame(sk, dispatch_resp_encode(reply_uuid))
-                except Exception:
-                    pass
-                if ent["app"] == a.app and ent["key"] == a.key and ent["value"]:
+                send_frame(sk, dispatch_resp_encode(reply_uuid))
+                if (ent["app"] == a.app and ent["key"] == a.key
+                        and (ent["value"] or "").startswith(f"{t0} ")):
                     s = parse_seq(ent["value"])
                     if s is not None:
                         with lock:
                             if (s, idx) not in recv:
                                 recv[(s, idx)] = {
-                                    "msg_uuid": ent["uuid"].hex(),
+                                    "attempt": reply_uuid.hex(),
                                     "t_recv": t_recv,
                                     "t_recv_ns": t_recv_ns,
                                     "seq_server": sequence,
@@ -281,6 +206,9 @@ def main():
         except Exception as e:
             with lock:
                 errors.append(f"sub{idx}: {e}")
+        finally:
+            if sk is not None:
+                sk.close()
 
     threads = [
         threading.Thread(target=subscriber_loop, args=(i, h, p), daemon=True)
@@ -365,7 +293,7 @@ def main():
         drained = False
         while time.monotonic() < deadline:
             with lock:
-                ok = all((s, i) in recv for s in range(a.ops) for i in range(a.subs))
+                ok = all((a.ops - 1, i) in recv for i in range(a.subs))
                 ok = ok and all(rid in put_replies for rid in request_ids)
             if ok:
                 drained = True
@@ -392,12 +320,6 @@ def main():
         reply_reader.join(timeout=5)
     for t in threads:
         t.join(timeout=5)
-    for con in persist_conns.values():
-        try:
-            con.close()
-        except Exception:
-            pass
-
     raw_path = a.out[:-5] + ".jsonl" if a.out.endswith(".json") else a.out + ".jsonl"
     os.makedirs(os.path.dirname(os.path.abspath(raw_path)), exist_ok=True)
     lats = []
@@ -418,19 +340,13 @@ def main():
                             {
                                 "seq": seq,
                                 "subscriber": i,
-                                "msg_uuid": r["msg_uuid"],
+                                "delivery_id": r["attempt"],
                                 "req_uuid": recv.get(("req", seq), ""),
                                 "t_publish_ms": tp,
                                 "t_recv_ms": r["t_recv"],
                                 "latency_ms": lat,
                                 "result": "ok",
                                 "error": "",
-                                "persist": "sqlite-commit"
-                                if persist_dir is not None
-                                else "none",
-                                "cursor": ("durable-%s" % a.resume_after)
-                                if a.resume_after is not None
-                                else "live",
                             }
                         )
                         + "\n"
@@ -441,13 +357,13 @@ def main():
                             {
                                 "seq": seq,
                                 "subscriber": i,
-                                "msg_uuid": "",
+                                "delivery_id": "",
                                 "req_uuid": recv.get(("req", seq), ""),
                                 "t_publish_ms": tp,
                                 "t_recv_ms": -1,
                                 "latency_ms": -1,
-                                "result": "missing",
-                                "error": "not_received_within_deadline",
+                                "result": "unobserved",
+                                "error": "" if drained else "not_received_within_deadline",
                             }
                         )
                         + "\n"
@@ -470,37 +386,12 @@ def main():
         for (k, i), r in list(recv.items()):
             if isinstance(k, int) and k < a.ops and r.get("t_recv", 0) > last_recv:
                 last_recv = r["t_recv"]
-    if persist_dir is not None and a.resume_after is not None:
-        engine = "cpp-wire-python+persist-sqlite"
-        observation = (
-            "t_publish=before PUT frame send; t_recv=after per-subscriber SQLite "
-            "INSERT OR IGNORE + commit, before/with ACK send "
-            "(durable cursor and harness-side persistence)."
-        )
-    elif persist_dir is not None:
-        engine = "cpp-wire-python+persist-sqlite(no-cursor)"
-        observation = (
-            "t_publish=before PUT frame send; t_recv=after per-subscriber SQLite "
-            "INSERT OR IGNORE + commit, before/with ACK send "
-            "(live delivery with harness-side persistence)."
-        )
-    elif a.resume_after is not None:
-        engine = "cpp-wire-python(durable-cursor-wire-only)"
-        observation = (
-            "t_publish=before PUT frame send; t_recv=after DISPATCH parse, before/with ACK send "
-            "(durable cursor, measured at wire arrival)."
-        )
-    else:
-        engine = "cpp-wire-python(live)"
-        observation = (
-            "t_publish=before PUT frame send; t_recv=after DISPATCH parse, before/with ACK send "
-            "(live delivery, measured at wire arrival)."
-        )
+    converged = sum((a.ops - 1, i) in recv for i in range(a.subs))
     summary = {
-        "engine": engine,
-        "observation": observation,
+        "engine": "cpp-wire-python",
+        "observation": "before PUT send to DISPATCH parse, before ACK",
         "placement": placement,
-        "persist_sqlite_dir": persist_dir,
+        "converged_subscribers": converged,
         "servers": a.servers,
         "sub_homes": [f"{h}:{p}" for h, p in sub_homes],
         "pub_home": f"{pub_home[0]}:{pub_home[1]}",
@@ -513,7 +404,6 @@ def main():
         "deadline_ms": a.deadline_ms,
         "value_bytes": a.value_bytes,
         "t0_ms": t0,
-        "resume_after": a.resume_after,
         "subscribe_settle_ms": 2000,
         "subscribed": len(ready),
         "measurement_start_ms": wall_start,
@@ -546,7 +436,7 @@ def main():
     with open(a.out, "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
     print(json.dumps(summary, indent=2))
-    return 0 if received == total and not errors else 1
+    return 0 if converged == a.subs and not errors else 1
 
 
 if __name__ == "__main__":

@@ -16,7 +16,7 @@ int main(int argc, char** argv)
                  "  fanout [--subs N] [--ops M] [--warmup W] [--value-bytes B]\n"
                  "  commit [--ops M]\n"
                  "  drive  --server host:port [--subs N] [--ops M] [--warmup W] [--gap-ms G]\n"
-                 "         [--value-bytes B] [--resume-after SEQ] [--deadline-ms D]\n");
+                 "         [--value-bytes B] [--deadline-ms D]\n");
     return 2;
   }
   const std::string_view command{args[0]};

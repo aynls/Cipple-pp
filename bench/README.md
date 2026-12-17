@@ -15,7 +15,7 @@ build/windows-release/bench/cipple_bench.exe commit --ops 100
 
 ```powershell
 build/windows-release/bench/cipple_bench.exe drive --server 127.0.0.1:7001 --subs 8 --ops 30
-py -3 -B bench/wire_driver.py --servers 127.0.0.1:7001 --app bench --key durable --subs 8 --ops 30 --resume-after 0 --persist-sqlite out/readers --out out/wire.json
+py -3 -B bench/wire_driver.py --servers 127.0.0.1:7001 --app bench --key state --subs 8 --ops 30 --out out/wire.json
 ```
 
-`--resume-after` 指定持久订阅的起始游标。Python 驱动在解析分发帧后计时，启用 `--persist-sqlite` 时在订阅者事务提交后计时。每次运行使用专用的配置键（`--key` 在整次运行内固定），比较结果时记录相同的负载和计时边界。
+驱动在解析分发帧后、发送回执前计时。成功要求所有写入得到确认，所有订阅者均观察到最后一次写入。覆盖率另行报告实际观察到的中间值比例，延迟分位数只包含已观察的值。每次运行使用专用的配置键，比较结果时记录相同的负载和计时边界。
