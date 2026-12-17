@@ -728,7 +728,7 @@ namespace cipple::raft
 
   bool ConfigurationMachine::chk_create_snapshot()
   {
-    return !_failed.load() && _exporter->can_checkpoint();
+    return !_failed.load() && _exporter->can_checkpoint(_last_commit_index.load());
   }
 
   bool ConfigurationMachine::allow_leadership_transfer()

@@ -71,14 +71,16 @@ namespace
     }};
     sender.pin_if_requested(9);
     EXPECT_FALSE(std::filesystem::exists(_temporary));
-    EXPECT_TRUE(sender.can_checkpoint());
+    EXPECT_TRUE(sender.can_checkpoint(10));
     EXPECT_EQ(preparations.load(), 0);
 
     ASSERT_FALSE(sender.acquire(9));
-    EXPECT_FALSE(sender.can_checkpoint());
+    EXPECT_FALSE(sender.can_checkpoint(10));
     auto first{acquire(sender, 10)};
     ASSERT_TRUE(first);
-    EXPECT_TRUE(sender.can_checkpoint());
+    EXPECT_FALSE(sender.can_checkpoint(26));
+    EXPECT_FALSE(sender.can_checkpoint(109));
+    EXPECT_TRUE(sender.can_checkpoint(110));
     EXPECT_EQ(first->index, 10);
     EXPECT_EQ(writer.raft_applied_index(), 11);
     EXPECT_EQ(first->sha256, cipple::raft::sha256_file(first->path, first->size));
@@ -88,8 +90,11 @@ namespace
     EXPECT_EQ(preparations.load(), 1);
     first.reset();
     EXPECT_TRUE(std::filesystem::exists(_temporary));
+    EXPECT_FALSE(sender.can_checkpoint(26));
     second.reset();
     EXPECT_FALSE(std::filesystem::exists(_temporary));
+    EXPECT_FALSE(sender.can_checkpoint(26));
+    EXPECT_TRUE(sender.can_checkpoint(110));
   }
 
   TEST_F(SnapshotExporterTest, DiscardsAbandonedWorkWithoutSweepingSiblingFiles)
@@ -116,7 +121,7 @@ namespace
       }
       EXPECT_TRUE(std::filesystem::exists(_temporary));
     }
-    EXPECT_TRUE(sender.can_checkpoint());
+    EXPECT_TRUE(sender.can_checkpoint(12));
     EXPECT_FALSE(std::filesystem::exists(_temporary));
     EXPECT_TRUE(std::filesystem::exists(notes));
   }

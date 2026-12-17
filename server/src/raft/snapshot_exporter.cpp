@@ -12,6 +12,9 @@ namespace cipple::raft
   {
     // A peer may go away between asking for an image and opening its first chunk.
     constexpr auto kUnclaimedLifetime{std::chrono::seconds{5}};
+    // Keep one default NuRaft append batch available after handing off an image.
+    // If the peer stalls, log compaction must still be able to move on.
+    constexpr std::uint64_t kCatchUpTail{100};
 
     std::filesystem::path outgoing_path(std::filesystem::path database)
     {
@@ -61,6 +64,9 @@ namespace cipple::raft
     if (_ready && _ready->index == index)
     {
       _active = _ready;
+      // NuRaft frees the snapshot context before requesting the first log
+      // batch. Keep this boundary independent of the lifetime of the file.
+      _resume_compaction_at = index + kCatchUpTail;
       _wakeup.notify_one();
       return std::exchange(_ready, {});
     }
@@ -76,12 +82,11 @@ namespace cipple::raft
     return {};
   }
 
-  bool SnapshotExporter::can_checkpoint() const noexcept
+  bool SnapshotExporter::can_checkpoint(const std::uint64_t applied_index) const noexcept
   {
     const std::lock_guard lock{_mutex};
     // Keep the advertised index stable until NuRaft can open object zero.
-    // A claimed transfer owns its image and no longer holds up compaction.
-    return !_requested && !_ready;
+    return !_requested && !_ready && applied_index >= _resume_compaction_at;
   }
 
   void SnapshotExporter::pin_if_requested(const std::int64_t index) noexcept
