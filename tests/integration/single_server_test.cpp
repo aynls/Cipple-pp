@@ -43,11 +43,12 @@ namespace
       ASSERT_TRUE(std::filesystem::create_directory(_directory));
     }
 
-    std::shared_ptr<Server> open_server()
+    std::shared_ptr<Server> open_server(const std::int32_t distance = RaftOptions{}.snapshot_distance)
     {
       RaftOptions options;
       options.node_id = 1;
       options.members = {{1, "127.0.0.1:0"}};
+      options.snapshot_distance = distance;
       return Server::start(_io, {asio::ip::address_v4::loopback(), 0}, _db, std::move(options));
     }
 
@@ -144,6 +145,12 @@ namespace
     asio::io_context _io;
     std::shared_ptr<Server> _server;
   };
+
+  TEST_F(SingleServerTest, RejectsDisabledLogCompaction)
+  {
+    EXPECT_THROW(open_server(0), std::invalid_argument);
+    EXPECT_THROW(open_server(-1), std::invalid_argument);
+  }
 
   TEST_F(SingleServerTest, WritesReadsAndPushesCommittedChanges)
   {

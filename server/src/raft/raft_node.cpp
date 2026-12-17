@@ -91,9 +91,9 @@ namespace cipple::raft
       {
         throw std::invalid_argument{"RaftNode needs a state machine"};
       }
-      if (options.snapshot_distance < 0)
+      if (options.snapshot_distance <= 0)
       {
-        throw std::invalid_argument{"Raft snapshot distance must not be negative"};
+        throw std::invalid_argument{"Raft snapshot distance must be positive"};
       }
 
       try
