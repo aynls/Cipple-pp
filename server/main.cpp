@@ -25,6 +25,22 @@
 
 namespace
 {
+  constexpr std::string_view kUsage{
+    "Usage: cipple_server <port> <database> [--bind <ip>] [--id <id>]\n"
+    "       [--raft-port <port>] [--raft-host <ipv4>] [--peers <id@ipv4:raft-port,...>]\n"
+    "       [--snapshot-distance <entries>]\n"
+    "   or: cipple_server <port> <database> --shards <file> --shard-id <uint32> --id <id>\n"
+    "       [--bind <ip>] [--snapshot-distance <entries>]\n"
+    "Either form accepts [--relay-bytes-per-second <bytes>] [--relay-burst-bytes <bytes>]\n"
+    "       [--max-configurations <count>] [--max-configuration-bytes <bytes>]\n"
+    "       [--max-raft-connections <count>] [--raft-rpc-timeout-ms <ms>]\n"
+    "       [--max-connections <count>] [--max-subscriptions-per-connection <count>]\n"
+    "       [--max-subscriptions <count>] [--max-subscription-key-bytes <bytes>]\n"
+    "       [--max-buffer-bytes <bytes>] [--idle-timeout-ms <ms>]\n"
+    "Default application address: 127.0.0.1. Use a new database per replica.\n"
+    "All members of a shard must use the same configuration count and byte limits.\n"
+  };
+
   namespace asio = boost::asio;
   using cipple::raft::RaftMember;
 
@@ -111,19 +127,14 @@ namespace
 
 int main(const int argc, char** argv)
 {
+  if (argc == 2 && (std::string_view{argv[1]} == "--help" || std::string_view{argv[1]} == "-h"))
+  {
+    std::cout << kUsage;
+    return 0;
+  }
   if (argc < 3 || argc % 2 != 1)
   {
-    std::cerr << "Usage: cipple_server <port> <database> [--bind <ip>] [--id <id>]\n"
-              << "       [--raft-port <port>] [--raft-host <ipv4>] [--peers <id@ipv4:raft-port,...>]\n"
-              << "       [--snapshot-distance <entries>]\n"
-              << "   or: cipple_server <port> <database> --shards <file> --shard-id <uint32> --id <id>\n"
-              << "       [--bind <ip>] [--snapshot-distance <entries>]\n"
-              << "Either form accepts [--relay-bytes-per-second <bytes>] [--relay-burst-bytes <bytes>]\n"
-              << "       [--max-configurations <count>] [--max-configuration-bytes <bytes>]\n"
-              << "       [--max-raft-connections <count>] [--raft-rpc-timeout-ms <ms>]\n"
-              << "       [--max-connections <count>] [--max-subscriptions-per-connection <count>]\n"
-              << "       [--max-subscriptions <count>] [--max-subscription-key-bytes <bytes>]\n"
-              << "       [--max-buffer-bytes <bytes>] [--idle-timeout-ms <ms>]\n";
+    std::cerr << kUsage;
     return 2;
   }
 

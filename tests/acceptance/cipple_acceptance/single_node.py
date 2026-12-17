@@ -96,11 +96,34 @@ def run_single_node(server_bin: Path, client_bin: Path, work: Path, env: dict[st
         cases.append(_reconcile_deleted(port))
     finally:
         server.kill()
+    cases.append(_cli_options(server_bin, client_bin, env, work))
     cases.append(_connection_limits(server_bin, client_bin, env, work))
     cases.append(_wal_pressure(server_bin, env, work))
     cases.append(_database_pair(server_bin, env, work))
     cases.append(_restart(server_bin, client_bin, work / "restart.db", env, work))
     return cases
+
+
+def _cli_options(server_bin: Path, client_bin: Path, env: dict[str, str], work: Path) -> dict:
+    commands, observations = [], []
+    try:
+        for binary, option in ((server_bin, "--max-configurations"), (client_bin, "--request-id")):
+            code, out, error, command = _cli(binary, ["--help"], env, work)
+            commands.append(command)
+            assert code == 0 and not error and option in out, (code, out, error)
+        for flag in ("--max-configurations", "--max-configuration-bytes", "--max-raft-connections",
+                     "--raft-rpc-timeout-ms", "--snapshot-distance", "--idle-timeout-ms"):
+            code, out, error, command = _cli(server_bin, ["0", "rejected.db", flag, "0"], env, work, timeout=3)
+            commands.append(command)
+            assert code == 1 and "Listening on" not in out and error, (flag, code, out, error)
+            observations.append(error.strip())
+        assert not list(work.glob("rejected.db*")), "invalid limits left a database behind"
+        code, out, error, command = _cli(client_bin, ["--timeout-ms", "0", "1", "get", "app", "key"], env, work)
+        commands.append(command)
+        assert code == 2 and "positive" in error, (code, out, error)
+    except (AssertionError, OSError):
+        return _case("cli_options", "fail", traceback.format_exc(), commands, observations)
+    return _case("cli_options", "pass", "帮助命令成功，非法限额和超时在启动前被拒绝。", commands, observations)
 
 
 def _database_pair(server_bin: Path, env: dict[str, str], work: Path) -> dict:

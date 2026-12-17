@@ -28,6 +28,21 @@
 
 namespace
 {
+  constexpr std::string_view kUsage{
+    "Usage: cipple_client [OPTIONS] PORT|IP:PORT[,IP:PORT...] put APP KEY VALUE\n"
+    "       cipple_client [OPTIONS] ENDPOINT get|delete APP KEY\n"
+    "       cipple_client [OPTIONS] [--unsubscribe-after COUNT] ENDPOINT subscribe APP KEY\n"
+    "       cipple_client [OPTIONS] --shards FILE COMMAND APP KEY [ARGS...]\n"
+    "Options: --shards FILE (route by APP and KEY; omit ENDPOINT), --selector ordered|hash (alias --route)\n"
+    "         --timeout-ms MS, --verbose, --request-id UUIDv7 (write command)\n"
+    "         --if-absent or --if-revision N (put and delete, positive modification revision)\n"
+    "         --heartbeat-ms MS (subscribe, defaults to 5000 when idle)\n"
+    "         --relay-member, --relay-port PORT (captain, 0 selects a port), --relay-slots N (default 16, max 64)\n"
+    "Shard mode uses only the selected shard's application endpoints; wrong-shard replies are fatal.\n"
+    "Ctrl+C unsubscribes on the active subscription connection.\n"
+    "Retry an uncertain write within 60 seconds with the same UUIDv7, content and condition.\n"
+  };
+
   namespace asio = boost::asio;
   using asio::ip::tcp;
   using boost::system::error_code;
@@ -682,6 +697,11 @@ namespace
 
 int main(const int argc, char** argv)
 {
+  if (argc == 2 && (std::string_view{argv[1]} == "--help" || std::string_view{argv[1]} == "-h"))
+  {
+    std::cout << kUsage;
+    return 0;
+  }
   Options options;
   try
   {
@@ -689,18 +709,7 @@ int main(const int argc, char** argv)
   }
   catch (const std::invalid_argument& error)
   {
-    std::cerr << error.what() << '\n'
-      << "Usage: cipple_client [OPTIONS] PORT|IP:PORT[,IP:PORT...] put APP KEY VALUE\n"
-      "       cipple_client [OPTIONS] ENDPOINT get|delete APP KEY\n"
-      "       cipple_client [--unsubscribe-after COUNT] ENDPOINT subscribe APP KEY\n"
-      "       cipple_client [OPTIONS] --shards FILE COMMAND APP KEY [ARGS...]\n"
-      "Options: --shards FILE (route by APP and KEY; omit ENDPOINT), --selector ordered|hash (alias --route)\n"
-      "         --timeout-ms MS, --verbose, --request-id UUIDv7 (write command)\n"
-      "         --if-absent or --if-revision N (put and delete, positive modification revision)\n"
-      "         --heartbeat-ms MS (subscribe, defaults to 5000 when idle)\n"
-      "         --relay-member, --relay-port PORT (captain, 0 selects a port), --relay-slots N (default 16, max 64)\n"
-      "Shard mode uses only the selected shard's application endpoints; wrong-shard replies are fatal.\n"
-      "Ctrl+C unsubscribes on the active subscription connection.\n";
+    std::cerr << error.what() << '\n' << kUsage;
     return 2;
   }
   catch (const std::runtime_error& error)
