@@ -214,6 +214,30 @@ namespace
     EXPECT_EQ(budget->used_bytes(), 0);
   }
 
+  TEST_F(TcpTransportTest, BacksOffWhenConnectionsAreAcceptedAndImmediatelyClosed)
+  {
+    const auto start{std::chrono::steady_clock::now()};
+    const auto connector{Connector::start(_io, _listener.local_endpoint(), {
+      .on_connected = [](std::shared_ptr<Session>) {},
+      .on_message = [](Session&, std::unique_ptr<Message>) { FAIL(); },
+    }, {.initial_retry_delay = 30ms, .max_retry_delay = 120ms})};
+
+    for (int attempt{0}; attempt < 4; ++attempt)
+    {
+      bool closed{false};
+      _listener.async_accept([&](error_code error, Socket socket)
+      {
+        ASSERT_FALSE(error);
+        socket.close();
+        closed = true;
+      });
+      ASSERT_TRUE(run_until([&] { return closed; }));
+    }
+    // Three delays of 30, 60 and 120 ms, with room for timer granularity.
+    EXPECT_GE(std::chrono::steady_clock::now() - start, 180ms);
+    connector->stop();
+  }
+
   TEST_F(TcpTransportTest, ExchangesMessagesAfterReconnectAndCancelsTheNextRetry)
   {
     std::vector<std::shared_ptr<Session>> clients;

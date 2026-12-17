@@ -123,6 +123,10 @@ namespace cipple::tcp
                               {
                                 if (const auto self{weak.lock()})
                                 {
+                                  // A full server can accept TCP and immediately close it.
+                                  // Only a valid reply proves this connection was admitted.
+                                  self->_attempts_in_round = 0;
+                                  self->_next_retry_delay = self->_options.initial_retry_delay;
                                   self->_handlers.on_message(session, std::move(message));
                                 }
                               },
@@ -134,8 +138,6 @@ namespace cipple::tcp
                                 }
                               }, _options.session_limits);
     _state = State::kConnected;
-    _attempts_in_round = 0;
-    _next_retry_delay = _options.initial_retry_delay;
     _handlers.on_connected(_session);
   }
 
