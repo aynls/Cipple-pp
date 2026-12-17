@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import socket
 import sqlite3
 import time
 import traceback
@@ -12,12 +13,15 @@ from pathlib import Path
 from cipple_acceptance.protocol import (
     DELETE_RESPONSE,
     GET_RESPONSE,
+    HEARTBEAT_REQUEST,
+    HEARTBEAT_RESPONSE,
     PUT_REQUEST,
     PUT_RESPONSE,
     SUBSCRIBED,
     Conn,
     ProtocolError,
     decode_body,
+    decode_bool_response,
     decode_subscribe,
     decode_dispatch,
     decode_get,
@@ -25,6 +29,7 @@ from cipple_acceptance.protocol import (
     decode_write,
     delete_request,
     dispatch_response,
+    frame,
     get_request,
     put_request,
     subscribe_request,
@@ -67,12 +72,12 @@ class Cluster:
         self.commands.append(cmdline(args))
         return Child(args, self.directory, self.env)
 
-    def start(self, node: int) -> None:
+    def start(self, node: int, *options: str) -> None:
         peers = ",".join(f"{peer + 1}@127.0.0.1:{port}"
                          for peer, port in enumerate(self.raft_ports) if peer != node)
         child = self.command([
             str(self.server), str(self.app_ports[node]), str(self.db(node)), "--id", str(node + 1),
-            "--raft-port", str(self.raft_ports[node]), "--peers", peers, "--snapshot-distance", "16",
+            "--raft-port", str(self.raft_ports[node]), "--peers", peers, "--snapshot-distance", "16", *options,
         ])
         self.nodes[node] = child
         assert child.wait_for("Listening on", 10), child.text()
@@ -132,6 +137,48 @@ class Cluster:
         result = rows(self.db(node), "SELECT log_index FROM request_result WHERE uuid=? AND status=1",
                       (request_id.bytes,))
         return result[0][0] if result else None
+
+
+def rpc_limits(cluster: Cluster) -> None:
+    def expect_closed(conn: socket.socket, timeout: float) -> None:
+        conn.settimeout(timeout)
+        try:
+            assert conn.recv(1) == b"", "unexpected Raft reply"
+        except ConnectionError:
+            pass
+
+    def expect_open(conn: socket.socket) -> None:
+        conn.settimeout(0.1)
+        try:
+            conn.recv(1)
+        except TimeoutError:
+            return
+        raise AssertionError("Raft session was not admitted")
+
+    cluster.start(0, "--max-raft-connections", "2", "--raft-rpc-timeout-ms", "1200")
+    endpoint = ("127.0.0.1", cluster.raft_ports[0])
+    # No other members are running yet. Both slots belong to the probes.
+    with socket.create_connection(endpoint) as idle, socket.create_connection(endpoint) as partial:
+        partial.sendall(b"\x00")
+        expect_open(idle)
+        expect_open(partial)
+        with socket.create_connection(endpoint) as extra:
+            expect_closed(extra, 0.6)
+        reply = cluster.request(0, frame(HEARTBEAT_REQUEST, uuid.uuid4()))
+        assert decode_bool_response(reply, HEARTBEAT_RESPONSE)
+        expect_closed(idle, 2.5)
+        expect_closed(partial, 1)
+    with socket.create_connection(endpoint) as replacement:
+        expect_open(replacement)
+
+    cluster.start(1)
+    cluster.start(2)
+    mutation = write_id()
+    reply = cluster.request(cluster.leader(), put_request(mutation, APP, b"rpc", b"ok"))
+    revision = decode_write(reply, PUT_RESPONSE).revision
+    assert revision
+    eventually(lambda: all(cluster.committed_index(i, mutation) == revision for i in range(3)),
+               "replication did not resume after RPC slots were released")
 
 
 def failover(cluster: Cluster) -> None:
@@ -409,7 +456,7 @@ def snapshot_catchup(cluster: Cluster) -> None:
 
 def run_raft(server: Path, client: Path, work: Path, env: dict[str, str]) -> list[dict]:
     cases = []
-    for name, run in (("raft_failover", failover), ("raft_expired_retry", expired_retry),
+    for name, run in (("raft_rpc_limits", rpc_limits), ("raft_failover", failover), ("raft_expired_retry", expired_retry),
                       ("raft_checkpoint_restart", checkpoint_restart), ("raft_snapshot_catchup", snapshot_catchup)):
         cluster = Cluster(server, client, work / name, env)
         status, detail = "pass", "通过"

@@ -5,6 +5,14 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Changes to the overlay affect both the NuRaft library and its public headers.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        vcpkg-configuration.json
+        ports/nuraft/vcpkg.json
+        ports/nuraft/portfile.cmake
+        ports/nuraft/fix-build-compatibility-issues.patch
+        ports/nuraft/bound-rpc-sessions.patch)
+
 find_package(Boost CONFIG REQUIRED COMPONENTS asio)
 find_package(unofficial-sqlite3 CONFIG REQUIRED)
 

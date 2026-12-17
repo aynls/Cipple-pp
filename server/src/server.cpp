@@ -203,6 +203,7 @@ namespace cipple::server
       throw std::invalid_argument{"a persisted shard binding requires shard ownership"};
     }
 
+    options.validate();
     const auto path{std::filesystem::weakly_canonical(database)};
     auto server{std::shared_ptr<Server>{new Server{context, endpoint}}};
     server->_database_lock = std::make_unique<DatabaseLock>(path);

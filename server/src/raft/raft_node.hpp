@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -33,6 +34,11 @@ namespace cipple::raft
     std::filesystem::path database;
     std::int32_t snapshot_distance{256};
     std::optional<ShardBinding> shard_binding{};
+    std::optional<std::size_t> max_incoming_sessions{};
+    std::uint32_t rpc_timeout_ms{15'000};
+
+    std::size_t incoming_session_limit() const noexcept;
+    void validate() const;
   };
 
   // Owns one NuRaft server and the single worker that submits client commands

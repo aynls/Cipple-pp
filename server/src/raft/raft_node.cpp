@@ -18,6 +18,7 @@
 #include <libnuraft/snapshot_sync_req.hxx>
 #include <libnuraft/state_machine.hxx>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -81,6 +82,27 @@ namespace cipple::raft
     }
   }
 
+  std::size_t RaftOptions::incoming_session_limit() const noexcept
+  {
+    return max_incoming_sessions.value_or(std::max<std::size_t>(8, members.size() * 2));
+  }
+
+  void RaftOptions::validate() const
+  {
+    if (snapshot_distance <= 0)
+    {
+      throw std::invalid_argument{"Raft snapshot distance must be positive"};
+    }
+    if (!rpc_timeout_ms || !incoming_session_limit())
+    {
+      throw std::invalid_argument{"Raft RPC timeout and connection limit must be positive"};
+    }
+    if (!members.empty() && incoming_session_limit() < members.size() - 1)
+    {
+      throw std::invalid_argument{"Raft connection limit must allow a connection from every other member"};
+    }
+  }
+
   class RaftNode::Impl
   {
   public:
@@ -92,10 +114,7 @@ namespace cipple::raft
       {
         throw std::invalid_argument{"RaftNode needs a state machine"};
       }
-      if (options.snapshot_distance <= 0)
-      {
-        throw std::invalid_argument{"Raft snapshot distance must be positive"};
-      }
+      options.validate();
 
       try
       {
@@ -106,6 +125,10 @@ namespace cipple::raft
         _logger = nuraft::cs_new<RaftEventLogger>();
         nuraft::asio_service::options asio_options;
         asio_options.thread_pool_size_ = 2;
+        asio_options.max_incoming_sessions_ = options.incoming_session_limit();
+        asio_options.incoming_rpc_timeout_ms_ = options.rpc_timeout_ms;
+        // 8 MiB batch hint + one final 16 MiB frame + NuRaft metadata.
+        asio_options.max_incoming_payload_bytes_ = 32u << 20;
         _asio_service = nuraft::cs_new<nuraft::asio_service>(asio_options, _logger);
 
         if (!_standalone)

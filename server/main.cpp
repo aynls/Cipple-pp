@@ -119,6 +119,7 @@ int main(const int argc, char** argv)
               << "   or: cipple_server <port> <database> --shards <file> --shard-id <uint32> --id <id>\n"
               << "       [--bind <ip>] [--snapshot-distance <entries>]\n"
               << "Either form accepts [--relay-bytes-per-second <bytes>] [--relay-burst-bytes <bytes>]\n"
+              << "       [--max-raft-connections <count>] [--raft-rpc-timeout-ms <ms>]\n"
               << "       [--max-connections <count>] [--max-subscriptions-per-connection <count>]\n"
               << "       [--max-subscriptions <count>] [--max-subscription-key-bytes <bytes>]\n"
               << "       [--max-buffer-bytes <bytes>] [--idle-timeout-ms <ms>]\n";
@@ -177,6 +178,14 @@ int main(const int argc, char** argv)
       {
         options.snapshot_distance = parse_integer<std::int32_t>(value, "snapshot distance");
       }
+      else if (flag == "--max-raft-connections")
+      {
+        options.max_incoming_sessions = parse_integer<std::size_t>(value, "Raft connection limit");
+      }
+      else if (flag == "--raft-rpc-timeout-ms")
+      {
+        options.rpc_timeout_ms = parse_integer<std::uint32_t>(value, "Raft RPC timeout");
+      }
       else if (flag == "--idle-timeout-ms")
       {
         limits.idle_timeout = std::chrono::milliseconds{parse_integer<std::uint32_t>(value, "idle timeout")};
@@ -215,10 +224,6 @@ int main(const int argc, char** argv)
       }
     }
 
-    if (options.snapshot_distance <= 0)
-    {
-      throw std::invalid_argument{"snapshot distance must be positive"};
-    }
     if (shards_file.has_value() != shard_id.has_value())
     {
       throw std::invalid_argument{"--shards and --shard-id must be used together"};
