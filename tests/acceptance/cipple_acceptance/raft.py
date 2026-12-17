@@ -209,6 +209,55 @@ def failover(cluster: Cluster) -> None:
         cluster.observations.append(watcher.text())
 
 
+def expired_retry(cluster: Cluster) -> None:
+    cluster.start_all()
+    first = cluster.leader()
+    key = b"retry-window"
+    # Leave a few seconds of the normal 60 s window. Never change a node's clock.
+    issued_ms = time.time_ns() // 1_000_000 - 57_000
+    create = put_request(write_id(issued_ms), APP, key, b"old")
+    remove = delete_request(write_id(issued_ms), APP, key)
+    assert decode_write(cluster.request(first, create), PUT_RESPONSE).revision
+    deleted = decode_write(cluster.request(first, remove), DELETE_RESPONSE)
+    assert deleted.revision, deleted
+    fresh_id = write_id()
+    fresh = put_request(fresh_id, APP, key, b"recreated")
+    current = decode_write(cluster.request(first, fresh), PUT_RESPONSE)
+    assert current.revision > deleted.revision, current
+    assert decode_write(cluster.request(first, remove), DELETE_RESPONSE) == deleted
+
+    def results(node):
+        return rows(cluster.db(node), "SELECT uuid, log_index FROM request_result ORDER BY log_index")
+
+    eventually(lambda: all(len(results(node)) == 3 for node in cluster.nodes),
+               "a replica missed the original results")
+    cluster.stop(first)
+    leader = cluster.leader()
+    time.sleep(max(0, (issued_ms + 60_050 - time.time_ns() // 1_000_000) / 1000))
+    visible = decode_get(cluster.request(leader, get_request(uuid.uuid4(), APP, key)))
+    assert visible.value == b"recreated" and visible.modified == current.revision, visible
+    assert len(results(leader)) == 3, "GET should not collect expired results"
+
+    trigger_id = write_id()
+    trigger = put_request(trigger_id, APP, b"other", b"trigger")
+    collected = decode_write(cluster.request(leader, trigger), PUT_RESPONSE)
+    assert collected.revision, collected
+    retained = [(fresh_id.bytes, current.revision), (trigger_id.bytes, collected.revision)]
+    assert results(leader) == retained, results(leader)
+    for request, response in ((create, PUT_RESPONSE), (remove, DELETE_RESPONSE)):
+        result = decode_write(cluster.request(leader, request), response)
+        assert result.status == 4, result
+    assert decode_write(cluster.request(leader, fresh), PUT_RESPONSE) == current
+    visible = decode_get(cluster.request(leader, get_request(uuid.uuid4(), APP, key)))
+    assert visible.value == b"recreated" and visible.modified == current.revision, visible
+
+    cluster.start(first)
+    eventually(lambda: all(results(node) == retained for node in cluster.nodes),
+               "replicas disagree on the collected results after catch-up")
+    cluster.observations.append(f"leader {first + 1} -> {leader + 1}, expired PUT and DELETE rejected, "
+                                f"revision {current.revision} retained, 2 live results per node")
+
+
 def log_range(path: Path) -> tuple[int, int]:
     # The minimum retained log index must pass the stopped node's last entry.
     minimum, maximum = rows(path, "SELECT MIN(idx), MAX(idx) FROM raft_log")[0]
@@ -309,7 +358,8 @@ def snapshot_catchup(cluster: Cluster) -> None:
 
 def run_raft(server: Path, client: Path, work: Path, env: dict[str, str]) -> list[dict]:
     cases = []
-    for name, run in (("raft_failover", failover), ("raft_snapshot_catchup", snapshot_catchup)):
+    for name, run in (("raft_failover", failover), ("raft_expired_retry", expired_retry),
+                      ("raft_snapshot_catchup", snapshot_catchup)):
         cluster = Cluster(server, client, work / name, env)
         status, detail = "pass", "通过"
         try:
