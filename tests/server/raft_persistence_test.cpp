@@ -6,6 +6,7 @@
 #include <libnuraft/srv_state.hxx>
 
 #include <filesystem>
+#include <limits>
 #include <system_error>
 
 #include "raft/raft_persistence.hpp"
@@ -83,6 +84,49 @@ namespace
     EXPECT_EQ(log->payload_bytes_after(1, 2), 5 << 20);
     EXPECT_EQ(log->payload_bytes_after(2, 3), 1);
     EXPECT_EQ(log->payload_bytes_after(3, 3), 0);
+  }
+
+  TEST_F(RaftPersistenceTest, ImportsOnlyACompleteContiguousPackAndRollsBackATruncatedTail)
+  {
+    RaftStateManager state{_options, kDatabaseId};
+    const auto store{state.load_log_store()};
+    auto payload{nuraft::buffer::alloc(4)};
+    payload->put(static_cast<nuraft::int32>(1234));
+    payload->pos(0);
+    auto entry{nuraft::cs_new<nuraft::log_entry>(4, payload, nuraft::log_val_type::app_log, 123, true, 456, false)};
+    store->append(entry);
+    store->append(entry);
+    const auto pack{store->pack(1, 2)};
+    ASSERT_TRUE(pack);
+    EXPECT_THROW(store->pack(1, 3), std::runtime_error);
+    EXPECT_THROW(store->apply_pack(4, *pack), std::out_of_range);
+
+    auto invalid{nuraft::buffer::alloc(4)};
+    invalid->put(std::numeric_limits<nuraft::int32>::max());
+    EXPECT_THROW(store->apply_pack(3, *invalid), std::runtime_error);
+    auto truncated{nuraft::buffer::alloc(pack->size() - 1)};
+    truncated->put_raw(pack->data_begin(), truncated->size());
+    EXPECT_THROW(store->apply_pack(3, *truncated), std::runtime_error);
+    auto trailing{nuraft::buffer::alloc(pack->size() + 1)};
+    trailing->put_raw(pack->data_begin(), pack->size());
+    trailing->put(static_cast<nuraft::byte>(0));
+    EXPECT_THROW(store->apply_pack(3, *trailing), std::runtime_error);
+    EXPECT_EQ(store->next_slot(), 3);
+
+    store->apply_pack(3, *pack);
+    EXPECT_EQ(store->next_slot(), 5);
+    for (const auto index : {3, 4})
+    {
+      auto copied{store->entry_at(index)};
+      ASSERT_TRUE(copied);
+      EXPECT_EQ(copied->get_term(), 4);
+      EXPECT_EQ(copied->get_timestamp(), 123);
+      EXPECT_TRUE(copied->has_crc32());
+      EXPECT_EQ(copied->get_crc32(), 456);
+      EXPECT_EQ(copied->get_buf().get_int(), 1234);
+    }
+    store->compact(2);
+    EXPECT_THROW(store->apply_pack(2, *pack), std::out_of_range);
   }
 
   TEST_F(RaftPersistenceTest, RejectsHolesAndDecreasingTermsBeforeServingTheTail)

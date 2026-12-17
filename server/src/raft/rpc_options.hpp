@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 
 namespace nuraft
 {
@@ -7,6 +8,8 @@ namespace nuraft
 
 namespace cipple::raft
 {
+  inline constexpr std::size_t kMaxRpcPayloadBytes{32u << 20};
+
   struct RaftOptions;
   class RaftStateManager;
 

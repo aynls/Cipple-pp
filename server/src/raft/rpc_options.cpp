@@ -46,7 +46,7 @@ namespace cipple::raft
     rpc.max_incoming_sessions_ = options.incoming_session_limit();
     rpc.incoming_rpc_timeout_ms_ = options.rpc_timeout_ms;
     // 8 MiB batch hint + one final 16 MiB frame + NuRaft metadata.
-    rpc.max_incoming_payload_bytes_ = 32u << 20;
+    rpc.max_incoming_payload_bytes_ = kMaxRpcPayloadBytes;
     rpc.crc_on_entire_message_ = true;
 
     const auto identity{group_identity(options, state)};

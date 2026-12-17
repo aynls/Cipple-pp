@@ -1,5 +1,6 @@
 #include "raft/raft_persistence.hpp"
 
+#include "raft/rpc_options.hpp"
 #include "storage/sqlite.hpp"
 
 #include <libnuraft/buffer.hxx>
@@ -509,47 +510,52 @@ namespace cipple::raft
     constexpr std::size_t kPackedEntryFixed{sizeof(nuraft::ulong) + sizeof(nuraft::byte)
                                             + sizeof(nuraft::ulong) + sizeof(nuraft::byte) + sizeof(std::int32_t)};
 
-    nuraft::ptr<nuraft::buffer> pack_entry(const nuraft::log_entry& entry)
+    constexpr auto kPackedEntryOverhead{kPackedEntryFixed + sizeof(std::int32_t)};
+
+    void pack_entry(nuraft::buffer& output, const Statement& row)
     {
-      const auto payload{entry.get_buf_ptr()};
-      if (!payload)
+      const auto payload{row.bytes(5)};
+      output.put(static_cast<std::int32_t>(kPackedEntryFixed + payload.size()));
+      output.put(checked_ulong(row.integer(0), "term"));
+      output.put(static_cast<nuraft::byte>(row.integer(1)));
+      output.put(checked_ulong(row.integer(2), "timestamp"));
+      output.put(static_cast<nuraft::byte>(row.integer(3)));
+      output.put(static_cast<std::int32_t>(row.integer(4)));
+      if (!payload.empty())
       {
-        throw std::invalid_argument{"Cannot pack a Raft log entry with a null payload"};
+        output.put_raw(reinterpret_cast<const nuraft::byte*>(payload.data()), payload.size());
       }
-      const auto size{kPackedEntryFixed + payload->size()};
-      auto packed{nuraft::buffer::alloc(size)};
-      packed->put(entry.get_term());
-      packed->put(static_cast<nuraft::byte>(entry.get_val_type()));
-      packed->put(static_cast<nuraft::ulong>(entry.get_timestamp()));
-      packed->put(static_cast<nuraft::byte>(entry.has_crc32() ? 1 : 0));
-      packed->put(static_cast<std::int32_t>(entry.get_crc32()));
-      if (payload->size() != 0)
-      {
-        packed->put_raw(payload->data_begin(), payload->size());
-      }
-      packed->pos(0);
-      return packed;
     }
 
     nuraft::ptr<nuraft::log_entry> unpack_entry(nuraft::buffer& packed)
     {
-      if (packed.size() - packed.pos() < kPackedEntryFixed)
+      if (packed.size() - packed.pos() < kPackedEntryOverhead)
       {
-        throw std::runtime_error{"Malformed packed Raft log entry"};
+        throw std::runtime_error{"Truncated Raft log pack entry header"};
+      }
+      const auto size{packed.get_int()};
+      if (size < static_cast<std::int32_t>(kPackedEntryFixed)
+            || static_cast<std::size_t>(size) > packed.size() - packed.pos())
+      {
+        throw std::runtime_error{"Truncated Raft log pack entry"};
       }
       const auto term{packed.get_ulong()};
       const auto type{static_cast<nuraft::log_val_type>(packed.get_byte())};
       const auto timestamp{packed.get_ulong()};
-      const bool has_crc{packed.get_byte() != 0};
+      const auto has_crc{packed.get_byte()};
       const auto crc{static_cast<std::uint32_t>(packed.get_int())};
-      const auto payload_size{packed.size() - packed.pos()};
+      if (term == 0 || has_crc > 1)
+      {
+        throw std::runtime_error{"Invalid Raft log pack entry metadata"};
+      }
+      const auto payload_size{static_cast<std::size_t>(size) - kPackedEntryFixed};
       auto payload{nuraft::buffer::alloc(payload_size)};
       if (payload_size != 0)
       {
         payload->put_raw(packed.get_raw(payload_size), payload_size);
       }
       payload->pos(0);
-      return nuraft::cs_new<nuraft::log_entry>(term, payload, type, timestamp, has_crc, crc, false);
+      return nuraft::cs_new<nuraft::log_entry>(term, payload, type, timestamp, has_crc != 0, crc, false);
     }
   }
 
@@ -820,50 +826,38 @@ namespace cipple::raft
 
   nuraft::ptr<nuraft::buffer> RaftLogStore::pack(const nuraft::ulong index, const nuraft::int32 cnt)
   {
-    if (cnt < 0)
+    if (!index || cnt < 0 || static_cast<std::size_t>(cnt) > (kMaxRpcPayloadBytes - sizeof(cnt)) / kPackedEntryOverhead)
     {
-      throw std::invalid_argument{"Raft pack count must not be negative"};
+      throw std::invalid_argument{"Invalid Raft log pack range"};
     }
     const std::lock_guard lock{_database->mutex};
-    const Statement query{
-      _database->db(), R"sql(
-      SELECT term, value_type, timestamp_us, has_crc32, crc32, payload, idx
-      FROM raft_log WHERE idx >= ?1 ORDER BY idx LIMIT ?2
-    )sql"
-    };
-    query.bind(1, checked_i64(index, "log index"));
-    query.bind(2, cnt);
-
-    std::vector<nuraft::ptr<nuraft::buffer>> packed_entries;
-    std::size_t total_size{sizeof(std::int32_t) + static_cast<std::size_t>(cnt) * sizeof(std::int32_t)};
-    nuraft::ulong expected{index};
-    while (query.next())
-    {
-      const auto row_index{checked_ulong(query.integer(6), "log index")};
-      if (row_index != expected)
-      {
-        throw std::runtime_error{"Cannot pack a non-contiguous Raft log range"};
-      }
-      auto packed{pack_entry(*read_log_entry(query))};
-      if (total_size > std::numeric_limits<std::size_t>::max() - packed->size())
-      {
-        throw std::overflow_error{"Packed Raft log is too large"};
-      }
-      total_size += packed->size();
-      packed_entries.push_back(std::move(packed));
-      ++expected;
-    }
-    if (packed_entries.size() != static_cast<std::size_t>(cnt))
+    const auto first{checked_i64(index, "log index")};
+    const auto end{checked_i64(index + cnt, "log range end")};
+    const Statement measure{_database->db(), R"sql(
+      SELECT COUNT(*), COALESCE(SUM(length(payload)), 0) FROM raft_log WHERE idx >= ?1 AND idx < ?2
+    )sql"};
+    measure.bind(1, first);
+    measure.bind(2, end);
+    if (!measure.next() || measure.integer(0) != cnt)
     {
       throw std::runtime_error{"Cannot pack missing Raft log entries"};
     }
-
-    auto output{nuraft::buffer::alloc(total_size)};
-    output->put(cnt);
-    for (const auto& packed : packed_entries)
+    const auto size{sizeof(cnt) + kPackedEntryOverhead * cnt + checked_ulong(measure.integer(1), "log pack bytes")};
+    if (size > kMaxRpcPayloadBytes)
     {
-      output->put(static_cast<std::int32_t>(packed->size()));
-      output->put(*packed);
+      throw std::length_error{"Raft log pack exceeds the RPC byte limit"};
+    }
+    auto output{nuraft::buffer::alloc(size)};
+    output->put(cnt);
+    const Statement query{_database->db(), R"sql(
+      SELECT term, value_type, timestamp_us, has_crc32, crc32, payload
+      FROM raft_log WHERE idx >= ?1 AND idx < ?2 ORDER BY idx
+    )sql"};
+    query.bind(1, first);
+    query.bind(2, end);
+    while (query.next())
+    {
+      pack_entry(*output, query);
     }
     output->pos(0);
     return output;
@@ -872,45 +866,40 @@ namespace cipple::raft
   void RaftLogStore::apply_pack(const nuraft::ulong index, nuraft::buffer& pack)
   {
     pack.pos(0);
-    if (pack.size() < sizeof(std::int32_t))
+    if (pack.size() < sizeof(std::int32_t) || pack.size() > kMaxRpcPayloadBytes)
     {
-      throw std::runtime_error{"Malformed Raft log pack"};
+      throw std::runtime_error{"Invalid Raft log pack size"};
     }
     const auto count{pack.get_int()};
-    if (count < 0)
+    if (count < 0 || static_cast<std::size_t>(count) > (pack.size() - pack.pos()) / kPackedEntryOverhead)
     {
-      throw std::runtime_error{"Raft log pack has a negative entry count"};
+      throw std::runtime_error{"Invalid Raft log pack count"};
     }
-    std::vector<nuraft::ptr<nuraft::log_entry>> entries;
-    entries.reserve(static_cast<std::size_t>(count));
-    for (std::int32_t item = 0; item < count; ++item)
-    {
-      if (pack.size() - pack.pos() < sizeof(std::int32_t))
-      {
-        throw std::runtime_error{"Truncated Raft log pack entry header"};
-      }
-      const auto size{pack.get_int()};
-      if (size < static_cast<std::int32_t>(kPackedEntryFixed)
-            || static_cast<std::size_t>(size) > pack.size() - pack.pos())
-      {
-        throw std::runtime_error{"Truncated Raft log pack entry"};
-      }
-      auto wire{nuraft::buffer::alloc(static_cast<std::size_t>(size))};
-      pack.get(wire);
-      wire->pos(0);
-      entries.push_back(unpack_entry(*wire));
-    }
-    if (index == 0 || index + entries.size() < index)
-    {
-      throw std::invalid_argument{"Invalid Raft log pack start index"};
-    }
-
     const std::lock_guard lock{_database->mutex};
     auto* db{_database->db()};
-    const Transaction transaction{db};
-    for (std::size_t offset = 0; offset < entries.size(); ++offset)
+    const auto start{_start_index.load()};
+    const auto next{next_slot_unlocked(db, start)};
+    if (index < start || index > next)
     {
-      insert_log_entry(db, index + offset, *entries[offset], true);
+      throw std::out_of_range{"Raft log pack would introduce a gap or overwrite a compacted entry"};
+    }
+
+    // Hold only the current entry. A malformed tail rolls the whole pack back.
+    const Transaction transaction{db};
+    auto previous{index == start ? _boundary_term : term_unlocked(db, index - 1)};
+    for (nuraft::int32 i{0}; i < count; ++i)
+    {
+      const auto entry{unpack_entry(pack)};
+      if (entry->get_term() < previous)
+      {
+        throw std::runtime_error{"Raft log pack terms regress"};
+      }
+      insert_log_entry(db, index + i, *entry, true);
+      previous = entry->get_term();
+    }
+    if (pack.pos() != pack.size() || (index + count < next && term_unlocked(db, index + count) < previous))
+    {
+      throw std::runtime_error{"Invalid Raft log pack tail"};
     }
     transaction.commit();
   }
