@@ -276,6 +276,11 @@ def configuration_capacity(cluster: Cluster) -> None:
     leader = cluster.leader()
     assert leader != 2
     assert cluster.cli(leader, "put", "ok")[:2] == (0, "OK\n")  # 4 + 6 + 2 bytes
+    # Check the condition first even when the intended replacement is too large.
+    conflict = put_request(write_id(), APP, b"switch", b"big", expected=0)
+    assert decode_write(cluster.request(leader, conflict), PUT_RESPONSE).status == 2
+    assert cluster.cli(leader, "put", "no")[:2] == (0, "OK\n")
+    assert cluster.cli(leader, "put", "ok")[:2] == (0, "OK\n")
     code, _, error = cluster.cli(leader, "put", "big")
     assert code != 0 and "capacity exceeded" in error, (code, error)
     denied = put_request(write_id(), APP, b"k", b"x")
