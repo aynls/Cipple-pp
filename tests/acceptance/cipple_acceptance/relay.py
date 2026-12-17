@@ -9,7 +9,7 @@ import uuid
 from .protocol import (
     Conn, DELETE_RESPONSE, DISPATCH_REQUEST, HEARTBEAT_REQUEST, HEARTBEAT_RESPONSE, MAX_FRAME,
     PUT_RESPONSE, SUBSCRIBE_RESPONSE, decode_body, decode_bool_response, decode_dispatch, decode_write,
-    delete_request, dispatch_response, frame, put_request, subscribe_request,
+    delete_request, dispatch_response, frame, put_request, subscribe_request, write_id,
 )
 from .runtime import Child, cmdline, reserve_ports
 
@@ -143,7 +143,7 @@ def throttled_deletion(server: Path, work: Path, env: dict[str, str]) -> dict:
             control = subscribe(stack, port)
             writer = stack.enter_context(closing(Conn("127.0.0.1", port, timeout=15)))
             value = b"x" * (9 * 1024 * 1024)
-            reply = writer.request(put_request(uuid.uuid4(), *TOPIC, value))
+            reply = writer.request(put_request(write_id(), *TOPIC, value))
             initial = decode_write(reply, PUT_RESPONSE)
             first = decode_dispatch(control.read_frame())
             assert first.state.value == value and first.state.modified == initial.revision
@@ -153,7 +153,7 @@ def throttled_deletion(server: Path, work: Path, env: dict[str, str]) -> dict:
                 raise AssertionError("the retransmission exceeded its byte budget")
             except TimeoutError:
                 pass
-            deletion = decode_write(writer.request(delete_request(uuid.uuid4(), *TOPIC)), DELETE_RESPONSE)
+            deletion = decode_write(writer.request(delete_request(write_id(), *TOPIC)), DELETE_RESPONSE)
             assert deletion.revision > initial.revision
             latest = decode_dispatch(control.read_frame(2))
             assert latest.uuid != first.uuid and latest.state.value is None

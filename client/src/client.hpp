@@ -69,7 +69,7 @@ namespace cipple::client
   struct WriteOptions
   {
     entity::WriteCondition condition;
-    // Leave unset to generate a fresh UUID on each invocation.
+    // Reuse a UUIDv7 for retries. Leave unset to timestamp a new write at invocation.
     std::optional<Uuid> request_id;
   };
 

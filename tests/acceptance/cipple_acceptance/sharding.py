@@ -14,6 +14,7 @@ from cipple_acceptance.protocol import (
     get_request,
     put_request,
     subscribe_request,
+    write_id,
     unsubscribe_request,
 )
 from cipple_acceptance.raft import eventually, rows
@@ -89,7 +90,7 @@ class Deployment:
 
 def check_wrong_shard(deployment: Deployment) -> uuid.UUID:
     app, key = APP.encode(), FIRST_KEY.encode()
-    rpc = uuid.uuid4()
+    rpc = write_id()
     with closing(Conn("127.0.0.1", deployment.app_ports[3], 5)) as conn:
         for request in (
             get_request(rpc, app, key),
@@ -114,7 +115,7 @@ def check_routing_and_failover(deployment: Deployment) -> None:
         deployment.start(node)
 
     rejected_write = check_wrong_shard(deployment)
-    first, second = uuid.uuid4(), uuid.uuid4()
+    first, second = write_id(), write_id()
     assert deployment.cli("put", FIRST_KEY, "first-shard", request_id=first) == (0, "OK\n")
     assert deployment.cli("put", SECOND_KEY, "second-shard", request_id=second) == (0, "OK\n")
     assert deployment.cli("get", FIRST_KEY) == (0, "first-shard\n")

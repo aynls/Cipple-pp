@@ -248,7 +248,7 @@ namespace
       {
         return;
       }
-      const auto id{Uuid::generate()};
+      const auto id{Uuid::generate_v7()};
       publications.emplace(id, Publication{seq});
       // Link each delivered value to the original PUT even if its reply arrives later.
       std::string value{reinterpret_cast<const char*>(id.bytes().data()), id.bytes().size()};

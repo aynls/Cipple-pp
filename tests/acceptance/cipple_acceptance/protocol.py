@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import socket
 import struct
+import time
 import uuid
 from dataclasses import dataclass
 
@@ -94,6 +95,16 @@ def decode_body(body: bytes) -> tuple[int, uuid.UUID, Reader]:
     if len(body) < 17:
         raise ProtocolError("frame body is shorter than type and uuid")
     return body[0], uuid.UUID(bytes=body[1:17]), Reader(body[17:])
+
+
+def write_id(issued_ms: int | None = None) -> uuid.UUID:
+    """Build UUIDv7 even when Python predates uuid.uuid7()."""
+    if issued_ms is None:
+        issued_ms = time.time_ns() // 1_000_000
+    raw = bytearray(uuid.uuid4().bytes)
+    raw[:6] = issued_ms.to_bytes(6, "big")
+    raw[6] = 0x70 | (raw[6] & 0x0F)
+    return uuid.UUID(bytes=bytes(raw))
 
 
 def put_request(msg_id: uuid.UUID, application: bytes, key: bytes, value: bytes, *, expected: int = -1) -> bytes:

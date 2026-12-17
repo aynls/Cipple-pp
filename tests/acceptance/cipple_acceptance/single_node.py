@@ -22,6 +22,7 @@ from cipple_acceptance.protocol import (
     get_request,
     put_request,
     subscribe_request,
+    write_id,
     unsubscribe_request,
 )
 from cipple_acceptance.runtime import Child, cmdline, reserve_ports
@@ -87,7 +88,7 @@ def run_single_node(server_bin: Path, client_bin: Path, work: Path, env: dict[st
 
 def _cli_crud(client_bin: Path, port: int, env: dict[str, str], work: Path) -> dict:
     endpoint = _endpoint(port)
-    base = uuid.UUID("00000000-0000-4000-8000-000000000011")
+    base = write_id()
     commands: list[str] = []
     observations: list[str] = []
 
@@ -109,7 +110,7 @@ def _cli_crud(client_bin: Path, port: int, env: dict[str, str], work: Path) -> d
     code, out, _err = run([endpoint, "get", "acc", "fold"])
     if code != 0 or out != "new\n":
         return _case("cli_crud", "fail", "覆盖写入后未返回新值。", commands, observations)
-    code, out, _err = run(["--request-id", str(uuid.uuid4()), endpoint, "delete", "acc", "fold"])
+    code, out, _err = run(["--request-id", str(write_id()), endpoint, "delete", "acc", "fold"])
     if code != 0:
         return _case("cli_crud", "fail", "删除没有返回 OK。", commands, observations)
     code, out, err = run([endpoint, "get", "acc", "fold"])
@@ -161,9 +162,10 @@ def _conditional_writes(client_bin: Path, port: int, env: dict[str, str], work: 
 
     try:
         with closing(Conn("127.0.0.1", port)) as conn:
-            create_id = uuid.uuid4()
+            create_id = write_id()
             create = ["--request-id", str(create_id), "--if-absent", endpoint, "put", "acc", "conditional", "first"]
             out, err = run(*create)
+            assert f"Write request ID {create_id}\n" in err, err
             current = decode_get(conn.request(get_request(uuid.uuid4(), APP, key)))
             assert current.value == b"first" and current.observed > current.modified
             assert out == "OK\n" and f"Committed revision {current.modified}\n" in err, err
@@ -183,7 +185,10 @@ def _conditional_writes(client_bin: Path, port: int, env: dict[str, str], work: 
             _, err = run(*create)
             assert f"Committed revision {current.modified}\n" in err, err
             assert decode_get(conn.request(get_request(uuid.uuid4(), APP, key))).value is None
-            run("--if-absent", endpoint, "put", "acc", "conditional", "third")
+            _, generated = run("--if-absent", endpoint, "put", "acc", "conditional", "third")
+            issued = uuid.UUID(generated.split("Write request ID ", 1)[1].splitlines()[0])
+            assert issued.version == 7, generated
+            run("--request-id", str(uuid.uuid4()), endpoint, "delete", "acc", "conditional", status=2)
             run("--if-revision", "0", endpoint, "delete", "acc", "conditional", status=2)
             run("--if-absent", "--if-revision", "1", endpoint, "delete", "acc", "conditional", status=2)
             run("--if-absent", endpoint, "get", "acc", "conditional", status=2)
@@ -197,7 +202,7 @@ def _protocol_bytes_and_subscription(port: int) -> dict:
     writer = Conn("127.0.0.1", port)
     reader = Conn("127.0.0.1", port)
     try:
-        nul_id = uuid.uuid4()
+        nul_id = write_id()
         body = writer.request(put_request(nul_id, APP, b"nul", b"a\x00b"))
         if not decode_write(body, PUT_RESPONSE).revision:
             return _case("protocol_subscription", "fail", "含 NUL 的写入被拒绝。", [], observations)
@@ -215,13 +220,13 @@ def _protocol_bytes_and_subscription(port: int) -> dict:
         initial = decode_dispatch(reader.read_frame(3))
         assert initial.state.value is None and initial.state.modified == 0, initial
         reader.send(dispatch_response(initial.uuid, True))
-        writer.request(put_request(uuid.uuid4(), APP, b"live", b"one"))
+        writer.request(put_request(write_id(), APP, b"live", b"one"))
         dispatch = decode_dispatch(reader.read_frame(3))
         observations.append(f"dispatch value={dispatch.state.value!r} revision={dispatch.state.modified}")
         reader.send(dispatch_response(dispatch.uuid, True))
         if dispatch.state.value != b"one":
             return _case("protocol_subscription", "fail", "订阅者没有收到本次写入。", [], observations)
-        writer.request(put_request(uuid.uuid4(), APP, b"other", b"nope"))
+        writer.request(put_request(write_id(), APP, b"other", b"nope"))
         try:
             stray = reader.read_frame(0.4)
         except (TimeoutError, OSError):
@@ -232,7 +237,7 @@ def _protocol_bytes_and_subscription(port: int) -> dict:
                 reader.request(unsubscribe_request(uuid.uuid4(), APP, b"live")), UNSUBSCRIBE_RESPONSE
         ):
             return _case("protocol_subscription", "fail", "退订被拒绝。", [], observations)
-        writer.request(put_request(uuid.uuid4(), APP, b"live", b"two"))
+        writer.request(put_request(write_id(), APP, b"live", b"two"))
         try:
             after = reader.read_frame(0.4)
         except (TimeoutError, OSError):
@@ -256,7 +261,7 @@ def _subscriber_ack(port: int) -> dict:
     key = b"ack"
     with closing(Conn("127.0.0.1", port)) as writer, closing(Conn("127.0.0.1", port)) as reader:
         def put(value: bytes) -> None:
-            assert decode_write(writer.request(put_request(uuid.uuid4(), APP, key, value)), PUT_RESPONSE).revision
+            assert decode_write(writer.request(put_request(write_id(), APP, key, value)), PUT_RESPONSE).revision
 
         put(b"one")
         assert decode_bool_response(reader.request(subscribe_request(uuid.uuid4(), APP, key)), SUBSCRIBE_RESPONSE)
@@ -296,7 +301,7 @@ def _subscriber_ack(port: int) -> dict:
 def _unchanged_reconnect(port: int) -> dict:
     key, value = b"reconnect", b"same"
     with closing(Conn("127.0.0.1", port)) as writer, closing(Conn("127.0.0.1", port)) as reader:
-        first = put_request(uuid.uuid4(), APP, key, value, expected=0)
+        first = put_request(write_id(), APP, key, value, expected=0)
         original = decode_write(writer.request(first), PUT_RESPONSE)
         assert original.revision
         known = decode_get(writer.request(get_request(uuid.uuid4(), APP, key)))
@@ -305,7 +310,7 @@ def _unchanged_reconnect(port: int) -> dict:
         request = subscribe_request(uuid.uuid4(), APP, key, known=(known.observed, known.modified))
         assert decode_bool_response(reader.request(request), SUBSCRIBE_RESPONSE)
         assert decode_write(writer.request(first), PUT_RESPONSE) == original
-        stale = put_request(uuid.uuid4(), APP, key, b"conflict", expected=known.observed)
+        stale = put_request(write_id(), APP, key, b"conflict", expected=known.observed)
         assert decode_write(writer.request(stale), PUT_RESPONSE).status == 2
         try:
             reader.read_frame(0.25)
@@ -313,7 +318,7 @@ def _unchanged_reconnect(port: int) -> dict:
         except TimeoutError:
             pass
         # A new committed write with the same bytes has its own modification revision.
-        next_write = put_request(uuid.uuid4(), APP, key, value, expected=known.modified)
+        next_write = put_request(write_id(), APP, key, value, expected=known.modified)
         latest = decode_write(writer.request(next_write), PUT_RESPONSE)
         assert latest.revision > known.observed
         update = decode_dispatch(reader.read_frame())
@@ -330,7 +335,7 @@ def _fresh_subscriber(client_bin: Path, port: int, env: dict[str, str], work: Pa
     client_dir.mkdir()
     with closing(Conn("127.0.0.1", port)) as writer:
         def put(value: bytes) -> int:
-            result = decode_write(writer.request(put_request(uuid.uuid4(), APP, b"mask", value)), PUT_RESPONSE)
+            result = decode_write(writer.request(put_request(write_id(), APP, b"mask", value)), PUT_RESPONSE)
             assert result.revision
             return result.revision
 
@@ -349,7 +354,7 @@ def _fresh_subscriber(client_bin: Path, port: int, env: dict[str, str], work: Pa
 
         observe("initial", put(b"initial"))
         put(b"superseded")
-        assert decode_write(writer.request(delete_request(uuid.uuid4(), APP, b"mask")), DELETE_RESPONSE).revision
+        assert decode_write(writer.request(delete_request(write_id(), APP, b"mask")), DELETE_RESPONSE).revision
         observe("<absent>")
         observe("recreated", put(b"recreated"))
     assert not list(client_dir.glob("*.db*"))
@@ -360,9 +365,9 @@ def _fresh_subscriber(client_bin: Path, port: int, env: dict[str, str], work: Pa
 def _reconcile_deleted(port: int) -> dict:
     key = b"deleted-offline"
     with closing(Conn("127.0.0.1", port)) as writer, closing(Conn("127.0.0.1", port)) as reader:
-        assert decode_write(writer.request(put_request(uuid.uuid4(), APP, key, b"old")), PUT_RESPONSE).revision
+        assert decode_write(writer.request(put_request(write_id(), APP, key, b"old")), PUT_RESPONSE).revision
         old = decode_get(writer.request(get_request(uuid.uuid4(), APP, key)))
-        assert decode_write(writer.request(delete_request(uuid.uuid4(), APP, key)), DELETE_RESPONSE).revision
+        assert decode_write(writer.request(delete_request(write_id(), APP, key)), DELETE_RESPONSE).revision
         newer = decode_get(writer.request(get_request(uuid.uuid4(), APP, b"unrelated")))
         ahead = uuid.uuid4()
         decode_retry(reader.request(subscribe_request(ahead, APP, key, known=(newer.observed + 500, old.modified))),
@@ -372,7 +377,7 @@ def _reconcile_deleted(port: int) -> dict:
         absent = decode_dispatch(reader.read_frame())
         assert absent.state.value is None and absent.state.observed >= newer.observed, absent
         reader.send(dispatch_response(absent.uuid, True))
-        assert decode_write(writer.request(put_request(uuid.uuid4(), APP, key, b"new")), PUT_RESPONSE).revision
+        assert decode_write(writer.request(put_request(write_id(), APP, key, b"new")), PUT_RESPONSE).revision
         current = decode_dispatch(reader.read_frame())
         assert current.state.modified > absent.state.observed and current.state.value == b"new"
         reader.send(dispatch_response(current.uuid, True))
@@ -387,7 +392,7 @@ def _restart(server_bin: Path, client_bin: Path, db: Path, env: dict[str, str], 
         server, port = _start_server(server_bin, db, env, work)
     except Exception as error:
         return _case("durable_restart", "blocked", "重启用例的服务没有监听。", [], [str(error)])
-    request_id = uuid.UUID("00000000-0000-4000-8000-000000000041")
+    request_id = write_id()
     try:
         code, out, err, command = _cli(
             client_bin,

@@ -65,7 +65,7 @@ namespace cipple::bench
       mutations.reserve(ops);
       for (std::size_t i{0}; i < ops; ++i)
       {
-        mutations.push_back({Uuid::generate(), "bench-app", "bench-key", "v"});
+        mutations.push_back({Uuid::generate_v7(), "bench-app", "bench-key", "v"});
       }
       std::vector<double> probes, commits;
       probes.reserve(ops);

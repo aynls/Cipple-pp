@@ -20,8 +20,11 @@ T_SUB_REQ, T_SUB_RESP = 10, 11
 T_DISPATCH_REQ, T_DISPATCH_RESP = 16, 17
 
 
-def u16():
-    return uuid.uuid4().bytes
+def write_id() -> bytes:
+    raw = bytearray(uuid.uuid4().bytes)
+    raw[:6] = (time.time_ns() // 1_000_000).to_bytes(6, "big")
+    raw[6] = 0x70 | (raw[6] & 0x0F)
+    return bytes(raw)
 
 
 def enc_str(b: bytearray, s: str):
@@ -146,7 +149,7 @@ def main():
         try:
             sk = socket.create_connection((host, port), timeout=a.timeout)
             sk.settimeout(a.timeout)
-            rid = u16()
+            rid = uuid.uuid4().bytes
             send_frame(sk, sub_encode(rid, a.app, a.key))
             body = recv_frame(sk)
             if not (body[0] == T_SUB_RESP and body[1:17] == rid and body[17] == 1):
@@ -240,7 +243,7 @@ def main():
         # warmup
         for w in range(a.warmup):
             seq = -1 - w
-            rid = u16()
+            rid = write_id()
             warmup_ids.append(rid)
             publish(seq, rid)
             if a.gap_ms > 0:
@@ -260,7 +263,7 @@ def main():
             remaining = schedule + seq * a.gap_ms / 1000 - time.monotonic()
             if remaining > 0:
                 time.sleep(remaining)
-            rid = u16()
+            rid = write_id()
             request_ids.append(rid)
             publish(seq, rid, measured=True)
         last_pub = t_pub.get(a.ops - 1, 0)

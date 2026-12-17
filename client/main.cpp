@@ -228,9 +228,9 @@ namespace
       else if (flag == "--request-id")
       {
         options.write.request_id = Uuid::parse(value);
-        if (!options.write.request_id)
+        if (!options.write.request_id || !options.write.request_id->timestamp_ms())
         {
-          throw std::invalid_argument{"Invalid request UUID"};
+          throw std::invalid_argument{"--request-id requires a UUIDv7"};
         }
       }
       else if (flag == "--timeout-ms")
@@ -345,10 +345,6 @@ namespace
     const bool watching{options.command == Command::kSubscribe};
     const bool writing{writes_configuration(options.command)};
     auto write_options{options.write};
-    if (writing && !write_options.request_id)
-    {
-      write_options.request_id = Uuid::generate();
-    }
     asio::io_context context;
     asio::steady_timer deadline{context, options.timeout};
     asio::signal_set signals{context, SIGINT, SIGTERM};
@@ -546,6 +542,17 @@ namespace
           {
             return;
           }
+          if (writing)
+          {
+            if (!write_options.request_id)
+            {
+              write_options.request_id = Uuid::generate_v7();
+            }
+            if (options.verbose)
+            {
+              std::cerr << "Write request ID " << write_options.request_id->to_string() << '\n';
+            }
+          }
           command_started = true;
         }
 
@@ -667,7 +674,7 @@ int main(const int argc, char** argv)
       "       cipple_client [--unsubscribe-after COUNT] ENDPOINT subscribe APP KEY\n"
       "       cipple_client [OPTIONS] --shards FILE COMMAND APP KEY [ARGS...]\n"
       "Options: --shards FILE (route by APP and KEY; omit ENDPOINT), --selector ordered|hash (alias --route)\n"
-      "         --timeout-ms MS, --verbose, --request-id UUID (write command)\n"
+      "         --timeout-ms MS, --verbose, --request-id UUIDv7 (write command)\n"
       "         --if-absent or --if-revision N (put and delete, positive modification revision)\n"
       "         --heartbeat-ms MS (subscribe, defaults to 1000)\n"
       "         --relay-member, --relay-port PORT (captain, 0 selects a port), --relay-slots N (default 16, max 64)\n"

@@ -205,14 +205,14 @@ namespace cipple::client
   void Client::put(std::string application_name, std::string key, std::string value, WriteHandler on_done,
                    const WriteOptions options)
   {
-    const auto uuid{options.request_id ? *options.request_id : Uuid::generate()};
+    const auto uuid{options.request_id ? *options.request_id : Uuid::generate_v7()};
     send(message::PutRequest{uuid, std::move(application_name), std::move(key), std::move(value), options.condition},
          MessageType::kPutResponse, write_handler<message::PutResponse>(std::move(on_done)));
   }
 
   void Client::erase(std::string application_name, std::string key, WriteHandler on_done, const WriteOptions options)
   {
-    const auto uuid{options.request_id ? *options.request_id : Uuid::generate()};
+    const auto uuid{options.request_id ? *options.request_id : Uuid::generate_v7()};
     send(message::DeleteRequest{uuid, std::move(application_name), std::move(key), options.condition},
          MessageType::kDeleteResponse, write_handler<message::DeleteResponse>(std::move(on_done)));
   }

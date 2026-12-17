@@ -50,7 +50,7 @@ namespace
       message.encode(body);
       return decode_message(body.bytes());
     }};
-    const auto id{Uuid::generate()};
+    const auto id{Uuid::generate_v7()};
     for (const auto condition : {WriteCondition{}, WriteCondition::if_absent(), WriteCondition::if_revision(42)})
     {
       const auto put{round_trip(PutRequest{id, "a", "k", "", condition})};

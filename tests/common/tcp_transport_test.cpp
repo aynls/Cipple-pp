@@ -70,8 +70,8 @@ namespace
     Socket peer{_io};
     peer.connect(_listener.local_endpoint());
 
-    const auto first{encode_frame(PutRequest{Uuid::generate(), "app", "key", "first"})};
-    const auto second{encode_frame(PutRequest{Uuid::generate(), "app", "key", "second"})};
+    const auto first{encode_frame(PutRequest{Uuid::generate_v7(), "app", "key", "first"})};
+    const auto second{encode_frame(PutRequest{Uuid::generate_v7(), "app", "key", "second"})};
     auto expected_echo{first};
     expected_echo.insert(expected_echo.end(), second.begin(), second.end());
     std::size_t received{0};
@@ -116,7 +116,7 @@ namespace
   {
     Socket peer{_io};
     peer.connect(_listener.local_endpoint());
-    const PutRequest message{Uuid::generate(), "app", "key", "value"};
+    const PutRequest message{Uuid::generate_v7(), "app", "key", "value"};
     std::vector<error_code> writes;
     const auto session{
       Session::start(_listener.accept(), [](Session&, std::unique_ptr<Message>)
@@ -178,7 +178,7 @@ namespace
                        }, {.initial_retry_delay = 20ms, .max_retry_delay = 40ms})
     };
     ASSERT_TRUE(run_until([&] { return clients.size() == 1 && servers.size() == 1; }));
-    const PutRequest first{Uuid::generate(), "app", "key", "before"};
+    const PutRequest first{Uuid::generate_v7(), "app", "key", "before"};
     ASSERT_FALSE(clients.front()->async_send(first));
     ASSERT_TRUE(run_until([&] { return !replies.empty(); }));
     EXPECT_EQ(replies.front(), first.uuid());
@@ -190,7 +190,7 @@ namespace
     EXPECT_TRUE(disconnects.front());
     EXPECT_FALSE(clients.front()->is_open());
     EXPECT_NE(clients.front(), clients.back());
-    const PutRequest second{Uuid::generate(), "app", "key", "after"};
+    const PutRequest second{Uuid::generate_v7(), "app", "key", "after"};
     ASSERT_FALSE(clients.back()->async_send(second));
     ASSERT_TRUE(run_until([&] { return replies.size() >= 2; }));
     EXPECT_EQ(replies, (std::vector<Uuid>{first.uuid(), second.uuid()}));

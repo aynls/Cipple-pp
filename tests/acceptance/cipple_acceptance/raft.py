@@ -27,6 +27,7 @@ from cipple_acceptance.protocol import (
     get_request,
     put_request,
     subscribe_request,
+    write_id,
 )
 from cipple_acceptance.runtime import Child, cmdline, reserve_ports
 
@@ -137,13 +138,13 @@ def failover(cluster: Cluster) -> None:
     first = cluster.leader()
     first_follower = next(node for node in cluster.nodes if node != first)
     spare = next(node for node in cluster.nodes if node not in (first, first_follower))
-    initial = uuid.uuid4()
+    initial = write_id()
     watcher = cluster.command([str(cluster.client), "--timeout-ms", "8000",
                                cluster.endpoints(first), "subscribe", "raft", "switch"])
     try:
         assert watcher.wait_for("Subscribed", 10, "stdout"), watcher.text()
 
-        previous = uuid.uuid4()
+        previous = write_id()
         assert cluster.cli(first, "put", "before-failover", request_id=previous)[:2] == (0, "OK\n")
         assert watcher.wait_for("before-failover", 10, "stdout"), watcher.text()
         sequences = [eventually(lambda: cluster.committed_index(node, previous), f"node {node + 1} did not apply")
@@ -167,11 +168,11 @@ def failover(cluster: Cluster) -> None:
         assert cluster.cli(second, "put", "quorum-before-election", request_id=initial)[:2] == (0, "OK\n")
         assert cluster.cli(second, "put", "conflict", request_id=initial)[0] != 0
         assert cluster.cli(second, "get")[:2] == (0, "quorum-before-election\n")
-        stale = cluster.request(second, put_request(uuid.uuid4(), APP, b"switch", b"stale", expected=sequences[0]))
+        stale = cluster.request(second, put_request(write_id(), APP, b"switch", b"stale", expected=sequences[0]))
         assert decode_write(stale, PUT_RESPONSE).status == 2
         current = decode_get(cluster.request(second, get_request(uuid.uuid4(), APP, b"switch")))
         assert current.value == b"quorum-before-election" and current.modified > sequences[0], current
-        updated = cluster.request(second, put_request(uuid.uuid4(), APP, b"switch", b"quorum-after-election",
+        updated = cluster.request(second, put_request(write_id(), APP, b"switch", b"quorum-after-election",
                                                      expected=current.modified))
         assert decode_write(updated, PUT_RESPONSE).revision > current.modified
         assert watcher.wait_for("quorum-after-election", 10, "stdout"), watcher.text()
@@ -181,7 +182,7 @@ def failover(cluster: Cluster) -> None:
         # Keep the elected leader's application socket reachable after losing the majority.
         last_follower = next(node for node in cluster.nodes if node != second)
         cluster.stop(last_follower)
-        isolated = uuid.uuid4()
+        isolated = write_id()
         decode_retry(cluster.request(second, put_request(isolated, APP, b"unconfirmed", b"minority")), isolated)
         probe = uuid.uuid4()
         decode_retry(cluster.request(second, get_request(probe, APP, b"switch")), probe)
@@ -206,23 +207,23 @@ def snapshot_catchup(cluster: Cluster) -> None:
     leader = cluster.leader()
     follower = next(node for node in cluster.nodes if node != leader)
     removed_key = b"removed-in-snapshot"
-    created = cluster.request(leader, put_request(uuid.uuid4(), APP, removed_key, b"old"))
+    created = cluster.request(leader, put_request(write_id(), APP, removed_key, b"old"))
     old_revision = decode_write(created, PUT_RESPONSE).revision
     assert old_revision
-    seed = uuid.uuid4()
+    seed = write_id()
     assert decode_write(cluster.request(leader, put_request(seed, APP, b"batch", b"seed")), PUT_RESPONSE).revision
     seed_index = eventually(lambda: cluster.committed_index(follower, seed), "follower did not apply the seed")
     cluster.stop(follower)
     stopped_index = log_range(Path(str(cluster.db(follower)) + ".raft"))[1]
     assert stopped_index >= seed_index
 
-    deleted = cluster.request(leader, delete_request(uuid.uuid4(), APP, removed_key, expected=old_revision))
+    deleted = cluster.request(leader, delete_request(write_id(), APP, removed_key, expected=old_revision))
     deletion_index = decode_write(deleted, DELETE_RESPONSE).revision
     assert deletion_index > stopped_index
     publisher = cluster.connect(leader)
     try:
         for index in range(160):
-            final = uuid.uuid4()
+            final = write_id()
             reply = publisher.request(put_request(final, APP, b"batch", str(index).encode("ascii")))
             assert decode_write(reply, PUT_RESPONSE).revision, f"write {index} was rejected"
     finally:

@@ -163,7 +163,7 @@ namespace
     EXPECT_FALSE(events.front().value());
     ASSERT_TRUE(reads(*reader, std::nullopt));
 
-    const auto uuid{Uuid::generate()};
+    const auto uuid{Uuid::generate_v7()};
     const std::string value{"a\0b", 3};
     ASSERT_EQ(written([&](auto done) { writer->put("app", "key", value, std::move(done), {.request_id = uuid}); }), true);
     EXPECT_EQ(SqliteStorage{_db}.read_state("app", "key").value(), value);
@@ -335,7 +335,7 @@ namespace
     auto client{Client::start(_io, _server->local_endpoint())};
     ASSERT_TRUE(run_until([&] { return client->is_connected(); }));
 
-    const auto uuid{Uuid::generate()};
+    const auto uuid{Uuid::generate_v7()};
     const auto put{[&](std::string value)
     {
       return written([&](auto done) { client->put("app", "key", value, std::move(done), {.request_id = uuid}); });
