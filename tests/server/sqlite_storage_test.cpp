@@ -158,6 +158,22 @@ namespace
     EXPECT_EQ(writer.read_state("app", "key").value(), "base");
   }
 
+  TEST_F(SqliteStorageTest, ReturnsPagesToTheFilesystemAfterLargeDeletes)
+  {
+    SqliteStorage writer{_path};
+    ASSERT_EQ(scalar("PRAGMA auto_vacuum"), 1);
+    const std::string value(2 << 20, 'x');
+    ASSERT_TRUE(writer.apply_raft_mutation(update(value), kCommandHash, {1, kNowMs}).data_changed);
+    execute_sql("PRAGMA wal_checkpoint(TRUNCATE)");
+    const auto full_size{std::filesystem::file_size(_path)};
+    ASSERT_GT(full_size, value.size());
+
+    ASSERT_TRUE(writer.apply_raft_mutation(erase(), kCommandHash, {2, kNowMs}).data_changed);
+    EXPECT_EQ(scalar("PRAGMA freelist_count"), 0);
+    execute_sql("PRAGMA wal_checkpoint(TRUNCATE)");
+    EXPECT_LT(std::filesystem::file_size(_path), full_size / 4);
+  }
+
   TEST_F(SqliteStorageTest, ExportsThePinnedPrefixWhileNewWritesCommit)
   {
     SqliteStorage writer{_path};

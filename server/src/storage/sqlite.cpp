@@ -46,6 +46,16 @@ namespace cipple::sqlite
 
   void configure_live_database(sqlite3* db)
   {
+    // Enable pointer maps before the first table is created. Freed pages are
+    // truncated at commit, and the next completed checkpoint shrinks the file.
+    execute_sql(db, "PRAGMA auto_vacuum = FULL", "enable automatic page reclamation");
+    {
+      const Statement vacuum{db, "PRAGMA auto_vacuum"};
+      if (!vacuum.next() || vacuum.integer(0) != 1)
+      {
+        throw std::runtime_error{"SQLite storage requires auto_vacuum=FULL on a fresh database"};
+      }
+    }
     {
       const Statement journal_mode{db, "PRAGMA journal_mode = WAL"};
       if (!journal_mode.next() || journal_mode.bytes(0) != "wal")
@@ -53,6 +63,9 @@ namespace cipple::sqlite
         throw std::runtime_error{"SQLite storage requires WAL mode"};
       }
     }
+    // This is the retained size after a successful WAL reset. Active readers
+    // can still prevent a reset while holding an older snapshot.
+    execute_sql(db, "PRAGMA journal_size_limit = 4194304", "limit retained journals");
     execute_sql(db, "PRAGMA synchronous = FULL", "set synchronous mode");
     execute_sql(db, "PRAGMA foreign_keys = ON", "enable foreign keys");
     const Statement synchronous{db, "PRAGMA synchronous"};
