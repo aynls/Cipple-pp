@@ -8,8 +8,9 @@ import uuid
 
 from .protocol import (
     Conn, DELETE_RESPONSE, DISPATCH_REQUEST, HEARTBEAT_REQUEST, HEARTBEAT_RESPONSE, MAX_FRAME,
-    PUT_RESPONSE, SUBSCRIBED, decode_body, decode_bool_response, decode_dispatch, decode_subscribe, decode_write,
-    delete_request, dispatch_response, frame, put_request, subscribe_request, write_id,
+    PUT_RESPONSE, SUBSCRIBED, UNSUBSCRIBE_RESPONSE, decode_body, decode_bool_response, decode_dispatch,
+    decode_subscribe, decode_write, delete_request, dispatch_response, frame, put_request, subscribe_request,
+    unsubscribe_request, write_id,
 )
 from .runtime import Child, cmdline, reserve_ports
 
@@ -160,6 +161,19 @@ def throttled_deletion(server: Path, work: Path, env: dict[str, str]) -> dict:
             assert latest.state.observed >= deletion.revision and latest.state.modified == 0
             control.send(dispatch_response(latest.uuid, True))
             observations.append(f"large value at {initial.revision}, absent at {latest.state.observed}")
+
+            # A fresh 9 MiB state still exceeds the remaining tokens. Unsubscribing
+            # its owner must let the next, small delivery through immediately.
+            reply = writer.request(put_request(write_id(), *TOPIC, value))
+            assert decode_write(reply, PUT_RESPONSE).status == 1
+            other = b"relay", b"next"
+            assert decode_subscribe(control.request(subscribe_request(uuid.uuid4(), *other))) == SUBSCRIBED
+            reply = control.request(unsubscribe_request(uuid.uuid4(), *TOPIC))
+            assert decode_bool_response(reply, UNSUBSCRIBE_RESPONSE)
+            ready = decode_dispatch(control.read_frame(2))
+            assert (ready.state.application, ready.state.key) == other and ready.state.value is None
+            control.send(dispatch_response(ready.uuid, True))
+            observations.append("退订被限速的大值后，后续小消息立即交付。")
     except Exception:
         status, detail = "fail", traceback.format_exc().strip()
     return {"name": "throttled_deletion", "status": status, "detail": detail,

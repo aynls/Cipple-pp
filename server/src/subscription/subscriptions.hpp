@@ -124,7 +124,7 @@ namespace cipple::server
     {
       ConnectionId id;
       std::uint64_t generation;
-      bool acknowledged{false};
+      bool resolved{false};
     };
 
     struct Round
@@ -157,6 +157,7 @@ namespace cipple::server
     void recheck_recovery_head(ConnectionId id, const Subscription& subscription) noexcept;
     void refill_recovery_queue();
     void drain_recovery();
+    void resolve_target(ConnectionId id, const Subscription& subscription) noexcept;
     void finish_rounds(Clock::time_point now);
     void dispatch_group(const ConfigKey& key, Recipients& recipients) noexcept;
     void relay_group(const ConfigKey& key, const Recipients& recipients, const entity::ConfigurationState& state,

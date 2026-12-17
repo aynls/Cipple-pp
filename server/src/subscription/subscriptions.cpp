@@ -175,7 +175,18 @@ namespace cipple::server
             _ready.erase(ready);
           }
         }
-        recheck_recovery_head(id, subscription);
+        if (subscription.pending)
+        {
+          resolve_target(id, subscription);
+        }
+        if (subscription.queued)
+        {
+          recheck_recovery_head(id, subscription);
+          std::erase_if(_recovery_queue, [&](const RecoveryTask& task)
+          {
+            return task.id == id && task.generation == subscription.generation;
+          });
+        }
         _recovery_waiters -= subscription.waiting;
         try
         {
@@ -187,6 +198,27 @@ namespace cipple::server
         }
         subscriptions.erase(entry);
         --_subscription_count;
+      }
+    }
+  }
+
+  void Subscriptions::resolve_target(const ConnectionId id, const Subscription& subscription) noexcept
+  {
+    // A cancelled target no longer holds a round open. Only active generations
+    // participate in the captain's failure count at the deadline.
+    if (const auto round{_rounds.find(subscription.pending->reply_id)}; round != _rounds.end())
+    {
+      for (auto& target : round->second.targets)
+      {
+        if (target.id == id && target.generation == subscription.generation)
+        {
+          target.resolved = true;
+          break;
+        }
+      }
+      if (std::ranges::all_of(round->second.targets, &RoundTarget::resolved))
+      {
+        _rounds.erase(round);
       }
     }
   }
@@ -209,21 +241,7 @@ namespace cipple::server
       return;
     }
     auto& subscription{it->second};
-    if (const auto round{_rounds.find(reply_id)}; round != _rounds.end())
-    {
-      for (auto& target : round->second.targets)
-      {
-        if (target.id == id && target.generation == subscription.generation)
-        {
-          target.acknowledged = true;
-          break;
-        }
-      }
-      if (std::ranges::all_of(round->second.targets, &RoundTarget::acknowledged))
-      {
-        _rounds.erase(round);
-      }
-    }
+    resolve_target(id, subscription);
     const auto revision{subscription.pending->revision};
     subscription.pending.reset();
     if (!success)
@@ -779,21 +797,18 @@ namespace cipple::server
           }
           else
           {
-            disconnect(id);
-            sub = nullptr;
+            disconnect(id); // Detaching also removes the current queue entry.
+            continue;
           }
         }
         catch (const std::exception& error)
         {
           std::cerr << "Subscription recovery failed: " << error.what() << '\n';
           disconnect(id);
-          sub = nullptr;
+          continue;
         }
       }
-      if (sub)
-      {
-        sub->queued = false;
-      }
+      sub->queued = false;
       _recovery_queue.pop_front();
     }
     refill_recovery_queue();
@@ -829,7 +844,7 @@ namespace cipple::server
         if (sub && sub->generation == target.generation)
         {
           ++healthy;
-          missed += !target.acknowledged;
+          missed += !target.resolved;
         }
       }
       if (missed > healthy / 2)
