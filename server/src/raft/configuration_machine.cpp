@@ -308,11 +308,17 @@ namespace cipple::raft
   };
 
   ConfigurationMachine::ConfigurationMachine(const std::filesystem::path& database, AppliedHandler on_applied,
-                                             const storage::ConfigurationLimits limits)
+                                             const storage::ConfigurationLimits limits,
+                                             const std::optional<std::int64_t> expected_database_id)
     : _database{database}
       , _on_applied{std::move(on_applied)}
   {
     _writer = std::make_unique<SqliteStorage>(database, limits);
+    // Refuse a mixed file pair before a pending install can modify either file.
+    if (expected_database_id && *expected_database_id != _writer->database_id())
+    {
+      throw std::runtime_error{"Application and Raft databases do not belong to the same replica"};
+    }
     recover_pending_snapshot();
     load_checkpoint();
     _exporter = std::make_unique<SnapshotExporter>(_database);

@@ -47,14 +47,26 @@ namespace
     const std::filesystem::path _directory{
       std::filesystem::temp_directory_path() / ("cipple-raft-storage-" + cipple::Uuid::generate().to_string())
     };
+    static constexpr std::int64_t kDatabaseId{-7};
     const RaftOptions _options{
       1, {{1, "127.0.0.1:7101"}, {2, "127.0.0.1:7102"}, {3, "127.0.0.1:7103"}}, _directory / "log.db"
     };
   };
 
+  TEST_F(RaftPersistenceTest, RejectsAnApplicationDatabaseFromADifferentReplica)
+  {
+    EXPECT_FALSE(cipple::raft::bound_database_id(_options));
+    {
+      RaftStateManager state{_options, kDatabaseId};
+    }
+    EXPECT_EQ(cipple::raft::bound_database_id(_options), kDatabaseId);
+    EXPECT_THROW((RaftStateManager{_options, 9}), std::runtime_error);
+    EXPECT_NO_THROW((RaftStateManager{_options, kDatabaseId}));
+  }
+
   TEST_F(RaftPersistenceTest, ReplicationBoundsLargeBatchesWithoutTruncatingExplicitRangeReads)
   {
-    RaftStateManager state{_options};
+    RaftStateManager state{_options, kDatabaseId};
     const auto store{state.load_log_store()};
     append(*store, 1, 5 << 20);
     append(*store, 1, 5 << 20);
@@ -74,7 +86,7 @@ namespace
   TEST_F(RaftPersistenceTest, CompactedPrefixRetainsOnlyItsFinalTermAcrossRestart)
   {
     {
-      RaftStateManager state{_options};
+      RaftStateManager state{_options, kDatabaseId};
       vote_for_self(state);
       const auto store{state.load_log_store()};
       append(*store, 4);
@@ -85,7 +97,7 @@ namespace
       EXPECT_EQ(store->term_at(2), 5);
       EXPECT_EQ(store->log_entries_ext(2, 3, -1), nullptr);
     }
-    RaftStateManager reopened{_options};
+    RaftStateManager reopened{_options, kDatabaseId};
     const auto store{reopened.load_log_store()};
     EXPECT_EQ(store->last_entry()->get_term(), 5);
     EXPECT_EQ(store->term_at(1), 0);
@@ -98,7 +110,7 @@ namespace
   TEST_F(RaftPersistenceTest, InstalledSnapshotDiscardsConflictingSuffixAndKeepsTermAfterReopen)
   {
     {
-      RaftStateManager state{_options};
+      RaftStateManager state{_options, kDatabaseId};
       vote_for_self(state);
       const auto store{std::static_pointer_cast<cipple::raft::RaftLogStore>(state.load_log_store())};
       for (const auto term : {2, 2, 3, 4})
@@ -113,7 +125,7 @@ namespace
       EXPECT_EQ(store->last_entry()->get_term(), 5);
     }
 
-    RaftStateManager reopened{_options};
+    RaftStateManager reopened{_options, kDatabaseId};
     const auto store{reopened.load_log_store()};
     EXPECT_EQ(store->start_index(), 4);
     EXPECT_EQ(store->next_slot(), 4);
@@ -124,7 +136,7 @@ namespace
 
   TEST_F(RaftPersistenceTest, InstalledSnapshotKeepsMatchingSuffix)
   {
-    RaftStateManager state{_options};
+    RaftStateManager state{_options, kDatabaseId};
     vote_for_self(state);
     const auto store{std::static_pointer_cast<cipple::raft::RaftLogStore>(state.load_log_store())};
     for (const auto term : {2, 2, 3, 4})
@@ -142,11 +154,11 @@ namespace
   TEST_F(RaftPersistenceTest, RejectsAnotherNodeIdentityInTheSameMembership)
   {
     {
-      RaftStateManager state{_options};
+      RaftStateManager state{_options, kDatabaseId};
       vote_for_self(state);
     }
     auto different{_options};
     different.node_id = 2;
-    EXPECT_THROW(RaftStateManager{different}, std::runtime_error);
+    EXPECT_THROW((RaftStateManager{different, kDatabaseId}), std::runtime_error);
   }
 }

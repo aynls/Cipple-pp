@@ -98,8 +98,41 @@ def run_single_node(server_bin: Path, client_bin: Path, work: Path, env: dict[st
         server.kill()
     cases.append(_connection_limits(server_bin, client_bin, env, work))
     cases.append(_wal_pressure(server_bin, env, work))
+    cases.append(_database_pair(server_bin, env, work))
     cases.append(_restart(server_bin, client_bin, work / "restart.db", env, work))
     return cases
+
+
+def _database_pair(server_bin: Path, env: dict[str, str], work: Path) -> dict:
+    commands, observations = [], []
+    try:
+        first, second, mixed = (work / name for name in ("first.db", "second.db", "mixed.db"))
+        revisions = []
+        for db in (first, second):
+            child, port = _start_server(server_bin, db, env, work)
+            try:
+                with closing(Conn("127.0.0.1", port)) as conn:
+                    reply = conn.request(put_request(write_id(), APP, b"key", db.name.encode()))
+                    revisions.append(decode_write(reply, PUT_RESPONSE).revision)
+            finally:
+                child.kill()
+        assert revisions[0] == revisions[1] > 0, revisions
+        # Copy SQLite contents including any committed WAL tail, without disturbing either original.
+        for source, target in ((second, mixed), (Path(str(first) + ".raft"), Path(str(mixed) + ".raft"))):
+            with closing(sqlite3.connect(source)) as src, closing(sqlite3.connect(target)) as dst:
+                src.backup(dst)
+        args = [str(server_bin), str(reserve_ports(1)[0]), str(mixed), "--id", "1"]
+        commands.append(cmdline(args))
+        child = Child(args, work, env)
+        try:
+            assert child.finish(5) == 1 and "same replica" in child.text("stderr"), child.text()
+            assert "Listening on" not in child.text("stdout")
+            observations.append(child.text())
+        finally:
+            child.kill()
+    except (AssertionError, EOFError, OSError, ProtocolError, RuntimeError, sqlite3.Error):
+        return _case("database_pair", "fail", traceback.format_exc(), commands, observations)
+    return _case("database_pair", "pass", "拒绝混用提交索引相同的两组独立数据库。", commands, observations)
 
 
 def _wal_pressure(server_bin: Path, env: dict[str, str], work: Path) -> dict:

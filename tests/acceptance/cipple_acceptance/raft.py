@@ -511,6 +511,7 @@ def snapshot_catchup(cluster: Cluster) -> None:
     seed = write_id()
     assert decode_write(cluster.request(leader, put_request(seed, APP, b"batch", b"seed")), PUT_RESPONSE).revision
     seed_index = eventually(lambda: cluster.committed_index(follower, seed), "follower did not apply the seed")
+    identity = rows(cluster.db(follower), "SELECT database_id FROM raft_state")
     cluster.stop(follower)
     stopped_index = log_range(Path(str(cluster.db(follower)) + ".raft"))[1]
     assert stopped_index >= seed_index
@@ -565,6 +566,7 @@ def snapshot_catchup(cluster: Cluster) -> None:
 
     applied = eventually(lambda: cluster.committed_index(follower, final), "follower did not install snapshot and apply tail")
     assert applied == expected, (applied, expected)
+    assert rows(cluster.db(follower), "SELECT database_id FROM raft_state") == identity
     eventually(lambda: not list(cluster.directory.glob("*.snapshot.*")), "transfer files were not released")
     assert rows(cluster.db(follower),
                 "SELECT modification_revision, value FROM configuration WHERE application_name=? AND key=?",

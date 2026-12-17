@@ -245,6 +245,8 @@ namespace
       source.record_raft_checkpoint(checkpoint);
     }
     SqliteStorage destination{_path};
+    const auto local_id{destination.database_id()};
+    ASSERT_NE(local_id, SqliteStorage{_image}.database_id());
     ASSERT_TRUE(destination.apply_raft_mutation(update("local"), kCommandHash, {3, kNowMs - 1}).data_changed);
     EXPECT_THROW(destination.restore_raft_snapshot(_image, {9, 2, {1, 2}}), std::runtime_error);
     EXPECT_THROW(destination.restore_raft_snapshot(_image, {8, 3, {1, 2}}), std::runtime_error);
@@ -252,7 +254,16 @@ namespace
     EXPECT_EQ(destination.read_state("app", "key").value(), "local");
     EXPECT_FALSE(destination.raft_checkpoint());
 
+    ASSERT_NO_FATAL_FAILURE(execute_sql(R"sql(
+      CREATE TRIGGER abort_restore BEFORE UPDATE OF applied_index ON raft_state
+        BEGIN SELECT RAISE(ABORT, 'interrupt snapshot installation'); END;
+    )sql"));
+    EXPECT_THROW(destination.restore_raft_snapshot(_image, checkpoint), std::runtime_error);
+    EXPECT_EQ(destination.read_state("app", "key").value(), "local");
+    EXPECT_EQ(destination.raft_applied_index(), 3);
+    ASSERT_NO_FATAL_FAILURE(execute_sql("DROP TRIGGER abort_restore"));
     destination.restore_raft_snapshot(_image, checkpoint);
+    EXPECT_EQ(SqliteStorage{_path}.database_id(), local_id);
     EXPECT_EQ(destination.raft_applied_index(), 8);
     EXPECT_EQ(destination.raft_checkpoint(), checkpoint);
     EXPECT_EQ(destination.read_state("app", "key").value(), "recovered");

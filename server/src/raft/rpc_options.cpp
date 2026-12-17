@@ -20,7 +20,7 @@ namespace cipple::raft
     std::string group_identity(const RaftOptions& options, const RaftStateManager& state)
     {
       tcp::BufferWriter writer;
-      writer.write_string("Cipple++/1");
+      writer.write_string("Cipple++/2");
       writer.write_i64(options.configuration_limits.max_keys);
       writer.write_i64(options.configuration_limits.max_bytes);
       writer.write_bool(options.shard_binding.has_value());

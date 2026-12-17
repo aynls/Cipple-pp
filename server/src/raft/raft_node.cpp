@@ -125,7 +125,7 @@ namespace cipple::raft
 
       try
       {
-        _state_manager = std::make_shared<RaftStateManager>(options);
+        _state_manager = std::make_shared<RaftStateManager>(options, state_machine->reader().database_id());
         const auto log_store{std::static_pointer_cast<RaftLogStore>(_state_manager->load_log_store())};
         reconcile_checkpoint(*state_machine, *log_store);
         const auto checkpoint{state_machine->last_snapshot()};

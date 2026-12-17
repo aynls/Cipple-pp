@@ -59,6 +59,8 @@ namespace cipple::storage
     explicit SqliteStorage(const std::filesystem::path& path, ConfigurationLimits limits = {});
     ~SqliteStorage() noexcept;
     const ConfigurationLimits& limits() const noexcept;
+    // Local to this pair of database files, never adopted from a leader.
+    std::int64_t database_id() const noexcept;
     bool ready_for_append();
 
     // Raft state-machine operations. Each apply variant persists the applied log
@@ -82,6 +84,7 @@ namespace cipple::storage
 
   private:
     const ConfigurationLimits _limits;
+    std::int64_t _database_id{};
     sqlite::Wal _wal;
     sqlite::Database _db;
     mutable std::mutex _mutex;

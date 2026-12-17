@@ -17,7 +17,7 @@ namespace cipple::raft
 {
   class RaftDatabase;
 
-  bool has_initialized_database(const RaftOptions& options);
+  std::optional<std::int64_t> bound_database_id(const RaftOptions& options);
 
   // SQLite-backed NuRaft log store. Every mutating method commits before it
   // returns; with WAL and synchronous=FULL that commit is durable, so a Raft
@@ -81,7 +81,7 @@ namespace cipple::raft
   class RaftStateManager final : public nuraft::state_mgr
   {
   public:
-    explicit RaftStateManager(const RaftOptions& options);
+    RaftStateManager(const RaftOptions& options, std::int64_t database_id);
     ~RaftStateManager() noexcept override;
 
     RaftStateManager(const RaftStateManager&) = delete;

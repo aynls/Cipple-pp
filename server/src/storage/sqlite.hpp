@@ -82,7 +82,8 @@ namespace cipple::sqlite
   class Transaction final
   {
   public:
-    explicit Transaction(sqlite3* db);
+    enum class Mode { kImmediate, kDeferred };
+    explicit Transaction(sqlite3* db, Mode mode = Mode::kImmediate);
     ~Transaction() noexcept;
     Transaction(const Transaction&) = delete;
     Transaction& operator=(const Transaction&) = delete;

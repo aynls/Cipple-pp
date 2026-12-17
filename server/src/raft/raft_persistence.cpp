@@ -56,12 +56,13 @@ namespace cipple::raft
     constexpr std::string_view kFormatVersionKey{"format_version"};
     constexpr std::string_view kStartIndexKey{"start_index"};
     constexpr std::string_view kBoundaryTermKey{"boundary_term"};
+    constexpr std::string_view kDatabaseIdKey{"database_id"};
     constexpr std::string_view kNodeIdKey{"node_id"};
     constexpr std::string_view kServerStateKey{"server_state"};
     constexpr std::string_view kClusterConfigKey{"cluster_config"};
     constexpr std::string_view kShardIdMetaKey{"shard_id"};
     constexpr std::string_view kShardLayoutIdentityMetaKey{"shard_layout_identity"};
-    constexpr std::int64_t kFormatVersion{1};
+    constexpr std::int64_t kFormatVersion{2};
 
     using sqlite::execute_sql;
     using sqlite::Statement;
@@ -552,21 +553,26 @@ namespace cipple::raft
     }
   }
 
-  bool has_initialized_database(const RaftOptions& options)
+  std::optional<std::int64_t> bound_database_id(const RaftOptions& options)
   {
     if (!std::filesystem::exists(options.database))
     {
-      return false;
+      return std::nullopt;
     }
 
     const auto db{sqlite::open(options.database, SQLITE_OPEN_READONLY, "open Raft database for startup inspection")};
     const Statement schema{db.get(), "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='raft_meta'"};
     if (!schema.next() || !read_meta_integer(db.get(), kFormatVersionKey))
     {
-      return false;
+      return std::nullopt;
     }
     validate_persisted_shard_binding(db.get(), options.shard_binding);
-    return true;
+    const auto id{read_meta_integer(db.get(), kDatabaseIdKey)};
+    if (!id)
+    {
+      throw std::runtime_error{"Raft database has no application database identity"};
+    }
+    return id;
   }
 
   class RaftDatabase
@@ -987,7 +993,7 @@ namespace cipple::raft
     return next_slot() - 1;
   }
 
-  RaftStateManager::RaftStateManager(const RaftOptions& options)
+  RaftStateManager::RaftStateManager(const RaftOptions& options, const std::int64_t database_id)
     : _node_id{options.node_id}
   {
     validate_shard_binding(options.shard_binding);
@@ -1005,6 +1011,7 @@ namespace cipple::raft
       if (!version)
       {
         put_meta_integer(db, kFormatVersionKey, kFormatVersion);
+        put_meta_integer(db, kDatabaseIdKey, database_id);
         put_meta_integer(db, kNodeIdKey, _node_id);
         put_meta_integer(db, kStartIndexKey, 1);
         put_meta_integer(db, kBoundaryTermKey, 0);
@@ -1028,6 +1035,10 @@ namespace cipple::raft
           throw std::runtime_error{"Unsupported Raft SQLite format version " + std::to_string(*version)};
         }
         validate_persisted_shard_binding(db, options.shard_binding);
+        if (read_meta_integer(db, kDatabaseIdKey) != database_id)
+        {
+          throw std::runtime_error{"Application and Raft databases do not belong to the same replica"};
+        }
         if (read_meta_integer(db, kNodeIdKey) != _node_id)
         {
           throw std::runtime_error{"Raft database was initialized with a different node id"};

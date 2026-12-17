@@ -36,7 +36,7 @@ namespace cipple::raft
     using AppliedHandler = std::function<void(std::optional<entity::ConfigKey>)>;
 
     ConfigurationMachine(const std::filesystem::path& database, AppliedHandler on_applied,
-                         storage::ConfigurationLimits limits = {});
+                         storage::ConfigurationLimits limits = {}, std::optional<std::int64_t> expected_database_id = {});
     ~ConfigurationMachine() noexcept override;
 
     storage::SqliteStorage& reader() const noexcept;

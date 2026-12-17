@@ -258,9 +258,9 @@ namespace cipple::sqlite
     return std::string{bytes(column)};
   }
 
-  Transaction::Transaction(sqlite3* db) : _db{db}
+  Transaction::Transaction(sqlite3* db, const Mode mode) : _db{db}
   {
-    execute_sql(_db, "BEGIN IMMEDIATE", "begin transaction");
+    execute_sql(_db, mode == Mode::kImmediate ? "BEGIN IMMEDIATE" : "BEGIN", "begin transaction");
   }
 
   Transaction::~Transaction() noexcept

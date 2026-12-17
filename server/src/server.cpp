@@ -210,8 +210,8 @@ namespace cipple::server
 
     options.database = path;
     options.database += ".raft";
-    const bool has_raft_database{raft::has_initialized_database(options)};
-    if (has_raft_database && !std::filesystem::exists(path))
+    const auto database_id{raft::bound_database_id(options)};
+    if (database_id && !std::filesystem::exists(path))
     {
       throw std::runtime_error{"application database missing beside its Raft database"};
     }
@@ -265,8 +265,8 @@ namespace cipple::server
             self->schedule_dispatch();
           }
         });
-      }, options.configuration_limits);
-    if (!has_raft_database && server->_machine->last_commit_index() != 0)
+      }, options.configuration_limits, database_id);
+    if (!database_id && server->_machine->last_commit_index() != 0)
     {
       throw std::runtime_error{"Raft database missing beside a previously applied state machine"};
     }

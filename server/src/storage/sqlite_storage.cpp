@@ -41,6 +41,7 @@ namespace cipple::storage
 
       CREATE TABLE raft_state (
         id INTEGER PRIMARY KEY CHECK (id = 1),
+        database_id INTEGER NOT NULL CHECK (typeof(database_id) = 'integer'),
         applied_index INTEGER NOT NULL,
         applied_time_ms INTEGER NOT NULL DEFAULT 0 CHECK (applied_time_ms >= 0),
         max_configurations INTEGER NOT NULL CHECK (max_configurations > 0),
@@ -83,7 +84,7 @@ namespace cipple::storage
       execute_sql(db, R"sql(
         SELECT application_name, key, value, modification_revision FROM configuration LIMIT 0;
         SELECT uuid, command_hash, status, log_index FROM request_result LIMIT 0;
-        SELECT id, applied_index, applied_time_ms,
+        SELECT id, database_id, applied_index, applied_time_ms,
                snapshot_log_index, snapshot_log_term, snapshot_metadata
           FROM raft_state LIMIT 0;
       )sql", "check storage schema");
@@ -164,9 +165,9 @@ namespace cipple::storage
     {
       const Statement insert{
         db, R"sql(
-        INSERT INTO raft_state(id, applied_index, snapshot_log_index, snapshot_log_term,
+        INSERT INTO raft_state(id, database_id, applied_index, snapshot_log_index, snapshot_log_term,
                                max_configurations, max_configuration_bytes)
-        VALUES (1, 0, 0, 0, ?1, ?2)
+        VALUES (1, random(), 0, 0, 0, ?1, ?2)
       )sql"
       };
       insert.bind(1, limits.max_keys);
@@ -347,8 +348,8 @@ namespace cipple::storage
 
     using Clock = std::chrono::steady_clock;
 
-    void copy_database(sqlite3* source, sqlite3* destination, const std::stop_token stop = {},
-                       const Clock::time_point deadline = Clock::time_point::max())
+    void copy_database(sqlite3* source, sqlite3* destination, const std::stop_token stop,
+                       const Clock::time_point deadline)
     {
       auto* raw{sqlite3_backup_init(destination, "main", source, "main")};
       if (!raw)
@@ -381,6 +382,28 @@ namespace cipple::storage
       }
       check(destination, finished, "finish SQLite backup");
     }
+
+    class AttachedImage final
+    {
+    public:
+      AttachedImage(sqlite3* db, sqlite3* source) : _db{db}
+      {
+        const Statement attach{db, "ATTACH DATABASE ?1 AS incoming"};
+        attach.bind_text(1, sqlite3_db_filename(source, "main"));
+        attach.execute();
+      }
+
+      ~AttachedImage() noexcept
+      {
+        sqlite3_exec(_db, "DETACH DATABASE incoming", nullptr, nullptr, nullptr);
+      }
+
+      AttachedImage(const AttachedImage&) = delete;
+      AttachedImage& operator=(const AttachedImage&) = delete;
+
+    private:
+      sqlite3* _db;
+    };
 
     void validate_checkpoint(const SqliteStorage::RaftCheckpoint& checkpoint)
     {
@@ -422,6 +445,12 @@ namespace cipple::storage
       }
       transaction.commit();
     }
+    const Statement identity{db, "SELECT database_id FROM raft_state WHERE id = 1"};
+    if (!identity.next() || identity.type(0) != SQLITE_INTEGER)
+    {
+      throw std::runtime_error{"Missing application database identity"};
+    }
+    _database_id = identity.integer(0);
   }
 
   SqliteStorage::~SqliteStorage() noexcept = default;
@@ -429,6 +458,11 @@ namespace cipple::storage
   const ConfigurationLimits& SqliteStorage::limits() const noexcept
   {
     return _limits;
+  }
+
+  std::int64_t SqliteStorage::database_id() const noexcept
+  {
+    return _database_id;
   }
 
   bool SqliteStorage::ready_for_append()
@@ -615,11 +649,30 @@ namespace cipple::storage
     {
       throw std::runtime_error{"Raft snapshot must advance the applied prefix"};
     }
-    copy_database(raw_source, _db.get());
-    const auto restored{read_raft_state(_db.get())};
+    // Replace only replicated data in one transaction. A page-for-page restore
+    // would also replace this replica's identity and any local storage policy.
+    auto* db{_db.get()};
+    const AttachedImage attached{db, raw_source};
+    // BEGIN IMMEDIATE would also request a write lock on the pinned source.
+    const Transaction transaction{db, Transaction::Mode::kDeferred};
+    execute_sql(db, R"sql(
+      DELETE FROM main.configuration;
+      INSERT INTO main.configuration SELECT * FROM incoming.configuration;
+      DELETE FROM main.request_result;
+      INSERT INTO main.request_result SELECT * FROM incoming.request_result;
+      UPDATE main.raft_state
+         SET (applied_index, applied_time_ms, configuration_count, configuration_bytes,
+              snapshot_log_index, snapshot_log_term, snapshot_metadata) =
+             (SELECT applied_index, applied_time_ms, configuration_count, configuration_bytes,
+                     snapshot_log_index, snapshot_log_term, snapshot_metadata
+                FROM incoming.raft_state WHERE id = 1)
+       WHERE id = 1;
+    )sql", "install replicated configuration and checkpoint");
+    const auto restored{read_raft_state(db)};
     if (restored.applied_index != source.applied_index || restored.checkpoint != checkpoint)
     {
       throw std::runtime_error{"restored Raft snapshot has an unexpected checkpoint"};
     }
+    transaction.commit();
   }
 }
