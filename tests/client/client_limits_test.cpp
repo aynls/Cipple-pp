@@ -139,6 +139,44 @@ namespace
     EXPECT_EQ(_received, 1);
   }
 
+  TEST_F(ClientLimitsTest, RestorationSkipsAWatchedKeyReplacedByAnEarlierCallback)
+  {
+    start({.max_pending_bytes = 128});
+    _answer_get = true;
+    const auto apply{[](const auto&) { return true; }};
+    bool finished{false};
+    _client->subscribe("app", std::string(160, 'a'), apply, [&](error_code error, bool)
+    {
+      EXPECT_EQ(error, asio::error::message_size);
+      _client->subscribe("app", "b", apply, [&](error_code registered, bool active)
+      {
+        EXPECT_FALSE(registered);
+        EXPECT_TRUE(active);
+        _client->get("app", "key", [&](error_code result, const auto*)
+        {
+          EXPECT_FALSE(result);
+          finished = true;
+        });
+      });
+    });
+    _client->subscribe("app", "b", apply, [](error_code, bool) { FAIL(); });
+    ASSERT_TRUE(until([&] { return finished; }));
+    EXPECT_EQ(_received, 2); // One replacement and the GET sent after it.
+  }
+
+  TEST_F(ClientLimitsTest, ReplacingAnInFlightWatchReleasesTheOldCallback)
+  {
+    start({});
+    ASSERT_TRUE(until([&] { return _client->is_connected(); }));
+    auto data{std::make_shared<int>(42)};
+    const std::weak_ptr<int> retained{data};
+    _client->subscribe("app", "key", [data](const auto&) { return *data == 42; });
+    data.reset();
+    ASSERT_FALSE(retained.expired());
+    _client->subscribe("app", "key", [](const auto&) { return true; });
+    EXPECT_TRUE(retained.expired());
+  }
+
   TEST_F(ClientLimitsTest, CountIncludesSentRequestsAndTimeoutReturnsTheSlot)
   {
     start({.request_timeout = 250ms, .max_pending_requests = 1});

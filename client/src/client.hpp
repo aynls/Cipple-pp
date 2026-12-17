@@ -134,10 +134,15 @@ namespace cipple::client
 
     Client(boost::asio::io_context& context, ClientHandlers handlers, ClientOptions options);
 
+    void connected(const std::shared_ptr<tcp::Session>& session);
+    void reset_session();
+    void disconnected(boost::system::error_code reason);
     void schedule_heartbeat();
     void check_heartbeat(tcp::Session& session);
     void on_message(tcp::Session& session, const message::Message& message);
     void register_watch(const entity::ConfigKey& topic, const std::shared_ptr<Watch>& watch, bool retry = false);
+    void watch_registered(const entity::ConfigKey& topic, const std::shared_ptr<Watch>& watch, bool retry,
+                          boost::system::error_code error, const message::Message* response);
     void schedule_watch_retry(bool backoff);
     void retry_next_watch();
     void restore_watches();

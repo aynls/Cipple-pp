@@ -137,63 +137,28 @@ namespace cipple::client
     auto client{std::shared_ptr<Client>{new Client{context, std::move(handlers), options}}};
     const auto weak{client->weak_from_this()};
     client->_connector = tcp::Connector::start_any(context, std::move(endpoints), {
-                                                     .on_connected = [weak](std::shared_ptr<tcp::Session> session)
-                                                     {
-                                                       if (const auto self{weak.lock()})
-                                                       {
-                                                         self->_session = session;
-                                                         self->start_relay(session);
-                                                         if (self->_session != session)
-                                                         {
-                                                           return;
-                                                         }
-                                                         self->_requests->replay(*session);
-                                                         self->restore_watches();
-                                                         if (self->_session != session)
-                                                         {
-                                                           return;
-                                                         }
-                                                         self->schedule_heartbeat();
-                                                         if (self->_handlers.on_connected)
-                                                         {
-                                                           self->_handlers.on_connected();
-                                                         }
-                                                       }
-                                                     },
-                                                     .on_message = [weak](
-                                                       tcp::Session& session, std::unique_ptr<message::Message> message)
-                                                     {
-                                                       if (const auto self{weak.lock()})
-                                                       {
-                                                         self->on_message(session, *message);
-                                                       }
-                                                     },
-                                                     .on_disconnected = [weak](const error_code reason)
-                                                     {
-                                                       if (const auto self{weak.lock()})
-                                                       {
-                                                         self->_heartbeat_timer.reset();
-                                                         self->_watch_retry.reset();
-                                                         self->_retry_delay = {};
-                                                         self->_heartbeat_id.reset();
-                                                         if (auto relay{std::exchange(self->_relay, {})})
-                                                         {
-                                                           relay->stop();
-                                                         }
-                                                         self->_session.reset();
-                                                         for (const auto& [topic, watch] : self->_watches)
-                                                         {
-                                                           watch->active = false;
-                                                           watch->retry_order = 0;
-                                                         }
-                                                         self->_requests->disconnect(reason);
-                                                         if (self->_connector && self->_handlers.on_disconnected)
-                                                         {
-                                                           self->_handlers.on_disconnected(reason);
-                                                         }
-                                                       }
-                                                     },
-                                                   }, {.connect_timeout = options.connect_timeout});
+      .on_connected = [weak](const std::shared_ptr<tcp::Session>& session)
+      {
+        if (const auto self{weak.lock()})
+        {
+          self->connected(session);
+        }
+      },
+      .on_message = [weak](tcp::Session& session, std::unique_ptr<message::Message> message)
+      {
+        if (const auto self{weak.lock()})
+        {
+          self->on_message(session, *message);
+        }
+      },
+      .on_disconnected = [weak](const error_code reason)
+      {
+        if (const auto self{weak.lock()})
+        {
+          self->disconnected(reason);
+        }
+      },
+    }, {.connect_timeout = options.connect_timeout});
     return client;
   }
 
@@ -222,18 +187,63 @@ namespace cipple::client
     return std::nullopt;
   }
 
+  void Client::connected(const std::shared_ptr<tcp::Session>& session)
+  {
+    _session = session;
+    start_relay(session);
+    if (_session == session)
+    {
+      _requests->replay(*session);
+    }
+    if (_session == session)
+    {
+      restore_watches();
+    }
+    if (_session == session)
+    {
+      schedule_heartbeat();
+      if (_handlers.on_connected)
+      {
+        _handlers.on_connected();
+      }
+    }
+  }
+
+  void Client::reset_session()
+  {
+    _heartbeat_timer.reset();
+    _heartbeat_id.reset();
+    _watch_retry.reset();
+    _retry_delay = {};
+    _retry_order = 0;
+    _session.reset();
+    if (auto relay{std::exchange(_relay, {})})
+    {
+      relay->stop();
+    }
+  }
+
+  void Client::disconnected(const error_code reason)
+  {
+    reset_session();
+    for (const auto& [topic, watch] : _watches)
+    {
+      watch->active = false;
+      watch->retry_order = 0;
+    }
+    _requests->disconnect(reason);
+    if (_connector && _handlers.on_disconnected)
+    {
+      _handlers.on_disconnected(reason);
+    }
+  }
+
   void Client::stop()
   {
     const auto self{shared_from_this()};
     if (auto connector{std::move(_connector)})
     {
-      _heartbeat_timer.reset();
-      _watch_retry.reset();
-      if (auto relay{std::exchange(_relay, {})})
-      {
-        relay->stop();
-      }
-      _session.reset();
+      reset_session();
       _watches.clear();
       connector->stop();
       _requests->stop();
@@ -244,15 +254,18 @@ namespace cipple::client
                    const WriteOptions options)
   {
     const auto uuid{options.request_id ? *options.request_id : Uuid::generate_v7()};
-    _requests->send(_session, message::PutRequest{uuid, std::move(application_name), std::move(key), std::move(value), options.condition},
-         MessageType::kPutResponse, write_handler<message::PutResponse>(std::move(on_done)));
+    const message::PutRequest request{uuid, std::move(application_name), std::move(key),
+                                      std::move(value), options.condition};
+    _requests->send(_session, request, MessageType::kPutResponse,
+                    write_handler<message::PutResponse>(std::move(on_done)));
   }
 
   void Client::erase(std::string application_name, std::string key, WriteHandler on_done, const WriteOptions options)
   {
     const auto uuid{options.request_id ? *options.request_id : Uuid::generate_v7()};
-    _requests->send(_session, message::DeleteRequest{uuid, std::move(application_name), std::move(key), options.condition},
-         MessageType::kDeleteResponse, write_handler<message::DeleteResponse>(std::move(on_done)));
+    const message::DeleteRequest request{uuid, std::move(application_name), std::move(key), options.condition};
+    _requests->send(_session, request, MessageType::kDeleteResponse,
+                    write_handler<message::DeleteResponse>(std::move(on_done)));
   }
 
   void Client::get(std::string application_name, std::string key, GetHandler on_done)
@@ -265,14 +278,15 @@ namespace cipple::client
       }
       return;
     }
-    _requests->send(_session, message::GetRequest{Uuid::generate(), std::move(application_name), std::move(key)}, MessageType::kGetResponse,
-         [on_done{std::move(on_done)}](const error_code error, const message::Message* response)
-         {
-           if (on_done)
-           {
-             on_done(error, error ? nullptr : &static_cast<const message::GetResponse&>(*response).state());
-           }
-         });
+    const message::GetRequest request{Uuid::generate(), std::move(application_name), std::move(key)};
+    _requests->send(_session, request, MessageType::kGetResponse,
+      [on_done{std::move(on_done)}](const error_code error, const message::Message* response)
+      {
+        if (on_done)
+        {
+          on_done(error, error ? nullptr : &static_cast<const message::GetResponse&>(*response).state());
+        }
+      });
   }
 
   void Client::subscribe(std::string application_name, std::string key, Subscription::Handler apply,
@@ -320,61 +334,64 @@ namespace cipple::client
   {
     const message::SubscribeRequest request{Uuid::generate(), topic.first, topic.second, watch->subscription.accepted()};
     _requests->send(_session, request, MessageType::kSubscribeResponse,
-         [weak{weak_from_this()}, topic, watch, retry](const error_code error, const message::Message* response)
-         {
-           const auto self{weak.lock()};
-           if (!self || !self->is_connected())
-           {
-             return;
-           }
-           if (retry)
-           {
-             self->_watch_retry.reset();
-           }
-           const auto entry{self->_watches.find(topic)};
-           if (entry == self->_watches.end() || entry->second != watch)
-           {
-             if (retry)
-             {
-               self->schedule_watch_retry(false);
-             }
-             return;
-           }
-           if (error && error != ClientError::kWrongShard && error != asio::error::message_size
-               && error != ClientError::kClientBusy)
-           {
-             // A lost SUBSCRIBE response leaves the server-side registration uncertain.
-             self->_session->close();
-             return;
-           }
-           const auto result{error ? error : subscription_error(
-             static_cast<const message::SubscribeResponse&>(*response).status())};
-           watch->active = !result;
-           if (result == ClientError::kServerBusy || result == ClientError::kClientBusy)
-           {
-             watch->retry_order = ++self->_retry_order;
-             self->schedule_watch_retry(true);
-           }
-           else if (!watch->active)
-           {
-             self->_watches.erase(entry);
-           }
-           else
-           {
-             if (self->_relay)
-             {
-               self->_relay->track(topic, true);
-             }
-           }
-           if (retry && !watch->retry_order)
-           {
-             self->schedule_watch_retry(false);
-           }
-           if (watch->on_registered)
-           {
-             watch->on_registered(result, watch->active);
-           }
-         });
+      [weak{weak_from_this()}, topic, target{std::weak_ptr<Watch>{watch}}, retry]
+      (const error_code error, const message::Message* response)
+      {
+        if (const auto self{weak.lock()}; self && self->is_connected())
+        {
+          self->watch_registered(topic, target.lock(), retry, error, response);
+        }
+      });
+  }
+
+  void Client::watch_registered(const entity::ConfigKey& topic, const std::shared_ptr<Watch>& watch, const bool retry,
+                                const error_code error, const message::Message* response)
+  {
+    if (retry)
+    {
+      _watch_retry.reset();
+    }
+    const auto entry{_watches.find(topic)};
+    if (!watch || entry == _watches.end() || entry->second != watch)
+    {
+      if (retry)
+      {
+        schedule_watch_retry(false);
+      }
+      return;
+    }
+    if (error && error != ClientError::kWrongShard && error != asio::error::message_size
+        && error != ClientError::kClientBusy)
+    {
+      // A lost SUBSCRIBE response leaves the server-side registration uncertain.
+      _session->close();
+      return;
+    }
+
+    const auto result{error ? error : subscription_error(
+      static_cast<const message::SubscribeResponse&>(*response).status())};
+    watch->active = !result;
+    if (result == ClientError::kServerBusy || result == ClientError::kClientBusy)
+    {
+      watch->retry_order = ++_retry_order;
+      schedule_watch_retry(true);
+    }
+    else if (!watch->active)
+    {
+      _watches.erase(entry);
+    }
+    else if (_relay)
+    {
+      _relay->track(topic, true);
+    }
+    if (retry && !watch->retry_order)
+    {
+      schedule_watch_retry(false);
+    }
+    if (watch->on_registered)
+    {
+      watch->on_registered(result, watch->active);
+    }
   }
 
   void Client::schedule_watch_retry(const bool backoff)
@@ -423,7 +440,8 @@ namespace cipple::client
 
   void Client::restore_watches()
   {
-    // A synchronous send failure can close the session and reenter user code.
+    // Registration can synchronously call application code which replaces
+    // or removes another watch. Never send stale interests from the snapshot.
     const auto watches{_watches};
     for (const auto& [topic, watch] : watches)
     {
@@ -431,7 +449,11 @@ namespace cipple::client
       {
         break;
       }
-      register_watch(topic, watch);
+      const auto current{_watches.find(topic)};
+      if (current != _watches.end() && current->second == watch)
+      {
+        register_watch(topic, watch);
+      }
     }
   }
 
@@ -451,25 +473,25 @@ namespace cipple::client
       }
       return;
     }
-    _requests->send(_session, message::UnsubscribeRequest{Uuid::generate(), std::move(application_name), std::move(key)},
-         MessageType::kUnsubscribeResponse,
-         [session{std::weak_ptr<tcp::Session>{_session}}, tracked, on_done{std::move(on_done)}](
-           const error_code error, const message::Message* response)
-         {
-           const bool success{!error && static_cast<const message::UnsubscribeResponse&>(*response).success()};
-           // Without confirmation, heartbeats could keep an orphaned server watch alive.
-           if (tracked && !success)
-           {
-             if (const auto owner{session.lock()}; owner && owner->is_open())
-             {
-               owner->close();
-             }
-           }
-           if (on_done)
-           {
-             on_done(error, success);
-           }
-         });
+    const message::UnsubscribeRequest request{Uuid::generate(), std::move(application_name), std::move(key)};
+    _requests->send(_session, request, MessageType::kUnsubscribeResponse,
+      [session{std::weak_ptr<tcp::Session>{_session}}, tracked, on_done{std::move(on_done)}](
+        const error_code error, const message::Message* response)
+      {
+        const bool success{!error && static_cast<const message::UnsubscribeResponse&>(*response).success()};
+        // Without confirmation, heartbeats could keep an orphaned server watch alive.
+        if (tracked && !success)
+        {
+          if (const auto owner{session.lock()}; owner && owner->is_open())
+          {
+            owner->close();
+          }
+        }
+        if (on_done)
+        {
+          on_done(error, success);
+        }
+      });
   }
 
   void Client::schedule_heartbeat()
