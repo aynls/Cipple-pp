@@ -31,7 +31,7 @@ def _parse() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Cipple++ 黑盒验收。使用已构建的 CMake 可执行文件，不重新编译源码。")
     parser.add_argument("--server", type=Path, help="cipple_server 可执行文件")
     parser.add_argument("--client", type=Path, help="cipple_client 可执行文件")
-    parser.add_argument("--output", type=Path, help="报告和运行目录；省略时使用新建的系统临时目录")
+    parser.add_argument("--output", type=Path, help="新的验收目录，省略时使用系统临时目录")
     parser.add_argument("--bin-path", type=Path, help="前置到 PATH 的目录，供 sqlite3 等运行库使用")
     return parser.parse_args()
 
@@ -90,11 +90,24 @@ def _append_exc(cases: list[dict], name: str, detail: str) -> None:
 
 def main() -> int:
     args = _parse()
+    if not __debug__:
+        print("验收依赖 Python 断言，请关闭 -O 和 PYTHONOPTIMIZE 后重试。", file=sys.stderr)
+        return 2
     started = time.strftime("%Y-%m-%d %H:%M:%S")
     output = args.output.resolve() if args.output else Path(tempfile.mkdtemp(prefix="cipple-acceptance-"))
-    output.mkdir(parents=True, exist_ok=True)
     work = output / "work"
-    work.mkdir(parents=True, exist_ok=True)
+    json_path = output / "report.json"
+    text_path = output / "report.txt"
+    sha_path = output / "SHA256SUMS.txt"
+    # Keep each run independent and preserve prior databases and reports.
+    if any(path.exists() for path in (json_path, text_path, sha_path)):
+        print(f"验收报告已存在，请换用新的 --output 目录。{output}", file=sys.stderr)
+        return 2
+    try:
+        work.mkdir(parents=True)
+    except OSError as error:
+        print(f"无法创建新的验收目录 {work}。{error}", file=sys.stderr)
+        return 2
     ucrt_root = os.environ.get("UCRT64_ROOT")
     bin_path = args.bin_path
     if bin_path is None and ucrt_root:
@@ -104,10 +117,6 @@ def main() -> int:
     env = candidate_env(bin_path)
     server = args.server.resolve() if args.server else None
     client = args.client.resolve() if args.client else None
-    json_path = output / "report.json"
-    text_path = output / "report.txt"
-    sha_path = output / "SHA256SUMS.txt"
-
     cases: list[dict] = []
     ready = server is not None and client is not None and server.is_file() and client.is_file()
     if ready:
