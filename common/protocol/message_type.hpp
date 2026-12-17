@@ -18,8 +18,6 @@ namespace cipple::message
     kSubscribeResponse = 11,
     kUnsubscribeRequest = 12,
     kUnsubscribeResponse = 13,
-    kIncrementalUpdateRequest = 14,
-    kIncrementalUpdateResponse = 15,
     kDispatchRequest = 16,
     kDispatchResponse = 17,
     kRetryResponse = 18,

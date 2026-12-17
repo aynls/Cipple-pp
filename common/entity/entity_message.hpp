@@ -3,7 +3,6 @@
 #include <string>
 #include <variant>
 
-#include "entity/atomic_operation.hpp"
 #include "entity/operation_type.hpp"
 #include "uuid.hpp"
 
@@ -26,20 +25,12 @@ namespace cipple::entity
       bool operator==(const Update&) const = default;
     };
 
-    struct IncrementalUpdate
-    {
-      Uuid base_message_uuid;
-      AtomicOperation atomic_operation;
-      std::string value;
-      bool operator==(const IncrementalUpdate&) const = default;
-    };
-
     struct Delete
     {
       bool operator==(const Delete&) const = default;
     };
 
-    using Payload = std::variant<Update, IncrementalUpdate, Delete>;
+    using Payload = std::variant<Update, Delete>;
 
     EntityMessage(Uuid uuid, std::string application_name, std::string key,
                   std::int64_t log_index, Payload payload);

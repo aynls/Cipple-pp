@@ -7,10 +7,8 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
-#include <unordered_set>
 #include <utility>
 
-#include "entity/resolve.hpp"
 #include "protocol/frame_codec.hpp"
 
 namespace cipple::storage
@@ -35,21 +33,13 @@ namespace cipple::storage
         application_name BLOB NOT NULL,
         key BLOB NOT NULL,
         log_index INTEGER NOT NULL,
-        operation_type TEXT NOT NULL CHECK (operation_type IN ('update', 'incremental_update', 'delete')),
+        operation_type TEXT NOT NULL CHECK (operation_type IN ('update', 'delete')),
         retained INTEGER NOT NULL DEFAULT 1 CHECK (retained IN (0, 1)),
         value BLOB,
-        base_message_uuid BLOB REFERENCES message(uuid),
-        atomic_operation TEXT CHECK (atomic_operation IN ('add_entry', 'remove_entry')),
         FOREIGN KEY (application_name, key) REFERENCES item(application_name, key),
         CHECK (
           (retained = 1 AND operation_type <> 'delete' AND typeof(value) = 'blob')
           OR ((retained = 0 OR operation_type = 'delete') AND value IS NULL)
-        ),
-        CHECK (
-          (retained = 1 AND operation_type = 'incremental_update'
-            AND base_message_uuid IS NOT NULL AND atomic_operation IS NOT NULL)
-          OR ((retained = 0 OR operation_type <> 'incremental_update')
-            AND base_message_uuid IS NULL AND atomic_operation IS NULL)
         )
       ) WITHOUT ROWID;
 
@@ -283,7 +273,7 @@ namespace cipple::storage
       std::string sql{
         R"sql(
         SELECT m.uuid, m.application_name, m.key, m.log_index,
-               m.operation_type, m.value, m.base_message_uuid, m.atomic_operation, m.retained
+               m.operation_type, m.value, m.retained
       )sql"
       };
       if (journal)
@@ -302,15 +292,6 @@ namespace cipple::storage
       if (operation == OperationType::kUpdate)
       {
         payload = EntityMessage::Update{std::string{row.bytes(5)}};
-      }
-      else if (operation == OperationType::kIncrementalUpdate)
-      {
-        const auto atomic_operation{entity::atomic_operation_parse(row.bytes(7))};
-        if (!atomic_operation)
-        {
-          throw std::runtime_error{"Invalid atomic operation in SQLite message row"};
-        }
-        payload = EntityMessage::IncrementalUpdate{row.uuid(6), *atomic_operation, std::string{row.bytes(5)}};
       }
       else if (operation == OperationType::kDelete)
       {
@@ -336,7 +317,7 @@ namespace cipple::storage
       execute_sql(db, R"sql(
         SELECT application_name, key FROM item LIMIT 0;
         SELECT uuid, application_name, key, log_index,
-               operation_type, retained, value, base_message_uuid, atomic_operation
+               operation_type, retained, value
           FROM message INDEXED BY message_history WHERE retained = 1 LIMIT 0;
         SELECT sequence, message_uuid, application_name, key
           FROM delivery_log INDEXED BY delivery_log_topic LIMIT 0;
@@ -435,16 +416,10 @@ namespace cipple::storage
       {
         size += 8 + full->value.size();
       }
-      if (const auto* delta{std::get_if<EntityMessage::IncrementalUpdate>(&message.payload())})
-      {
-        size += 16 + 2 * 8 + entity::atomic_operation_wire_name(delta->atomic_operation).size()
-          + delta->value.size();
-      }
       return size;
     }
 
-    // The materialized GET value and every contributing entity must fit one application frame.
-    bool fits_read_response(const EntityMessage& message, const std::optional<EntityMessage>& base)
+    bool fits_read_response(const EntityMessage& message)
     {
       constexpr std::size_t get_fields{1 + 16 + 3 * 8 + 4};
       auto size{get_fields + message.application_name().size() + message.key().size() + entity_size(message)};
@@ -452,39 +427,7 @@ namespace cipple::storage
       {
         size += full->value.size();
       }
-      if (const auto* delta{std::get_if<EntityMessage::IncrementalUpdate>(&message.payload())})
-      {
-        const auto* full{base ? std::get_if<EntityMessage::Update>(&base->payload()) : nullptr};
-        if (!full || base->uuid() != delta->base_message_uuid || base->application_name() != message.application_name()
-          || base->key() != message.key() || base->log_index() >= message.log_index())
-        {
-          return false;
-        }
-        size += entity_size(*base) + entity::apply_increment(full->value, *delta).size();
-      }
       return size <= tcp::kDefaultMaxFrameLength;
-    }
-
-    std::optional<EntityMessage> load_retained_message(sqlite3* db, const Uuid& uuid)
-    {
-      const auto sql{select_messages("WHERE m.uuid = ?1 AND m.retained = 1")};
-      const Statement query{db, sql.c_str()};
-      query.bind(1, uuid);
-      if (!query.next())
-      {
-        return std::nullopt;
-      }
-      return read_message(query);
-    }
-
-    bool mutation_is_acceptable(sqlite3* db, const EntityMessage& message)
-    {
-      std::optional<EntityMessage> base;
-      if (const auto* delta{std::get_if<EntityMessage::IncrementalUpdate>(&message.payload())})
-      {
-        base = load_retained_message(db, delta->base_message_uuid);
-      }
-      return fits_read_response(message, base);
     }
 
     void insert_raft_message(sqlite3* db, const EntityMessage& message, const std::int64_t sequence)
@@ -493,8 +436,8 @@ namespace cipple::storage
       const Statement insert{
         db, R"sql(
         INSERT INTO message(application_name, key, uuid, log_index,
-                            operation_type, value, base_message_uuid, atomic_operation)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                            operation_type, value)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
       )sql"
       };
       bind_key(insert, message.application_name(), message.key());
@@ -504,12 +447,6 @@ namespace cipple::storage
       if (const auto* update{std::get_if<EntityMessage::Update>(&message.payload())})
       {
         insert.bind_bytes(6, update->value);
-      }
-      else if (const auto* delta{std::get_if<EntityMessage::IncrementalUpdate>(&message.payload())})
-      {
-        insert.bind_bytes(6, delta->value);
-        insert.bind(7, delta->base_message_uuid);
-        insert.bind_text(8, entity::atomic_operation_wire_name(delta->atomic_operation));
       }
       insert.execute();
 
@@ -528,80 +465,24 @@ namespace cipple::storage
 
     void trim_raft_topic(sqlite3* db, const std::string_view application_name, const std::string_view key)
     {
-      struct Row
-      {
-        std::int64_t sequence;
-        Uuid uuid;
-        std::optional<Uuid> base_uuid;
+      const Statement query{
+        db, "SELECT sequence, message_uuid FROM delivery_log WHERE application_name=?1 AND key=?2 "
+            "ORDER BY sequence DESC LIMIT 1 OFFSET ?3"
       };
-
-      std::vector<Row> rows;
-      {
-        const Statement query{
-          db, R"sql(
-          SELECT d.sequence, m.uuid, m.base_message_uuid
-          FROM delivery_log AS d JOIN message AS m ON m.uuid = d.message_uuid
-          WHERE d.application_name = ?1 AND d.key = ?2
-          ORDER BY d.sequence DESC
-        )sql"
-        };
-        bind_key(query, application_name, key);
-        while (query.next())
-        {
-          std::optional<Uuid> base;
-          if (!query.is_null(2))
-          {
-            base = query.uuid(2);
-          }
-          rows.push_back({query.integer(0), query.uuid(1), base});
-        }
-      }
-      if (rows.size() <= SqliteStorage::kRaftRetainedEvents)
+      bind_key(query, application_name, key);
+      query.bind(3, SqliteStorage::kRaftRetainedEvents);
+      if (!query.next())
       {
         return;
       }
-
-      std::unordered_set<Uuid> protected_bases;
-      for (std::size_t i{0}; i < SqliteStorage::kRaftRetainedEvents; ++i)
-      {
-        if (rows[i].base_uuid)
-        {
-          protected_bases.insert(*rows[i].base_uuid);
-        }
-      }
-
-      const Statement delete_delivery{db, "DELETE FROM delivery_log WHERE sequence = ?1"};
-      const Statement reclaim{
-        db, R"sql(
-        UPDATE message SET retained = 0, value = NULL, base_message_uuid = NULL, atomic_operation = NULL
-        WHERE uuid = ?1 AND retained = 1
-          AND NOT EXISTS (SELECT 1 FROM delivery_log WHERE message_uuid = ?1)
-      )sql"
-      };
-      std::unordered_set<Uuid> candidates;
-      for (std::size_t i{SqliteStorage::kRaftRetainedEvents}; i < rows.size(); ++i)
-      {
-        const auto& row{rows[i]};
-        delete_delivery.bind(1, row.sequence);
-        delete_delivery.execute();
-        delete_delivery.reset();
-        candidates.insert(row.uuid);
-        if (row.base_uuid)
-        {
-          // A full version may have left the journal while this delta kept it alive.
-          candidates.insert(*row.base_uuid);
-        }
-      }
-      for (const auto& uuid : candidates)
-      {
-        if (protected_bases.contains(uuid))
-        {
-          continue;
-        }
-        reclaim.bind(1, uuid);
-        reclaim.execute();
-        reclaim.reset();
-      }
+      const auto sequence{query.integer(0)};
+      const auto uuid{query.uuid(1)};
+      const Statement drop{db, "DELETE FROM delivery_log WHERE sequence = ?1"};
+      drop.bind(1, sequence);
+      drop.execute();
+      const Statement reclaim{db, "UPDATE message SET retained = 0, value = NULL WHERE uuid = ?1"};
+      reclaim.bind(1, uuid);
+      reclaim.execute();
 
       const Statement floor{
         db, R"sql(
@@ -611,7 +492,7 @@ namespace cipple::storage
       )sql"
       };
       bind_key(floor, application_name, key);
-      floor.bind(3, rows[SqliteStorage::kRaftRetainedEvents].sequence);
+      floor.bind(3, sequence);
       floor.execute();
     }
 
@@ -751,7 +632,7 @@ namespace cipple::storage
     {
       return std::unexpected{MessageUnavailable::kMissing};
     }
-    if (query.integer(8) == 0)
+    if (query.integer(6) == 0)
     {
       return std::unexpected{MessageUnavailable::kRecycled};
     }
@@ -778,7 +659,7 @@ namespace cipple::storage
     std::vector<JournalEntry> result;
     while (query.next())
     {
-      result.push_back({query.integer(9), read_message(query)});
+      result.push_back({query.integer(7), read_message(query)});
     }
     return result;
   }
@@ -813,7 +694,7 @@ namespace cipple::storage
     }
     else
     {
-      success = mutation_is_acceptable(db, message);
+      success = fits_read_response(message);
       if (success)
       {
         insert_raft_message(db, message, log_index);
@@ -857,17 +738,6 @@ namespace cipple::storage
       if (const auto* update{std::get_if<EntityMessage::Update>(&latest.payload())})
       {
         result.value = update->value;
-      }
-      else if (const auto* increment{std::get_if<EntityMessage::IncrementalUpdate>(&latest.payload())})
-      {
-        auto base{load_retained_message(db, increment->base_message_uuid)};
-        const auto* full{base ? std::get_if<EntityMessage::Update>(&base->payload()) : nullptr};
-        if (!full || base->application_name() != application_name || base->key() != key)
-        {
-          throw std::runtime_error{"stored incremental update has no full base"};
-        }
-        result.value = entity::apply_increment(full->value, *increment);
-        result.versions.push_back(std::move(*base));
       }
       result.versions.push_back(std::move(latest));
     }

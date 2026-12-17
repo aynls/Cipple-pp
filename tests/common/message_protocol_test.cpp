@@ -12,7 +12,6 @@
 namespace
 {
   using cipple::Uuid;
-  using cipple::entity::AtomicOperation;
   using cipple::entity::EntityMessage;
   using cipple::message::DispatchRequest;
   using cipple::message::MessageType;
@@ -54,37 +53,21 @@ namespace
     EXPECT_THROW(decode_message(body.bytes()), std::out_of_range);
   }
 
-  TEST(MessageProtocolTest, RejectsIncrementalDispatchWithoutFullBase)
-  {
-    auto body{message_body(MessageType::kDispatchRequest)};
-    const EntityMessage delta{
-      Uuid::generate(), "app", "key", 2,
-      EntityMessage::IncrementalUpdate{Uuid::generate(), AtomicOperation::kAddEntry, "x"}
-    };
-    delta.encode(body);
-    body.write_i64(2);
-    EXPECT_THROW(decode_message(body.bytes()), std::out_of_range);
-  }
-
   TEST(MessageProtocolTest, RejectsUnknownMessageType)
   {
-    for (const auto type : {2, 3, 255})
+    for (const auto type : {2, 3, 14, 15, 255})
     {
       const auto body{message_body(static_cast<MessageType>(type))};
       EXPECT_THROW(decode_message(body.bytes()), std::invalid_argument);
     }
   }
 
-  TEST(MessageProtocolTest, RelayDispatchPreservesAttemptEventAndIncrementalBase)
+  TEST(MessageProtocolTest, RelayDispatchPreservesAttemptAndValue)
   {
     const auto attempt{Uuid::generate()};
-    const EntityMessage base{Uuid::generate(), "app", "key", 10, EntityMessage::Update{"initial"}};
-    const EntityMessage delta{
-      Uuid::generate(), "app", "key", 12,
-      EntityMessage::IncrementalUpdate{base.uuid(), AtomicOperation::kAddEntry, "x"}
-    };
+    const EntityMessage value{Uuid::generate(), "app", "key", 12, EntityMessage::Update{"initial"}};
     const std::vector targets{Uuid::generate(), Uuid::generate()};
-    const RelayDispatch relay{DispatchRequest{attempt, delta, 12, base}, true, targets};
+    const RelayDispatch relay{DispatchRequest{attempt, value, 12}, true, targets};
     BufferWriter body;
     relay.encode(body);
 
@@ -93,9 +76,8 @@ namespace
     ASSERT_NE(decoded, nullptr);
     EXPECT_EQ(decoded->uuid(), attempt);
     EXPECT_EQ(decoded->dispatch().uuid(), attempt);
-    EXPECT_EQ(decoded->dispatch().entity(), delta);
+    EXPECT_EQ(decoded->dispatch().entity(), value);
     EXPECT_EQ(decoded->dispatch().sequence(), 12);
-    EXPECT_EQ(decoded->dispatch().base(), base);
     EXPECT_EQ(decoded->targets(), targets);
     EXPECT_TRUE(decoded->deliver_local());
   }

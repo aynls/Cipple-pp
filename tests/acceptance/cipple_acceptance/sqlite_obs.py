@@ -36,18 +36,14 @@ def inspect_db(path: Path) -> dict:
                 "uuid": _uuid(row[0]),
                 "op": row[1],
                 "log_index": row[2],
-                "atomic": row[3],
-                "value": row[4],
-                "base": _uuid(row[5]),
+                "value": row[3],
             }
             for row in connection.execute(
                 """
                 SELECT uuid,
                        operation_type,
                        log_index,
-                       atomic_operation,
-                       value,
-                       base_message_uuid
+                       value
                 FROM message
                 ORDER BY log_index
                 """
@@ -75,8 +71,8 @@ def format_db(path: Path) -> str:
         value = rendered["value"]
         rendered["value"] = value.decode("utf-8", "replace") if isinstance(value, bytes) else value
         lines.append(
-            "  message uuid={uuid} op={op} atomic={atomic} log_index={log_index} "
-            "base={base} value={value!r}".format(**rendered)
+            "  message uuid={uuid} op={op} log_index={log_index} "
+            "value={value!r}".format(**rendered)
         )
     for entry in data["journal"]:
         lines.append(f"  journal seq={entry['sequence']} uuid={entry['uuid']}")

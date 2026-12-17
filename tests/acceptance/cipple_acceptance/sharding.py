@@ -8,12 +8,10 @@ from contextlib import closing
 from pathlib import Path
 
 from cipple_acceptance.protocol import (
-    ADD_ENTRY,
     Conn,
     decode_body,
     delete_request,
     get_request,
-    incremental_request,
     put_request,
     subscribe_request,
     unsubscribe_request,
@@ -96,7 +94,6 @@ def check_wrong_shard(deployment: Deployment) -> uuid.UUID:
             get_request(rpc, app, key),
             put_request(rpc, app, key, b"wrong shard"),
             delete_request(rpc, app, key),
-            incremental_request(rpc, app, key, uuid.uuid4(), ADD_ENTRY, b"wrong shard"),
             subscribe_request(rpc, app, key, resume_after=0),
             unsubscribe_request(rpc, app, key),
         ):

@@ -22,7 +22,6 @@
 #include <vector>
 
 #include "client.hpp"
-#include "entity/atomic_operation.hpp"
 #include "protocol/subscription/dispatch_request.hpp"
 #include "protocol/subscription/relay_messages.hpp"
 #include "sharding/shard_layout.hpp"
@@ -37,15 +36,12 @@ namespace
   using cipple::client::AcceptedDelivery;
   using cipple::client::Client;
   using cipple::client::SubscriptionStore;
-  using cipple::entity::AtomicOperation;
 
   enum class Command
   {
     kPut,
     kGet,
-    kGetBase,
     kDelete,
-    kIncremental,
     kSubscribe,
   };
 
@@ -63,8 +59,6 @@ namespace
     std::string application;
     std::string key;
     std::string value;
-    std::optional<Uuid> base;
-    std::optional<AtomicOperation> operation;
     std::optional<std::string> state;
     std::optional<std::uint16_t> relay_port;
     std::optional<std::uint16_t> relay_slots;
@@ -79,7 +73,7 @@ namespace
 
   bool writes_configuration(const Command command) noexcept
   {
-    return command == Command::kPut || command == Command::kDelete || command == Command::kIncremental;
+    return command == Command::kPut || command == Command::kDelete;
   }
 
   template <typename Integer>
@@ -297,24 +291,9 @@ namespace
     {
       options.command = Command::kGet;
     }
-    else if (command == "get-base" && arguments == 0)
-    {
-      options.command = Command::kGetBase;
-    }
     else if (command == "delete" && arguments == 0)
     {
       options.command = Command::kDelete;
-    }
-    else if (command == "incremental" && arguments == 3)
-    {
-      options.command = Command::kIncremental;
-      options.base = Uuid::parse(argv[index++]);
-      options.operation = cipple::entity::atomic_operation_parse(argv[index++]);
-      options.value = argv[index];
-      if (!options.base || !options.operation)
-      {
-        throw std::invalid_argument{"Expected a base UUID and add_entry or remove_entry"};
-      }
     }
     else if (command == "subscribe" && arguments == 0)
     {
@@ -553,18 +532,8 @@ namespace
         case Command::kGet:
           client->get(options.application, options.key, display);
           break;
-        case Command::kGetBase:
-          client->get_base(options.application, options.key, [&](const error_code error, const std::optional<Uuid> base)
-          {
-            display(error, base ? std::make_optional(base->to_string()) : std::nullopt);
-          });
-          break;
         case Command::kDelete:
           client->erase(options.application, options.key, on_status, *request_id);
-          break;
-        case Command::kIncremental:
-          client->incremental_update(options.application, options.key, *options.base, *options.operation,
-                                     options.value, on_status, *request_id);
           break;
         case Command::kSubscribe:
         {
@@ -713,8 +682,7 @@ int main(const int argc, char** argv)
   {
     std::cerr << error.what() << '\n'
       << "Usage: cipple_client [OPTIONS] PORT|IP:PORT[,IP:PORT...] put APP KEY VALUE\n"
-      "       cipple_client [OPTIONS] ENDPOINT get|get-base|delete APP KEY\n"
-      "       cipple_client [OPTIONS] ENDPOINT incremental APP KEY BASE_UUID add_entry|remove_entry VALUE\n"
+      "       cipple_client [OPTIONS] ENDPOINT get|delete APP KEY\n"
       "       cipple_client [--state DB] [--resume-after N] [--unsubscribe-after COUNT] ENDPOINT subscribe APP KEY\n"
       "       cipple_client [OPTIONS] --shards FILE COMMAND APP KEY [ARGS...]\n"
       "Options: --shards FILE (route by APP and KEY; omit ENDPOINT), --selector ordered|hash (alias --route)\n"

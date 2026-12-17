@@ -23,8 +23,6 @@
 #include "protocol/configuration/delete_response.hpp"
 #include "protocol/configuration/get_request.hpp"
 #include "protocol/configuration/get_response.hpp"
-#include "protocol/configuration/incremental_update_request.hpp"
-#include "protocol/configuration/incremental_update_response.hpp"
 #include "protocol/configuration/put_request.hpp"
 #include "protocol/configuration/put_response.hpp"
 #include "protocol/frame_codec.hpp"
@@ -570,21 +568,6 @@ namespace cipple::raft
           changed.emplace(request->application_name(), request->key());
         }
         response = encode_message(message::DeleteResponse{request->uuid(), applied.success});
-      }
-      else if (const auto* request{dynamic_cast<const message::IncrementalUpdateRequest*>(decoded.get())})
-      {
-        const entity::EntityMessage version{
-          request->uuid(), request->application_name(), request->key(), sqlite_index,
-          entity::EntityMessage::IncrementalUpdate{
-            request->base_message_uuid(), request->atomic_operation(), request->value()
-          }
-        };
-        const auto applied{_writer->apply_raft_mutation(version, command_hash, sqlite_index)};
-        if (applied.data_changed)
-        {
-          changed.emplace(request->application_name(), request->key());
-        }
-        response = encode_message(message::IncrementalUpdateResponse{request->uuid(), applied.success});
       }
       else if (const auto* request{dynamic_cast<const message::GetRequest*>(decoded.get())})
       {

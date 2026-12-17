@@ -40,15 +40,7 @@ namespace cipple::entity
 
   OperationType EntityMessage::operation_type() const noexcept
   {
-    switch (_payload.index())
-    {
-    case 0:
-      return OperationType::kUpdate;
-    case 1:
-      return OperationType::kIncrementalUpdate;
-    default:
-      return OperationType::kDelete;
-    }
+    return std::holds_alternative<Update>(_payload) ? OperationType::kUpdate : OperationType::kDelete;
   }
 
   const EntityMessage::Payload& EntityMessage::payload() const noexcept
@@ -67,14 +59,6 @@ namespace cipple::entity
     case OperationType::kUpdate:
       writer.write_string(std::get<Update>(_payload).value);
       break;
-    case OperationType::kIncrementalUpdate:
-      {
-        const auto& p{std::get<IncrementalUpdate>(_payload)};
-        writer.write_bytes(p.base_message_uuid.bytes());
-        writer.write_string(atomic_operation_wire_name(p.atomic_operation));
-        writer.write_string(p.value);
-        break;
-      }
     case OperationType::kDelete:
       break;
     }
@@ -98,17 +82,6 @@ namespace cipple::entity
     case OperationType::kUpdate:
       payload = Update{reader.read_string()};
       break;
-    case OperationType::kIncrementalUpdate:
-      {
-        const auto base_message_uuid{Uuid::from_bytes(reader.read_fixed<16>())};
-        const auto atomic_operation{atomic_operation_parse(reader.read_string())};
-        if (!atomic_operation.has_value())
-        {
-          throw std::out_of_range{"EntityMessage::decode: unknown atomic operation"};
-        }
-        payload = IncrementalUpdate{base_message_uuid, *atomic_operation, reader.read_string()};
-        break;
-      }
     case OperationType::kDelete:
       payload = Delete{};
       break;

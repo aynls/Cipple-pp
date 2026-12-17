@@ -21,8 +21,7 @@ namespace cipple::client
     std::optional<std::string> value;
   };
 
-  std::optional<std::string> materialize_delivery(const message::DispatchRequest& dispatch,
-                                                  std::optional<std::string_view> saved_base = std::nullopt);
+  std::optional<std::string> materialize_delivery(const message::DispatchRequest& dispatch);
 
   // Each database stores one client's replay progress by application and key.
   class SubscriptionStore final

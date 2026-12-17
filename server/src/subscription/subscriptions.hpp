@@ -162,10 +162,9 @@ namespace cipple::server
     void finish_rounds(Clock::time_point now);
     void enqueue_replay(ConnectionId id, const ConfigKey& key, std::int64_t cursor);
     void cancel_replay(ConnectionId id, const ConfigKey& key, std::int64_t cursor) noexcept;
-    std::optional<entity::EntityMessage> delivery_base(const entity::EntityMessage& version) const;
     void replay_group(const ConfigKey& key, std::int64_t cursor, const Recipients& recipients) noexcept;
     void relay_group(const ConfigKey& key, std::int64_t cursor, const Recipients& recipients,
-                     const entity::EntityMessage& version, const std::optional<entity::EntityMessage>& base,
+                     const entity::EntityMessage& version,
                      std::int64_t sequence, const Uuid& reply_id, tcp::EncodedFrame& direct, Recipients& sent);
 
     storage::SqliteStorage& _reader;

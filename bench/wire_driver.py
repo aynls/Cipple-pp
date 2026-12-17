@@ -60,11 +60,6 @@ def parse_entity(buf: bytes, pos: int):
     val = None
     if op == "update":
         val, pos = dec_str(buf, pos)
-    elif op == "incremental_update":
-        base = buf[pos: pos + 16]
-        pos += 16
-        atomic, pos = dec_str(buf, pos)
-        val, pos = dec_str(buf, pos)
     elif op == "delete":
         pass
     else:
@@ -80,8 +75,6 @@ def parse_dispatch(body: bytes):
     ent, pos = parse_entity(body, 17)
     (sequence,) = struct.unpack_from(">q", body, pos)
     pos += 8
-    if ent["op"] == "incremental_update":
-        _, pos = parse_entity(body, pos)
     if sequence < 0 or pos != len(body):
         raise ValueError("invalid dispatch sequence or trailing bytes")
     return reply_uuid, ent, sequence

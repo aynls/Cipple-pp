@@ -66,22 +66,20 @@ def run_single_node(server_bin: Path, client_bin: Path, work: Path, env: dict[st
     except Exception as error:
         return [_case("single_node_server", "blocked", "单节点服务没有进入监听。", [], [str(error)])]
     try:
-        cases.append(_cli_crud_and_increment(client_bin, port, env, work))
+        cases.append(_cli_crud(client_bin, port, env, work))
         cases.append(_cli_empty_value(client_bin, port, env, work))
         cases.append(_protocol_bytes_and_subscription(port))
         cases.append(_subscriber_ack(port))
-        cases.append(_masked_increment(client_bin, port, work / "node.db", env, work))
+        cases.append(_masked_overwrite(client_bin, port, work / "node.db", env, work))
     finally:
         server.kill()
     cases.append(_restart(server_bin, client_bin, work / "restart.db", env, work))
     return cases
 
 
-def _cli_crud_and_increment(client_bin: Path, port: int, env: dict[str, str], work: Path) -> dict:
+def _cli_crud(client_bin: Path, port: int, env: dict[str, str], work: Path) -> dict:
     endpoint = _endpoint(port)
     base = uuid.UUID("00000000-0000-4000-8000-000000000011")
-    removal = uuid.UUID("00000000-0000-4000-8000-000000000012")
-    missing = uuid.UUID("00000000-0000-4000-8000-000000000013")
     commands: list[str] = []
     observations: list[str] = []
 
@@ -93,45 +91,26 @@ def _cli_crud_and_increment(client_bin: Path, port: int, env: dict[str, str], wo
 
     code, out, _err = run(["--request-id", str(base), endpoint, "put", "acc", "fold", "a-x-x-b"])
     if code != 0 or out != "OK\n":
-        return _case("cli_crud_incremental", "fail", "全量写入没有返回 OK。", commands, observations)
+        return _case("cli_crud", "fail", "全量写入没有返回 OK。", commands, observations)
     code, out, err = run([endpoint, "get", "acc", "fold"])
     if code != 0 or out != "a-x-x-b\n":
-        return _case("cli_crud_incremental", "fail", "全量写入后读回的值不一致。", commands, observations)
-    code, out, err = run([endpoint, "get-base", "acc", "fold"])
-    if code != 0 or base.hex not in out.replace("-", ""):
-        # Canonical UUID text contains the hex with hyphens.
-        if str(base) not in out:
-            return _case("cli_crud_incremental", "fail", "get-base 没有返回刚写入的 UUID。", commands, observations)
-    code, out, _err = run(
-        ["--request-id", str(removal), endpoint, "incremental", "acc", "fold", str(base), "remove_entry", "-x"]
-    )
-    if code != 0:
-        return _case("cli_crud_incremental", "fail", "remove_entry 被拒绝。", commands, observations)
+        return _case("cli_crud", "fail", "全量写入后读回的值不一致。", commands, observations)
+    code, out, _err = run([endpoint, "put", "acc", "fold", "new"])
+    if code != 0 or out != "OK\n":
+        return _case("cli_crud", "fail", "覆盖写入失败。", commands, observations)
     code, out, _err = run([endpoint, "get", "acc", "fold"])
-    if out != "a-b\n":
-        return _case(
-            "cli_crud_incremental",
-            "fail",
-            f"remove_entry 应把 a-x-x-b 折叠成 a-b，实际读回 {out!r}。",
-            commands,
-            observations,
-        )
-    code, _out, err = run(
-        ["--request-id", str(missing), endpoint, "incremental", "acc", "fold", str(uuid.uuid4()), "add_entry", "z"]
-    )
-    if code == 0 or "Request rejected" not in err:
-        return _case("cli_crud_incremental", "fail", "缺少基线的增量没有被明确拒绝。", commands, observations)
-    observations.append("缺少基线的增量被拒绝，已有折叠结果保持 a-b。")
+    if code != 0 or out != "new\n":
+        return _case("cli_crud", "fail", "覆盖写入后未返回新值。", commands, observations)
     code, out, _err = run(["--request-id", str(uuid.uuid4()), endpoint, "delete", "acc", "fold"])
     if code != 0:
-        return _case("cli_crud_incremental", "fail", "删除没有返回 OK。", commands, observations)
+        return _case("cli_crud", "fail", "删除没有返回 OK。", commands, observations)
     code, out, err = run([endpoint, "get", "acc", "fold"])
     if code == 0 or "Configuration not found" not in err:
-        return _case("cli_crud_incremental", "fail", "删除后的键仍然可见。", commands, observations)
+        return _case("cli_crud", "fail", "删除后的键仍然可见。", commands, observations)
     return _case(
-        "cli_crud_incremental",
+        "cli_crud",
         "pass",
-        "CLI 完成了写入、读回、get-base、remove_entry 全量折叠、缺基线拒绝和删除。",
+        "CLI 完成了写入、覆盖、读回和删除。",
         commands,
         observations,
     )
@@ -272,7 +251,7 @@ def _subscriber_ack(port: int) -> dict:
         reader.close()
 
 
-def _masked_increment(client_bin: Path, port: int, db: Path, env: dict[str, str], work: Path) -> dict:
+def _masked_overwrite(client_bin: Path, port: int, db: Path, env: dict[str, str], work: Path) -> dict:
     endpoint = _endpoint(port)
     state = work / "subscriber.db"
     base = uuid.UUID("00000000-0000-4000-8000-000000000031")
@@ -296,7 +275,7 @@ def _masked_increment(client_bin: Path, port: int, db: Path, env: dict[str, str]
     try:
         if not subscriber.wait_for("Subscribed", 8, "stdout"):
             observations.append(subscriber.text())
-            return _case("masked_increment_catchup", "fail", "订阅者没有进入 Subscribed。", commands, observations)
+            return _case("masked_overwrite_catchup", "fail", "订阅者没有进入 Subscribed。", commands, observations)
         code, out, err, command = _cli(
             client_bin, ["--request-id", str(base), "--timeout-ms", "8000", endpoint, "put", "acc", "mask", "base"],
             env, work
@@ -305,7 +284,7 @@ def _masked_increment(client_bin: Path, port: int, db: Path, env: dict[str, str]
         observations.append(f"put exit={code} stdout={out!r} stderr={err.strip()!r}")
         if code != 0 or not subscriber.wait_for("base", 5, "stdout"):
             observations.append(subscriber.text())
-            return _case("masked_increment_catchup", "fail", "在线订阅者没有看到全量值。", commands, observations)
+            return _case("masked_overwrite_catchup", "fail", "在线订阅者没有看到全量值。", commands, observations)
     finally:
         subscriber.kill()
 
@@ -316,20 +295,20 @@ def _masked_increment(client_bin: Path, port: int, db: Path, env: dict[str, str]
         return code, out, err
 
     code, _out, err = run(
-        ["--request-id", str(inc), endpoint, "incremental", "acc", "mask", str(base), "add_entry", "+inc"]
+        ["--request-id", str(inc), endpoint, "put", "acc", "mask", "new"]
     )
     if code != 0:
-        return _case("masked_increment_catchup", "fail", f"增量失败: {err.strip()}", commands, observations)
+        return _case("masked_overwrite_catchup", "fail", f"覆盖写入失败: {err.strip()}", commands, observations)
     code, _out, err = run(["--request-id", str(deletion), endpoint, "delete", "acc", "mask"])
     if code != 0:
-        return _case("masked_increment_catchup", "fail", f"删除失败: {err.strip()}", commands, observations)
+        return _case("masked_overwrite_catchup", "fail", f"删除失败: {err.strip()}", commands, observations)
     code, out, err = run([endpoint, "get", "acc", "mask"])
     observations.append(format_db(db))
     if "Configuration not found" not in err:
-        return _case("masked_increment_catchup", "fail", f"删除没有遮蔽可见值，get 返回 {out!r} {err!r}。", commands,
+        return _case("masked_overwrite_catchup", "fail", f"删除没有遮蔽可见值，get 返回 {out!r} {err!r}。", commands,
                      observations)
     if not journal_has(db, inc):
-        return _case("masked_increment_catchup", "fail", "删除之后 delivery_log 里没有增量。", commands, observations)
+        return _case("masked_overwrite_catchup", "fail", "删除之后 delivery_log 里没有覆盖写入。", commands, observations)
 
     resumed = Child(
         [str(client_bin), "--state", str(state), "--timeout-ms", "15000", endpoint, "subscribe", "acc", "mask"],
@@ -338,7 +317,7 @@ def _masked_increment(client_bin: Path, port: int, db: Path, env: dict[str, str]
     )
     commands.append(cmdline(resumed.args))
     try:
-        saw_inc = resumed.wait_for("base+inc", 8, "stdout") or resumed.wait_for(str(inc), 1, "stderr")
+        saw_inc = resumed.wait_for("new", 8, "stdout") or resumed.wait_for(str(inc), 1, "stderr")
         saw_delete = resumed.wait_for("<deleted>", 8, "stdout")
         observations.append("stdout after resume:\n" + resumed.text("stdout"))
         observations.append("stderr after resume:\n" + resumed.text("stderr"))
@@ -346,16 +325,16 @@ def _masked_increment(client_bin: Path, port: int, db: Path, env: dict[str, str]
         resumed.kill()
     if not saw_inc or not saw_delete:
         return _case(
-            "masked_increment_catchup",
+            "masked_overwrite_catchup",
             "fail",
-            "断线后的游标补发没有同时给出增量和随后的删除。",
+            "断线后的游标补发没有同时给出覆盖写入和随后的删除。",
             commands,
             observations,
         )
     return _case(
-        "masked_increment_catchup",
+        "masked_overwrite_catchup",
         "pass",
-        "可见值已被删除遮蔽，但日志和重连补发都保留了那条增量，并且最终补到删除。",
+        "可见值已被删除遮蔽，但日志和重连补发都保留了那条覆盖写入，并且最终补到删除。",
         commands,
         observations,
     )

@@ -8,7 +8,6 @@
 #include <string>
 #include <utility>
 
-#include "entity/atomic_operation.hpp"
 #include "entity/entity_message.hpp"
 #include "protocol/subscription/dispatch_request.hpp"
 #include "subscription/subscription_store.hpp"
@@ -18,7 +17,6 @@ namespace
 {
   using cipple::Uuid;
   using cipple::client::SubscriptionStore;
-  using cipple::entity::AtomicOperation;
   using cipple::entity::EntityMessage;
   using cipple::message::DispatchRequest;
 
@@ -27,10 +25,9 @@ namespace
     return {Uuid::generate(), "app", "key", version, EntityMessage::Update{std::move(value)}};
   }
 
-  DispatchRequest delivery(const EntityMessage& entity, const std::int64_t sequence,
-                           std::optional<EntityMessage> base = std::nullopt)
+  DispatchRequest delivery(const EntityMessage& entity, const std::int64_t sequence)
   {
-    return {Uuid::generate(), entity, sequence, std::move(base)};
+    return {Uuid::generate(), entity, sequence};
   }
 
   class SubscriptionStoreTest : public testing::Test
@@ -116,49 +113,6 @@ namespace
     EXPECT_FALSE(store.accept(delivery(other, 2)).first_seen);
     EXPECT_EQ(store.cursor("app", "key"), 5);
     EXPECT_EQ(store.cursor("app", "other"), 2);
-  }
-
-  TEST_F(SubscriptionStoreTest, IncrementChecksCarriedBaseAgainstStoredValue)
-  {
-    SubscriptionStore store{_db.string()};
-    const auto base{update(1, "a-x-x-b")};
-    ASSERT_TRUE(store.accept(delivery(base, 1)).first_seen);
-    const EntityMessage delta{
-      Uuid::generate(), "app", "key", 2,
-      EntityMessage::IncrementalUpdate{base.uuid(), AtomicOperation::kRemoveEntry, "-x"}
-    };
-    const EntityMessage conflicting_base{base.uuid(), "app", "key", 1, EntityMessage::Update{"different"}};
-    EXPECT_THROW(store.accept(delivery(delta, 2, conflicting_base)), std::runtime_error);
-    EXPECT_EQ(store.cursor("app", "key"), 1);
-    const auto accepted{store.accept(delivery(delta, 2, base))};
-    EXPECT_TRUE(accepted.first_seen);
-    ASSERT_TRUE(accepted.value);
-    EXPECT_EQ(*accepted.value, "a-b");
-  }
-
-  TEST_F(SubscriptionStoreTest, IncrementUsesTheCarriedFullBase)
-  {
-    SubscriptionStore store{_db.string()};
-    const auto base{update(1, "a-x-x-b")};
-    const EntityMessage delta{
-      Uuid::generate(), "app", "key", 2,
-      EntityMessage::IncrementalUpdate{base.uuid(), AtomicOperation::kRemoveEntry, "-x"}
-    };
-    const auto accepted{store.accept(delivery(delta, 1, base))};
-    EXPECT_TRUE(accepted.first_seen);
-    ASSERT_TRUE(accepted.value);
-    EXPECT_EQ(*accepted.value, "a-b");
-  }
-
-  TEST_F(SubscriptionStoreTest, IncrementWithWrongBaseFails)
-  {
-    SubscriptionStore store{_db.string()};
-    const EntityMessage delta{
-      Uuid::generate(), "app", "key", 2,
-      EntityMessage::IncrementalUpdate{Uuid::generate(), AtomicOperation::kAddEntry, "x"}
-    };
-    EXPECT_THROW(store.accept(delivery(delta, 1, update(1, "other"))), std::runtime_error);
-    EXPECT_EQ(store.cursor("app", "key"), 0);
   }
 
   TEST_F(SubscriptionStoreTest, DeleteIsCurrentAndValueless)

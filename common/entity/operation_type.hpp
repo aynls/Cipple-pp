@@ -10,10 +10,9 @@ namespace cipple::entity
   {
     kUpdate,
     kDelete,
-    kIncrementalUpdate,
   };
 
-  // "update" / "delete" / "incremental_update"
+  // "update" / "delete"
   std::string_view operation_type_wire_name(OperationType type) noexcept;
   std::optional<OperationType> operation_type_parse(std::string_view name) noexcept;
 }

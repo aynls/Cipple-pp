@@ -12,7 +12,6 @@
 namespace
 {
   using cipple::Uuid;
-  using cipple::entity::AtomicOperation;
   using cipple::entity::EntityMessage;
   using cipple::storage::MessageUnavailable;
   using cipple::storage::SqliteStorage;
@@ -22,14 +21,6 @@ namespace
   EntityMessage update(const std::int64_t index)
   {
     return {Uuid::generate(), "app", "key", index, EntityMessage::Update{"base"}};
-  }
-
-  EntityMessage increment(const Uuid& base, const std::int64_t index)
-  {
-    return {
-      Uuid::generate(), "app", "key", index,
-      EntityMessage::IncrementalUpdate{base, AtomicOperation::kAddEntry, "+delta"}
-    };
   }
 
   class SqliteStorageTest : public testing::Test
@@ -94,57 +85,18 @@ namespace
     EXPECT_EQ(reader.journal_watermark(), 1);
   }
 
-  TEST_F(SqliteStorageTest, KeepsFullBaseUntilItsLastIncrementLeavesTheJournal)
+  TEST_F(SqliteStorageTest, TrimsOverwrittenValues)
   {
     SqliteStorage storage{_path};
-    const auto full{update(1)};
-    const auto delta{increment(full.uuid(), 2)};
-    ASSERT_TRUE(storage.apply_raft_mutation(full, kCommandHash, 1).data_changed);
-    ASSERT_TRUE(storage.apply_raft_mutation(delta, kCommandHash, 2).data_changed);
-    const auto first_trim{static_cast<std::int64_t>(SqliteStorage::kRaftRetainedEvents) + 1};
-    for (std::int64_t index{3}; index <= first_trim; ++index)
+    const auto first{update(1)};
+    ASSERT_TRUE(storage.apply_raft_mutation(first, kCommandHash, 1).data_changed);
+    const auto last{static_cast<std::int64_t>(SqliteStorage::kRaftRetainedEvents) + 1};
+    for (std::int64_t index{2}; index <= last; ++index)
     {
       ASSERT_TRUE(storage.apply_raft_mutation(update(index), kCommandHash, index).data_changed);
     }
-
     EXPECT_EQ(storage.journal_floor("app", "key"), 1);
-    const auto replay{storage.journal_after("app", "key", 1, 1)};
-    ASSERT_EQ(replay.size(), 1);
-    EXPECT_EQ(replay.front().message, delta);
-    EXPECT_EQ(storage.find_message(full.uuid()), full);
-
-    const auto next{first_trim + 1};
-    ASSERT_TRUE(storage.apply_raft_mutation(update(next), kCommandHash, next).data_changed);
-    EXPECT_EQ(storage.journal_floor("app", "key"), 2);
-    EXPECT_EQ(storage.find_message(full.uuid()), std::unexpected{MessageUnavailable::kRecycled});
-    EXPECT_EQ(storage.find_message(delta.uuid()), std::unexpected{MessageUnavailable::kRecycled});
-  }
-
-  TEST_F(SqliteStorageTest, RejectsIncrementsWithoutARetainedFullBaseForTheSameKey)
-  {
-    SqliteStorage storage{_path};
-    const EntityMessage other{Uuid::generate(), "app", "other", 1, EntityMessage::Update{"other"}};
-    const EntityMessage deletion{Uuid::generate(), "app", "key", 2, EntityMessage::Delete{}};
-    ASSERT_TRUE(storage.apply_raft_mutation(other, kCommandHash, 1).data_changed);
-    ASSERT_TRUE(storage.apply_raft_mutation(deletion, kCommandHash, 2).data_changed);
-
-    const std::array invalid_bases{other.uuid(), deletion.uuid(), Uuid::generate()};
-    std::int64_t index{3};
-    for (const auto& base : invalid_bases)
-    {
-      const auto delta{increment(base, index)};
-      const auto rejected{storage.apply_raft_mutation(delta, kCommandHash, index)};
-      EXPECT_FALSE(rejected.success);
-      EXPECT_FALSE(rejected.data_changed);
-      EXPECT_FALSE(storage.find_message(delta.uuid()));
-      ++index;
-    }
-
-    const auto events{storage.journal_after("app", "key", 0, 2)};
-    ASSERT_EQ(events.size(), 1);
-    EXPECT_EQ(events.front().message, deletion);
-    EXPECT_EQ(storage.raft_applied_index(), index - 1);
-    EXPECT_EQ(storage.journal_watermark(), 2);
+    EXPECT_EQ(storage.find_message(first.uuid()), std::unexpected{MessageUnavailable::kRecycled});
   }
 
   TEST_F(SqliteStorageTest, RejectsDatabaseWithMissingDeliveryIndex)

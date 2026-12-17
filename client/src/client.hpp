@@ -23,7 +23,6 @@ namespace boost::asio
 namespace cipple::entity
 {
   class EntityMessage;
-  enum class AtomicOperation : std::uint8_t;
 }
 
 namespace cipple::message
@@ -81,7 +80,6 @@ namespace cipple::client
     using StatusHandler = std::function<void(boost::system::error_code, bool)>;
     // A successful GET reports std::nullopt for an absent or deleted key.
     using GetHandler = std::function<void(boost::system::error_code, std::optional<std::string>)>;
-    using GetBaseHandler = std::function<void(boost::system::error_code, std::optional<Uuid>)>;
     using HistoryLostHandler = std::function<void(std::int64_t minimum_cursor)>;
 
     static std::shared_ptr<Client> start(boost::asio::io_context& context,
@@ -100,11 +98,7 @@ namespace cipple::client
     void put(std::string application_name, std::string key, std::string value, StatusHandler on_done,
              Uuid uuid = Uuid::generate());
     void erase(std::string application_name, std::string key, StatusHandler on_done, Uuid uuid = Uuid::generate());
-    void incremental_update(std::string application_name, std::string key, Uuid base_message_uuid,
-                            entity::AtomicOperation operation, std::string value, StatusHandler on_done,
-                            Uuid uuid = Uuid::generate());
     void get(std::string application_name, std::string key, GetHandler on_done);
-    void get_base(std::string application_name, std::string key, GetBaseHandler on_done);
 
     // Subscriptions belong to the current session. on_connected runs for each new session.
     // resume_after enables append-order delivery starting after this cluster cursor.

@@ -110,10 +110,9 @@ def run_demo(server, client, directory):
         stop(subscriber.process)
         print("Replica 2 delivered the initial write. Subscriber is now offline.")
 
-        base = checked(0, "get-base")
-        checked(0, "incremental", base, "add_entry", ";region=local")
+        checked(0, "put", "mode=canary;region=local")
         if checked(2, "get") != "mode=canary;region=local":
-            raise RuntimeError("The committed increment was not readable")
+            raise RuntimeError("The committed replacement was not readable")
         checked(2, "delete")
         deleted = run_client(0, "get")
         if deleted.returncode != 1 or "Configuration not found" not in deleted.stderr:

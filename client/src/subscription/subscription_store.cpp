@@ -7,7 +7,6 @@
 #include <stdexcept>
 #include <utility>
 
-#include "entity/resolve.hpp"
 #include "protocol/subscription/dispatch_request.hpp"
 #include "binary/buffer_writer.hpp"
 
@@ -128,24 +127,6 @@ namespace cipple::client
       Statement& _statement;
     };
 
-    std::optional<std::string> find_base(Statement& lookup, const EntityMessage& version)
-    {
-      const auto* increment{std::get_if<EntityMessage::IncrementalUpdate>(&version.payload())};
-      if (!increment)
-      {
-        return std::nullopt;
-      }
-      const ResetStatement reset{lookup};
-      lookup.bind_blob(1, increment->base_message_uuid.bytes());
-      lookup.bind_blob(2, version.application_name());
-      lookup.bind_blob(3, version.key());
-      if (lookup.step())
-      {
-        return std::string{lookup.bytes(0)};
-      }
-      return std::nullopt;
-    }
-
     bool already_stored(Statement& lookup, const message::DispatchRequest& dispatch, const std::string_view encoded)
     {
       const auto& version{dispatch.entity()};
@@ -160,14 +141,6 @@ namespace cipple::client
       if (lookup.bytes(0) != encoded)
       {
         throw std::runtime_error{"event UUID already identifies a different version"};
-      }
-      if (dispatch.base())
-      {
-        const auto value{materialize_delivery(dispatch)};
-        if (!value || *value != lookup.bytes(1))
-        {
-          throw std::runtime_error{"replayed incremental delivery has a different resolved value"};
-        }
       }
       return true;
     }
@@ -217,7 +190,6 @@ namespace cipple::client
   struct SubscriptionStore::Statements
   {
     Statement find_event;
-    Statement find_base;
     Statement insert_event;
     Statement latest;
     Statement advance;
@@ -225,13 +197,7 @@ namespace cipple::client
 
     explicit Statements(sqlite3* database)
       : find_event{
-          database, "SELECT encoded, value FROM client_event WHERE application=?1 AND key=?2 AND uuid=?3;"
-        }
-        , find_base{
-          database, R"sql(
-          SELECT value FROM client_event
-          WHERE uuid = ?1 AND application = ?2 AND key = ?3 AND operation_type = 'update';
-        )sql"
+          database, "SELECT encoded FROM client_event WHERE application=?1 AND key=?2 AND uuid=?3;"
         }
         , insert_event{
           database, R"sql(
@@ -261,25 +227,9 @@ namespace cipple::client
     }
   };
 
-  std::optional<std::string> materialize_delivery(const message::DispatchRequest& dispatch,
-                                                  std::optional<std::string_view> saved_base)
+  std::optional<std::string> materialize_delivery(const message::DispatchRequest& dispatch)
   {
     const auto& version{dispatch.entity()};
-    if (const auto* increment{std::get_if<EntityMessage::IncrementalUpdate>(&version.payload())})
-    {
-      const auto& base{*dispatch.base()};
-      const auto* full{std::get_if<EntityMessage::Update>(&base.payload())};
-      if (!full || base.uuid() != increment->base_message_uuid || base.application_name() != version.application_name()
-        || base.key() != version.key())
-      {
-        throw std::runtime_error{"incremental delivery has an invalid full base"};
-      }
-      if (saved_base && *saved_base != full->value)
-      {
-        throw std::runtime_error{"incremental delivery disagrees with the persisted full base"};
-      }
-      return entity::apply_increment(full->value, *increment);
-    }
     if (const auto* update{std::get_if<EntityMessage::Update>(&version.payload())})
     {
       return update->value;
@@ -358,8 +308,7 @@ namespace cipple::client
       bool current{false};
       if (first_seen)
       {
-        const auto base{find_base(_statements->find_base, version)};
-        value = materialize_delivery(dispatch, base);
+        value = materialize_delivery(dispatch);
         store_event(_statements->insert_event, version, bytes, value);
         current = is_current(_statements->latest, version);
       }

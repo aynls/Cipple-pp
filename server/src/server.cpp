@@ -28,7 +28,6 @@
 #include "protocol/cluster/wrong_shard_response.hpp"
 #include "protocol/configuration/delete_request.hpp"
 #include "protocol/configuration/get_request.hpp"
-#include "protocol/configuration/incremental_update_request.hpp"
 #include "protocol/configuration/put_request.hpp"
 #include "protocol/heartbeat/heartbeat_response.hpp"
 #include "protocol/subscription/dispatch_response.hpp"
@@ -117,8 +116,6 @@ namespace cipple::server
         return request_topic<message::PutRequest>(message);
       case MessageType::kDeleteRequest:
         return request_topic<message::DeleteRequest>(message);
-      case MessageType::kIncrementalUpdateRequest:
-        return request_topic<message::IncrementalUpdateRequest>(message);
       case MessageType::kGetRequest:
         return request_topic<message::GetRequest>(message);
       case MessageType::kSubscribeRequest:
@@ -505,7 +502,6 @@ namespace cipple::server
       {
       case MessageType::kPutRequest:
       case MessageType::kDeleteRequest:
-      case MessageType::kIncrementalUpdateRequest:
       case MessageType::kGetRequest:
         submit(session, message);
         break;

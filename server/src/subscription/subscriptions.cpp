@@ -505,22 +505,6 @@ namespace cipple::server
     return _recovery_due;
   }
 
-  std::optional<EntityMessage> Subscriptions::delivery_base(const EntityMessage& version) const
-  {
-    const auto* delta{std::get_if<EntityMessage::IncrementalUpdate>(&version.payload())};
-    if (!delta)
-    {
-      return std::nullopt;
-    }
-    auto base{_reader.find_message(delta->base_message_uuid)};
-    if (!base || !std::holds_alternative<EntityMessage::Update>(base->payload())
-      || base->application_name() != version.application_name() || base->key() != version.key())
-    {
-      throw std::runtime_error{"stored incremental update has no full base"};
-    }
-    return std::move(*base);
-  }
-
   void Subscriptions::replay_ready() noexcept
   {
     decltype(_ready) batch;
@@ -547,7 +531,7 @@ namespace cipple::server
 
   void Subscriptions::relay_group(const ConfigKey& key, const std::int64_t cursor,
                                   const Recipients& recipients, const EntityMessage& version,
-                                  const std::optional<EntityMessage>& base, const std::int64_t sequence,
+                                  const std::int64_t sequence,
                                   const Uuid& reply_id, tcp::EncodedFrame& direct, Recipients& sent)
   {
     const auto topic{_branches.find(key)};
@@ -573,7 +557,7 @@ namespace cipple::server
       }
       if (!direct)
       {
-        direct = tcp::encode_frame_shared(message::DispatchRequest{reply_id, version, sequence, base});
+        direct = tcp::encode_frame_shared(message::DispatchRequest{reply_id, version, sequence});
       }
       if (direct->size() < kMinimumRelayBytes)
       {
@@ -595,7 +579,7 @@ namespace cipple::server
       try
       {
         frame = tcp::encode_frame_shared(message::RelayDispatch{
-          message::DispatchRequest{attempt, version, sequence, base},
+          message::DispatchRequest{attempt, version, sequence},
           deliver_local, std::move(links)
         });
       }
@@ -645,12 +629,11 @@ namespace cipple::server
         return;
       }
       const auto& [sequence, version] = entries.front();
-      const auto base{delivery_base(version)};
       const auto reply_id{Uuid::generate()};
       tcp::EncodedFrame durable_frame;
       tcp::EncodedFrame live_frame;
       Recipients relayed;
-      relay_group(key, cursor, recipients, version, base, sequence, reply_id, durable_frame, relayed);
+      relay_group(key, cursor, recipients, version, sequence, reply_id, durable_frame, relayed);
       for (const auto id : recipients)
       {
         if (relayed.contains(id))
@@ -679,7 +662,7 @@ namespace cipple::server
         if (!frame)
         {
           frame = tcp::encode_frame_shared(message::DispatchRequest{
-            reply_id, version, subscription.durable ? sequence : 0, base,
+            reply_id, version, subscription.durable ? sequence : 0,
           });
         }
         if (!send_frame(*connection->second.session, frame))
@@ -788,7 +771,7 @@ namespace cipple::server
               const auto& [sequence, version] = events.front();
               const auto attempt{Uuid::generate()};
               _prepared = PreparedRecovery{attempt, sequence, tcp::encode_frame_shared(
-                message::DispatchRequest{attempt, version, sequence, delivery_base(version)}
+                message::DispatchRequest{attempt, version, sequence}
               )};
             }
           }

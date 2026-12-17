@@ -16,8 +16,6 @@
 #include "protocol/configuration/get_response.hpp"
 #include "protocol/heartbeat/heartbeat_request.hpp"
 #include "protocol/heartbeat/heartbeat_response.hpp"
-#include "protocol/configuration/incremental_update_request.hpp"
-#include "protocol/configuration/incremental_update_response.hpp"
 #include "protocol/message.hpp"
 #include "protocol/message_type.hpp"
 #include "protocol/configuration/put_request.hpp"
@@ -54,8 +52,8 @@ namespace cipple::tcp
       &decode_as<message::SubscribeResponse>,
       &decode_as<message::UnsubscribeRequest>,
       &decode_as<message::UnsubscribeResponse>,
-      &decode_as<message::IncrementalUpdateRequest>,
-      &decode_as<message::IncrementalUpdateResponse>,
+      Decoder{nullptr},
+      Decoder{nullptr},
       &decode_as<message::DispatchRequest>,
       &decode_as<message::DispatchResponse>,
       &decode_as<message::RetryResponse>,

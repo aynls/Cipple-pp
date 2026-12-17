@@ -24,7 +24,6 @@ SUBSCRIBE_REQUEST = 10
 SUBSCRIBE_RESPONSE = 11
 UNSUBSCRIBE_REQUEST = 12
 UNSUBSCRIBE_RESPONSE = 13
-INCREMENTAL_REQUEST = 14
 DISPATCH_REQUEST = 16
 DISPATCH_RESPONSE = 17
 RETRY_RESPONSE = 18
@@ -32,8 +31,6 @@ HISTORY_LOST_RESPONSE = 19
 
 OP_UPDATE = "update"
 OP_DELETE = "delete"
-OP_INCREMENTAL = "incremental_update"
-ADD_ENTRY = "add_entry"
 
 
 class ProtocolError(Exception):
@@ -103,8 +100,6 @@ class Entity:
     application: bytes
     key: bytes
     value: bytes | None
-    base: uuid.UUID | None
-    atomic: str | None
     log_index: int
 
 
@@ -114,17 +109,11 @@ def decode_entity(reader: Reader) -> Entity:
     application = reader.blob()
     key = reader.blob()
     value = None
-    base = None
-    atomic = None
     if op == OP_UPDATE:
-        value = reader.blob()
-    elif op == OP_INCREMENTAL:
-        base = reader.uid()
-        atomic = reader.text()
         value = reader.blob()
     elif op != OP_DELETE:
         raise ProtocolError(f"unknown operation {op!r}")
-    return Entity(msg_id, op, application, key, value, base, atomic, reader.i64())
+    return Entity(msg_id, op, application, key, value, reader.i64())
 
 
 @dataclass
@@ -132,7 +121,6 @@ class Dispatch:
     uuid: uuid.UUID
     entity: Entity
     sequence: int
-    base: Entity | None
 
 
 def decode_body(body: bytes) -> tuple[int, uuid.UUID, Reader]:
@@ -168,18 +156,6 @@ def unsubscribe_request(msg_id: uuid.UUID, application: bytes, key: bytes) -> by
     return frame(UNSUBSCRIBE_REQUEST, msg_id, _str(application) + _str(key))
 
 
-def incremental_request(
-        msg_id: uuid.UUID,
-        application: bytes,
-        key: bytes,
-        base: uuid.UUID,
-        atomic: str,
-        value: bytes,
-) -> bytes:
-    fields = _str(application) + _str(key) + base.bytes + _str(atomic.encode("ascii")) + _str(value)
-    return frame(INCREMENTAL_REQUEST, msg_id, fields)
-
-
 def dispatch_response(msg_id: uuid.UUID, success: bool) -> bytes:
     return frame(DISPATCH_RESPONSE, msg_id, bytes([1 if success else 0]))
 
@@ -190,10 +166,9 @@ def decode_dispatch(body: bytes) -> Dispatch:
         raise ProtocolError(f"expected dispatch, got type {msg_type}")
     entity = decode_entity(reader)
     sequence = reader.i64()
-    base = decode_entity(reader) if entity.op == OP_INCREMENTAL else None
     if sequence < 0 or reader.remaining():
         raise ProtocolError("invalid dispatch sequence or trailing bytes")
-    return Dispatch(msg_id, entity, sequence, base)
+    return Dispatch(msg_id, entity, sequence)
 
 
 @dataclass

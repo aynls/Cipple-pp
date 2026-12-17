@@ -18,8 +18,6 @@
 #include "protocol/configuration/get_response.hpp"
 #include "protocol/heartbeat/heartbeat_request.hpp"
 #include "protocol/heartbeat/heartbeat_response.hpp"
-#include "protocol/configuration/incremental_update_request.hpp"
-#include "protocol/configuration/incremental_update_response.hpp"
 #include "protocol/configuration/put_request.hpp"
 #include "protocol/configuration/put_response.hpp"
 #include "protocol/frame_codec.hpp"
@@ -35,13 +33,12 @@ namespace cipple::client
   {
     namespace asio = boost::asio;
     using boost::system::error_code;
-    using entity::EntityMessage;
     using message::MessageType;
 
     bool uses_cluster_retry(const MessageType type) noexcept
     {
       return type == MessageType::kGetResponse || type == MessageType::kPutResponse
-        || type == MessageType::kDeleteResponse || type == MessageType::kIncrementalUpdateResponse;
+        || type == MessageType::kDeleteResponse;
     }
 
     class ClientErrorCategory final : public boost::system::error_category
@@ -213,18 +210,6 @@ namespace cipple::client
          status_handler<message::DeleteResponse>(std::move(on_done)));
   }
 
-  void Client::incremental_update(std::string application_name, std::string key, const Uuid base_message_uuid,
-                                  const entity::AtomicOperation operation, std::string value,
-                                  StatusHandler on_done, const Uuid uuid)
-  {
-    send(message::IncrementalUpdateRequest{
-           uuid, std::move(application_name), std::move(key),
-           base_message_uuid, operation, std::move(value)
-         },
-         MessageType::kIncrementalUpdateResponse,
-         status_handler<message::IncrementalUpdateResponse>(std::move(on_done)));
-  }
-
   void Client::get_response(std::string application_name, std::string key,
                             std::function<void(error_code, const message::GetResponse *)> on_done)
   {
@@ -251,44 +236,6 @@ namespace cipple::client
                      value = reply->value();
                    }
                    on_done(error, std::move(value));
-                 });
-  }
-
-  void Client::get_base(std::string application_name, std::string key, GetBaseHandler on_done)
-  {
-    get_response(std::move(application_name), std::move(key),
-                 [on_done{std::move(on_done)}](const error_code error, const message::GetResponse* reply)
-                 {
-                   if (!on_done)
-                   {
-                     return;
-                   }
-                   if (error || reply->items().empty() || reply->items().back().operation_type() ==
-                     entity::OperationType::kDelete)
-                   {
-                     on_done(error, std::nullopt);
-                     return;
-                   }
-                   const auto& latest{reply->items().back()};
-                   if (const auto* increment{std::get_if<EntityMessage::IncrementalUpdate>(&latest.payload())})
-                   {
-                     const auto base{
-                       std::ranges::find_if(reply->items(), [&](const EntityMessage& version)
-                       {
-                         return version.uuid() == increment->base_message_uuid && version.operation_type() ==
-                           entity::OperationType::kUpdate
-                           && version.application_name() == latest.application_name() && version.key() == latest.key();
-                       })
-                     };
-                     if (base == reply->items().end())
-                     {
-                       on_done(make_error_code(boost::system::errc::protocol_error), std::nullopt);
-                       return;
-                     }
-                     on_done({}, base->uuid());
-                     return;
-                   }
-                   on_done({}, latest.uuid());
                  });
   }
 

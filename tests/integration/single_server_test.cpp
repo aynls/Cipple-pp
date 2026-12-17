@@ -176,24 +176,20 @@ namespace
     EXPECT_TRUE(reads(*fresh, std::string{}));
   }
 
-  TEST_F(SingleServerTest, ReadsACommittedIncrementAfterReopen)
+  TEST_F(SingleServerTest, ReadsLatestOverwriteAfterReopen)
   {
     start_server();
     auto client{Client::start(_io, _server->local_endpoint())};
     ASSERT_TRUE(run_until([&] { return client->is_connected(); }));
-    const auto base{Uuid::generate()};
-    ASSERT_EQ(request<bool>([&](auto done) { client->put("app", "key", "a-x-x-b", std::move(done), base); }), true);
-    ASSERT_EQ(request<bool>([&](auto done)
-    {
-      client->incremental_update("app", "key", base, cipple::entity::AtomicOperation::kRemoveEntry, "-x", std::move(done));
-    }), true);
+    ASSERT_EQ(request<bool>([&](auto done) { client->put("app", "key", "first", std::move(done)); }), true);
+    ASSERT_EQ(request<bool>([&](auto done) { client->put("app", "key", "second", std::move(done)); }), true);
     client->stop();
     _server.reset();
 
     start_server();
     client = Client::start(_io, _server->local_endpoint());
     ASSERT_TRUE(run_until([&] { return client->is_connected(); }));
-    ASSERT_TRUE(reads(*client, "a-b"));
+    ASSERT_TRUE(reads(*client, "second"));
     ASSERT_EQ(request<bool>([&](auto done) { client->put("app", "key", "new", std::move(done)); }), true);
     EXPECT_TRUE(reads(*client, "new"));
   }

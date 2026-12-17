@@ -10,8 +10,6 @@ namespace cipple::entity
       return "update";
     case OperationType::kDelete:
       return "delete";
-    case OperationType::kIncrementalUpdate:
-      return "incremental_update";
     }
     return {};
   }
@@ -25,10 +23,6 @@ namespace cipple::entity
     if (name == "delete")
     {
       return OperationType::kDelete;
-    }
-    if (name == "incremental_update")
-    {
-      return OperationType::kIncrementalUpdate;
     }
     return std::nullopt;
   }
