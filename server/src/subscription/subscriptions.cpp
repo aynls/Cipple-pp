@@ -113,8 +113,7 @@ namespace cipple::server
                                                    const std::optional<entity::StateRevision> known)
   {
     using message::SubscribeStatus;
-    if (key.first.size() > _limits.max_subscription_key_bytes
-        || key.second.size() > _limits.max_subscription_key_bytes - key.first.size())
+    if (!_limits.allows_subscription_key(key.first.size(), key.second.size()))
     {
       return SubscribeStatus::kKeyTooLong;
     }

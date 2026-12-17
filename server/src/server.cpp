@@ -219,11 +219,17 @@ namespace cipple::server
     const auto changes{std::make_shared<PendingChanges>()};
     server->_machine = std::make_shared<raft::ConfigurationMachine>(
       path,
-      [&context, weak{server->weak_from_this()}, changes](std::optional<ConfigKey> key)
+      [&context, weak{server->weak_from_this()}, changes, limits](std::optional<ConfigKey> key)
       {
+        if (key && !limits.allows_subscription_key(key->first.size(), key->second.size()))
+        {
+          return;
+        }
         const std::lock_guard lock{changes->mutex};
         const bool scheduled{changes->all || !changes->keys.empty()};
-        if (!key)
+        // A stalled I/O thread may see writes to arbitrarily many distinct keys.
+        // Rechecking active subscriptions is sufficient once their limit is reached.
+        if (!key || changes->keys.size() >= limits.max_subscriptions)
         {
           changes->all = true;
           changes->keys.clear();

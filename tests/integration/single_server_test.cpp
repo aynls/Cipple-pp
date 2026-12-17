@@ -193,6 +193,8 @@ namespace
     const auto oversized{subscribe("four")};
     ASSERT_FALSE(oversized);
     EXPECT_EQ(oversized.error(), ClientError::kSubscriptionKeyTooLong);
+    ASSERT_EQ(written([&](auto done) { client->put("app", "four", "unwatched", std::move(done)); }), true);
+    EXPECT_EQ(SqliteStorage{_db}.read_state("app", "four").value(), "unwatched");
     ASSERT_EQ(written([&](auto done) { client->put("app", "one", "new", std::move(done)); }), true);
     ASSERT_TRUE(run_until([&] { return deliveries == 3; }));
     ASSERT_EQ(request<bool>([&](auto done) { client->unsubscribe("app", "one", std::move(done)); }), true);

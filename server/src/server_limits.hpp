@@ -15,5 +15,6 @@ namespace cipple::server
     std::chrono::milliseconds idle_timeout{15'000};
 
     void validate() const;
+    bool allows_subscription_key(std::size_t application_bytes, std::size_t key_bytes) const noexcept;
   };
 }
