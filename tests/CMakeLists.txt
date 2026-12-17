@@ -15,6 +15,7 @@ add_executable(cipple_tests
         server/sqlite_storage_test.cpp
         client/client_limits_test.cpp
         client/heartbeat_test.cpp
+        client/relay_peers_test.cpp
         client/subscription_test.cpp
         integration/single_server_test.cpp
 )

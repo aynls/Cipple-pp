@@ -2,10 +2,12 @@
 
 #include <boost/asio/steady_timer.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <iostream>
 
 #include "protocol/subscription/relay_messages.hpp"
+#include "tcp/buffer_budget.hpp"
 #include "tcp/session.hpp"
 
 namespace cipple::client
@@ -33,8 +35,12 @@ namespace cipple::client
     bool ready{false};
   };
 
-  RelayPeers::RelayPeers(asio::io_context& context, std::weak_ptr<tcp::Session> control, DeliveryHandler deliver)
-    : _context{context}, _control{std::move(control)}, _deliver{std::move(deliver)}
+  RelayPeers::RelayPeers(asio::io_context& context, std::weak_ptr<tcp::Session> control, DeliveryHandler deliver,
+                         const std::size_t max_buffer_bytes)
+    : _context{context}
+      , _control{std::move(control)}
+      , _deliver{std::move(deliver)}
+      , _budget{std::make_shared<tcp::BufferBudget>(max_buffer_bytes)}
   {
   }
 
@@ -154,7 +160,7 @@ namespace cipple::client
         {
           self->close_peer(peer);
         }
-      });
+      }, {.buffer_budget = _budget});
   }
 
   void RelayPeers::start_deadline(const std::shared_ptr<Peer>& peer)
@@ -209,6 +215,16 @@ namespace cipple::client
     {
       send_status(token, false);
       return;
+    }
+    // A member follows only one captain per topic. A newer route retires
+    // the old socket even if its explicit revocation never arrived.
+    const auto previous{std::ranges::find_if(_links, [&](const auto& item)
+    {
+      return !item.second.captain && item.second.topic == topic;
+    })};
+    if (previous != _links.end())
+    {
+      revoke(previous->first);
     }
     auto peer{std::make_shared<Peer>()};
     peer->token = token;

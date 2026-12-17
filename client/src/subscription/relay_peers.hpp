@@ -1,6 +1,7 @@
 #pragma once
 #include <boost/asio/ip/tcp.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -14,6 +15,7 @@
 
 namespace cipple::tcp
 {
+  class BufferBudget;
   class Session;
 }
 
@@ -34,7 +36,8 @@ namespace cipple::client
     using Topic = std::pair<std::string, std::string>;
     using DeliveryHandler = std::function<void(const message::DispatchRequest&)>;
 
-    RelayPeers(boost::asio::io_context& context, std::weak_ptr<tcp::Session> control, DeliveryHandler deliver);
+    RelayPeers(boost::asio::io_context& context, std::weak_ptr<tcp::Session> control, DeliveryHandler deliver,
+               std::size_t max_buffer_bytes);
     ~RelayPeers() noexcept;
 
     void start(bool ipv6, std::optional<std::uint16_t> port, std::uint16_t slots);
@@ -64,6 +67,7 @@ namespace cipple::client
     boost::asio::io_context& _context;
     std::weak_ptr<tcp::Session> _control;
     DeliveryHandler _deliver;
+    const std::shared_ptr<tcp::BufferBudget> _budget;
     std::optional<boost::asio::ip::tcp::acceptor> _acceptor;
     std::uint16_t _slots{0};
     std::uint64_t _next_peer{0};

@@ -84,6 +84,7 @@ namespace
 
   TEST_F(ClientLimitsTest, RejectsInvalidLimitsAtStartup)
   {
+    EXPECT_THROW(ClientOptions{.max_relay_buffer_bytes = 0}.validate(), std::invalid_argument);
     EXPECT_THROW(ClientOptions{.max_pending_requests = 0}.validate(), std::invalid_argument);
     EXPECT_THROW(ClientOptions{.max_pending_bytes = 0}.validate(), std::invalid_argument);
     EXPECT_THROW(ClientOptions{.max_subscriptions = 0}.validate(), std::invalid_argument);
