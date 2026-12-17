@@ -3,7 +3,7 @@
 #include <chrono>
 #include <cstdio>
 
-#include "entity/entity_message.hpp"
+#include "entity/configuration_state.hpp"
 #include "protocol/subscription/dispatch_request.hpp"
 #include "protocol/frame_codec.hpp"
 #include "uuid.hpp"
@@ -28,12 +28,8 @@ namespace cipple::bench
     const auto reps{arg_count(args, "--reps", 100)};
     const auto value_bytes{arg_count(args, "--value-bytes", 256)};
 
-    const entity::EntityMessage entity{
-      Uuid::generate(), "bench-app", "bench-key",
-      7,
-      entity::EntityMessage::Update{std::string(value_bytes, 'x')}
-    };
-    const message::DispatchRequest dispatch{Uuid::generate(), entity, 7};
+    const entity::ConfigurationState state{"bench-app", "bench-key", {7, 7}, std::string(value_bytes, 'x')};
+    const message::DispatchRequest dispatch{Uuid::generate(), state};
 
     volatile std::size_t sink{0};
     const auto a0{Clock::now()};

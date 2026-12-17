@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from contextlib import closing
 from pathlib import Path
 
 from cipple_acceptance.protocol import (
@@ -13,6 +14,8 @@ from cipple_acceptance.protocol import (
     decode_bool_response,
     decode_dispatch,
     decode_get,
+    decode_retry,
+    delete_request,
     dispatch_response,
     get_request,
     put_request,
@@ -20,7 +23,7 @@ from cipple_acceptance.protocol import (
     unsubscribe_request,
 )
 from cipple_acceptance.runtime import Child, cmdline, reserve_ports
-from cipple_acceptance.sqlite_obs import format_db, journal_has
+from cipple_acceptance.sqlite_obs import format_db
 
 APP = b"acc"
 
@@ -70,7 +73,8 @@ def run_single_node(server_bin: Path, client_bin: Path, work: Path, env: dict[st
         cases.append(_cli_empty_value(client_bin, port, env, work))
         cases.append(_protocol_bytes_and_subscription(port))
         cases.append(_subscriber_ack(port))
-        cases.append(_masked_overwrite(client_bin, port, work / "node.db", env, work))
+        cases.append(_fresh_subscriber(client_bin, port, env, work))
+        cases.append(_reconcile_deleted(port))
     finally:
         server.kill()
     cases.append(_restart(server_bin, client_bin, work / "restart.db", env, work))
@@ -159,10 +163,14 @@ def _protocol_bytes_and_subscription(port: int) -> dict:
         observations.append(f"subscribe={subscribed}")
         if not subscribed:
             return _case("protocol_subscription", "fail", "会话内订阅被拒绝。", [], observations)
+        initial = decode_dispatch(reader.read_frame(3))
+        assert initial.state.value is None and initial.state.modified == 0, initial
+        reader.send(dispatch_response(initial.uuid, True))
         writer.request(put_request(uuid.uuid4(), APP, b"live", b"one"))
         dispatch = decode_dispatch(reader.read_frame(3))
-        observations.append(f"dispatch value={dispatch.entity.value!r} uuid={dispatch.entity.uuid}")
-        if dispatch.entity.value != b"one":
+        observations.append(f"dispatch value={dispatch.state.value!r} revision={dispatch.state.modified}")
+        reader.send(dispatch_response(dispatch.uuid, True))
+        if dispatch.state.value != b"one":
             return _case("protocol_subscription", "fail", "订阅者没有收到本次写入。", [], observations)
         writer.request(put_request(uuid.uuid4(), APP, b"other", b"nope"))
         try:
@@ -195,149 +203,96 @@ def _protocol_bytes_and_subscription(port: int) -> dict:
 
 
 def _subscriber_ack(port: int) -> dict:
-    observations: list[str] = []
-    writer = Conn("127.0.0.1", port, 5)
-    reader = Conn("127.0.0.1", port, 5)
-    request_id = uuid.uuid4()
-    try:
-        ok = decode_bool_response(
-            reader.request(subscribe_request(uuid.uuid4(), APP, b"ack", resume_after=0)), SUBSCRIBE_RESPONSE
-        )
-        observations.append(f"subscribe={ok}")
-        if not ok:
-            return _case("subscriber_ack", "fail", "带游标 0 的订阅被拒绝。", [], observations)
-        if not decode_bool_response(writer.request(put_request(request_id, APP, b"ack", b"durable")), PUT_RESPONSE):
-            return _case("subscriber_ack", "fail", "写入失败。", [], observations)
-        first = decode_dispatch(reader.read_frame(3))
-        observations.append(f"first sequence={first.sequence} uuid={first.entity.uuid}")
-        if first.entity.uuid != request_id or first.sequence <= 0:
-            return _case("subscriber_ack", "fail", "持久订阅没有带正的日志序号。", [], observations)
-        closed = False
+    """Hold one ACK while several writes commit, then verify only the latest is sent."""
+    key = b"ack"
+    with closing(Conn("127.0.0.1", port)) as writer, closing(Conn("127.0.0.1", port)) as reader:
+        def put(value: bytes) -> None:
+            assert decode_bool_response(writer.request(put_request(uuid.uuid4(), APP, key, value)), PUT_RESPONSE)
+
+        put(b"one")
+        assert decode_bool_response(reader.request(subscribe_request(uuid.uuid4(), APP, key)), SUBSCRIBE_RESPONSE)
+        first = decode_dispatch(reader.read_frame())
+        assert first.state.value == b"one"
+        for value in (b"two", b"three", b"four"):
+            put(value)
         try:
-            extra = reader.read_frame(4)
-            observations.append(f"unexpected frame type={extra[0]}")
-        except TimeoutError as error:
-            observations.append(f"session stayed open after withheld ack: {error}")
-        except (EOFError, OSError) as error:
-            closed = True
-            observations.append(f"withheld ack ended the session: {type(error).__name__}: {error}")
-        reader.close()
-        if not closed:
-            return _case("subscriber_ack", "fail", "不回执时服务端没有在超时内断开。", [], observations)
-        reader = Conn("127.0.0.1", port, 5)
-        decode_bool_response(
-            reader.request(subscribe_request(uuid.uuid4(), APP, b"ack", resume_after=0)), SUBSCRIBE_RESPONSE
-        )
-        second = decode_dispatch(reader.read_frame(3))
-        observations.append(f"replay uuid={second.entity.uuid} sequence={second.sequence}")
-        if second.entity.uuid != request_id:
-            return _case("subscriber_ack", "fail", "重连后没有重放未确认的那条消息。", [], observations)
-        reader.send(dispatch_response(second.uuid, True))
+            reader.read_frame(0.15)
+            raise AssertionError("multiple states in flight")
+        except TimeoutError:
+            pass
+        reader.send(dispatch_response(first.uuid, True))
+        latest = decode_dispatch(reader.read_frame())
+        assert latest.state.value == b"four" and latest.state.modified > first.state.observed, latest
+        reader.send(dispatch_response(latest.uuid, False))
+        put(b"five")
+        retry = decode_dispatch(reader.read_frame())
+        assert retry.state.value == b"five" and retry.uuid != latest.uuid, retry
+        # A missing ACK on a direct-only session must eventually force reconnection.
         try:
-            third = reader.read_frame(0.8)
-        except (TimeoutError, OSError):
-            third = None
-        if third is not None:
-            return _case("subscriber_ack", "fail", "确认之后同一条消息又被推了一次。", [], observations)
-        return _case(
-            "subscriber_ack",
-            "pass",
-            "不回执会在约 2 秒后断开会话；用原游标重连会重放，回执后不再重复。",
-            [],
-            observations,
-        )
-    finally:
-        writer.close()
-        reader.close()
+            reader.read_frame(4)
+            raise AssertionError("unacknowledged direct session received another frame")
+        except (ConnectionResetError, EOFError):
+            pass
+        with closing(Conn("127.0.0.1", port)) as restored:
+            request = subscribe_request(uuid.uuid4(), APP, key,
+                                        known=(first.state.observed, first.state.modified))
+            assert decode_bool_response(restored.request(request), SUBSCRIBE_RESPONSE)
+            final = decode_dispatch(restored.read_frame())
+            assert final.state.value == b"five" and final.state.modified == retry.state.modified
+            restored.send(dispatch_response(final.uuid, True))
+    return _case("subscriber_ack", "pass", "等待确认期间合并多次更新，拒绝后重试最新值，丢失回执后重连。", [],
+                 [f"observed revisions: {first.state.observed}, {latest.state.observed}, {final.state.observed}"])
 
 
-def _masked_overwrite(client_bin: Path, port: int, db: Path, env: dict[str, str], work: Path) -> dict:
+def _fresh_subscriber(client_bin: Path, port: int, env: dict[str, str], work: Path) -> dict:
     endpoint = _endpoint(port)
-    state = work / "subscriber.db"
-    base = uuid.UUID("00000000-0000-4000-8000-000000000031")
-    inc = uuid.UUID("00000000-0000-4000-8000-000000000032")
-    deletion = uuid.UUID("00000000-0000-4000-8000-000000000033")
-    commands: list[str] = []
-    observations: list[str] = []
-    args = [
-        str(client_bin),
-        "--state",
-        str(state),
-        "--timeout-ms",
-        "15000",
-        endpoint,
-        "subscribe",
-        "acc",
-        "mask",
-    ]
-    subscriber = Child(args, work, env)
-    commands.append(cmdline(args))
-    try:
-        if not subscriber.wait_for("Subscribed", 8, "stdout"):
-            observations.append(subscriber.text())
-            return _case("masked_overwrite_catchup", "fail", "订阅者没有进入 Subscribed。", commands, observations)
-        code, out, err, command = _cli(
-            client_bin, ["--request-id", str(base), "--timeout-ms", "8000", endpoint, "put", "acc", "mask", "base"],
-            env, work
-        )
-        commands.append(command)
-        observations.append(f"put exit={code} stdout={out!r} stderr={err.strip()!r}")
-        if code != 0 or not subscriber.wait_for("base", 5, "stdout"):
-            observations.append(subscriber.text())
-            return _case("masked_overwrite_catchup", "fail", "在线订阅者没有看到全量值。", commands, observations)
-    finally:
-        subscriber.kill()
+    commands, observations = [], []
+    client_dir = work / "fresh-client"
+    client_dir.mkdir()
+    with closing(Conn("127.0.0.1", port)) as writer:
+        def put(value: bytes) -> None:
+            assert decode_bool_response(writer.request(put_request(uuid.uuid4(), APP, b"mask", value)), PUT_RESPONSE)
 
-    def run(args: list[str]) -> tuple[int | None, str, str]:
-        code, out, err, command = _cli(client_bin, ["--timeout-ms", "8000", *args], env, work)
-        commands.append(command)
-        observations.append(f"exit={code} stdout={out!r} stderr={err.strip()!r}")
-        return code, out, err
+        def observe(expected: str) -> None:
+            code, out, err, cmd = _cli(client_bin, ["--unsubscribe-after", "1", endpoint, "subscribe", "acc", "mask"],
+                                       env, client_dir)
+            commands.append(cmd)
+            observations.append(f"exit={code} stdout={out!r} stderr={err.strip()!r}")
+            assert code == 0 and out.splitlines() == ["Subscribed", expected, "Unsubscribed"], observations
 
-    code, _out, err = run(
-        ["--request-id", str(inc), endpoint, "put", "acc", "mask", "new"]
-    )
-    if code != 0:
-        return _case("masked_overwrite_catchup", "fail", f"覆盖写入失败: {err.strip()}", commands, observations)
-    code, _out, err = run(["--request-id", str(deletion), endpoint, "delete", "acc", "mask"])
-    if code != 0:
-        return _case("masked_overwrite_catchup", "fail", f"删除失败: {err.strip()}", commands, observations)
-    code, out, err = run([endpoint, "get", "acc", "mask"])
-    observations.append(format_db(db))
-    if "Configuration not found" not in err:
-        return _case("masked_overwrite_catchup", "fail", f"删除没有遮蔽可见值，get 返回 {out!r} {err!r}。", commands,
-                     observations)
-    if not journal_has(db, inc):
-        return _case("masked_overwrite_catchup", "fail", "删除之后 delivery_log 里没有覆盖写入。", commands, observations)
+        put(b"initial")
+        observe("initial")
+        put(b"superseded")
+        assert decode_bool_response(writer.request(delete_request(uuid.uuid4(), APP, b"mask")), 5)
+        observe("<absent>")
+        put(b"recreated")
+        observe("recreated")
+    assert not list(client_dir.glob("*.db*"))
+    return _case("fresh_subscriber", "pass", "客户端重启后直接获得当前状态，覆盖值未回放，无本地数据库。",
+                 commands, observations)
 
-    resumed = Child(
-        [str(client_bin), "--state", str(state), "--timeout-ms", "15000", endpoint, "subscribe", "acc", "mask"],
-        work,
-        env,
-    )
-    commands.append(cmdline(resumed.args))
-    try:
-        saw_inc = resumed.wait_for("new", 8, "stdout") or resumed.wait_for(str(inc), 1, "stderr")
-        saw_delete = resumed.wait_for("<deleted>", 8, "stdout")
-        observations.append("stdout after resume:\n" + resumed.text("stdout"))
-        observations.append("stderr after resume:\n" + resumed.text("stderr"))
-    finally:
-        resumed.kill()
-    if not saw_inc or not saw_delete:
-        return _case(
-            "masked_overwrite_catchup",
-            "fail",
-            "断线后的游标补发没有同时给出覆盖写入和随后的删除。",
-            commands,
-            observations,
-        )
-    return _case(
-        "masked_overwrite_catchup",
-        "pass",
-        "可见值已被删除遮蔽，但日志和重连补发都保留了那条覆盖写入，并且最终补到删除。",
-        commands,
-        observations,
-    )
+
+def _reconcile_deleted(port: int) -> dict:
+    key = b"deleted-offline"
+    with closing(Conn("127.0.0.1", port)) as writer, closing(Conn("127.0.0.1", port)) as reader:
+        assert decode_bool_response(writer.request(put_request(uuid.uuid4(), APP, key, b"old")), PUT_RESPONSE)
+        old = decode_get(writer.request(get_request(uuid.uuid4(), APP, key)))
+        assert decode_bool_response(writer.request(delete_request(uuid.uuid4(), APP, key)), 5)
+        newer = decode_get(writer.request(get_request(uuid.uuid4(), APP, b"unrelated")))
+        ahead = uuid.uuid4()
+        decode_retry(reader.request(subscribe_request(ahead, APP, key, known=(newer.observed + 500, old.modified))),
+                     ahead)
+        request = subscribe_request(uuid.uuid4(), APP, key, known=(old.observed, old.modified))
+        assert decode_bool_response(reader.request(request), SUBSCRIBE_RESPONSE)
+        absent = decode_dispatch(reader.read_frame())
+        assert absent.state.value is None and absent.state.observed >= newer.observed, absent
+        reader.send(dispatch_response(absent.uuid, True))
+        assert decode_bool_response(writer.request(put_request(uuid.uuid4(), APP, key, b"new")), PUT_RESPONSE)
+        current = decode_dispatch(reader.read_frame())
+        assert current.state.modified > absent.state.observed and current.state.value == b"new"
+        reader.send(dispatch_response(current.uuid, True))
+    return _case("offline_deletion", "pass", "落后副本要求重试，已追赶的副本确认删除并推送重建后的值。", [],
+                 [f"old={old.modified}, absent through={absent.state.observed}, new={current.state.modified}"])
 
 
 def _restart(server_bin: Path, client_bin: Path, db: Path, env: dict[str, str], work: Path) -> dict:

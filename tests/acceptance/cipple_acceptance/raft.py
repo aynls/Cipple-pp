@@ -11,7 +11,6 @@ from pathlib import Path
 
 from cipple_acceptance.protocol import (
     GET_RESPONSE,
-    HISTORY_LOST_RESPONSE,
     PUT_RESPONSE,
     SUBSCRIBE_RESPONSE,
     Conn,
@@ -134,8 +133,7 @@ def failover(cluster: Cluster) -> None:
     first_follower = next(node for node in cluster.nodes if node != first)
     spare = next(node for node in cluster.nodes if node not in (first, first_follower))
     initial = uuid.uuid4()
-    state = cluster.directory / "subscriber.db"
-    watcher = cluster.command([str(cluster.client), "--state", str(state), "--timeout-ms", "8000",
+    watcher = cluster.command([str(cluster.client), "--timeout-ms", "8000",
                                cluster.endpoints(first), "subscribe", "raft", "switch"])
     try:
         assert watcher.wait_for("Subscribed", 10, "stdout"), watcher.text()
@@ -230,26 +228,18 @@ def snapshot_catchup(cluster: Cluster) -> None:
 
     consumer = cluster.connect(follower)
     try:
-        rpc = uuid.uuid4()
-        lost = consumer.request(subscribe_request(rpc, APP, b"batch", resume_after=0))
-        msg_type, msg_id, fields = decode_body(lost)
-        assert (msg_type, msg_id) == (HISTORY_LOST_RESPONSE, rpc)
-        floor = fields.i64()
-        assert fields.remaining() == 0
-        assert floor > seed_index, floor
-        response = consumer.request(subscribe_request(uuid.uuid4(), APP, b"batch", resume_after=floor))
+        # Only the current value is needed, even if the subscriber predates the snapshot.
+        response = consumer.request(subscribe_request(uuid.uuid4(), APP, b"batch", known=(seed_index, seed_index)))
         assert decode_bool_response(response, SUBSCRIBE_RESPONSE)
-        assert decode_dispatch(consumer.read_frame()).sequence > floor
+        state = decode_dispatch(consumer.read_frame()).state
+        assert state.modified == expected and state.value == b"159", state
     finally:
         consumer.close()
 
-    state = cluster.directory / "subscriber.db"
-    base = [str(cluster.client), "--state", str(state), "--timeout-ms", "7000"]
-    topic = [f"127.0.0.1:{cluster.app_ports[follower]}", "subscribe", "raft", "batch"]
-    expired = cluster.command([*base, *topic])
-    assert expired.finish(10) == 1 and str(floor) in expired.text("stderr"), expired.text()
-    resumed = cluster.command([*base, "--resume-after", str(floor), "--unsubscribe-after", "1", *topic])
-    assert resumed.finish(10) == 0 and "Unsubscribed" in resumed.text("stdout"), resumed.text()
+    fresh = cluster.command([str(cluster.client), "--timeout-ms", "7000", "--unsubscribe-after", "1",
+                             f"127.0.0.1:{cluster.app_ports[follower]}", "subscribe", "raft", "batch"])
+    assert fresh.finish(10) == 0 and "Unsubscribed" in fresh.text("stdout"), fresh.text()
+    assert "159" in fresh.text("stdout").splitlines(), fresh.text()
 
     # All processes restart after compaction. The majority can still read and append.
     cluster.close()

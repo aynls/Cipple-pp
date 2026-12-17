@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -13,17 +14,12 @@
 #include <unordered_map>
 #include <vector>
 
+#include "subscription/subscription.hpp"
 #include "uuid.hpp"
 
 namespace boost::asio
 {
   class io_context;
-}
-
-namespace cipple::entity
-{
-  class ConfigurationState;
-  class EntityMessage;
 }
 
 namespace cipple::message
@@ -54,11 +50,8 @@ namespace cipple::client
   {
     std::function<void()> on_connected;
     std::function<void(boost::system::error_code)> on_disconnected;
-    // The version is borrowed for the duration of this callback.
-    std::function<void(const entity::EntityMessage&)> on_update;
-    // When set, handles the delivery in place of on_update. Return true only
-    // after accepting the update, so the session can send a successful receipt.
-    std::function<bool(const message::DispatchRequest&)> on_delivery{};
+    // Optional diagnostic when an application callback rejects a state or throws.
+    std::function<void(const entity::ConfigurationState&)> on_rejected;
   };
 
   struct ClientOptions
@@ -80,7 +73,6 @@ namespace cipple::client
     using StatusHandler = std::function<void(boost::system::error_code, bool)>;
     // The state is borrowed during the callback, null only on transport errors.
     using GetHandler = std::function<void(boost::system::error_code, const entity::ConfigurationState*)>;
-    using HistoryLostHandler = std::function<void(std::int64_t minimum_cursor)>;
 
     static std::shared_ptr<Client> start(boost::asio::io_context& context,
                                          const boost::asio::ip::tcp::endpoint& endpoint, ClientHandlers handlers = {});
@@ -100,15 +92,21 @@ namespace cipple::client
     void erase(std::string application_name, std::string key, StatusHandler on_done, Uuid uuid = Uuid::generate());
     void get(std::string application_name, std::string key, GetHandler on_done);
 
-    // Subscriptions belong to the current session. on_connected runs for each new session.
-    // resume_after enables append-order delivery starting after this cluster cursor.
-    void subscribe(std::string application_name, std::string key, StatusHandler on_done,
-                   std::optional<std::int64_t> resume_after = std::nullopt,
-                   HistoryLostHandler on_history_lost = {});
+    // Register once, even before connecting. The SDK restores the last accepted
+    // revision after a disconnect. on_registered reports each registration.
+    void subscribe(std::string application_name, std::string key, Subscription::Handler apply,
+                   StatusHandler on_registered = {});
     void unsubscribe(std::string application_name, std::string key, StatusHandler on_done);
 
   private:
     using ResponseHandler = std::function<void(boost::system::error_code, const message::Message *)>;
+
+    struct Watch
+    {
+      Subscription subscription;
+      StatusHandler on_registered;
+      bool active{false};
+    };
 
     struct PendingResponse
     {
@@ -130,6 +128,8 @@ namespace cipple::client
     void schedule_heartbeat();
     void send_heartbeat();
     void on_message(tcp::Session& session, const message::Message& message);
+    void register_watch(const entity::ConfigKey& topic, const std::shared_ptr<Watch>& watch);
+    void restore_watches();
     void start_relay(const std::shared_ptr<tcp::Session>& session);
     void deliver(tcp::Session& session, const message::DispatchRequest& dispatch);
     void on_request_timeout(const Uuid& uuid, std::uint64_t generation);
@@ -146,6 +146,7 @@ namespace cipple::client
     std::optional<boost::asio::steady_timer> _heartbeat_timer;
     std::uint64_t _request_generation{0};
     std::unordered_map<Uuid, PendingResponse> _pending;
+    std::map<entity::ConfigKey, std::shared_ptr<Watch>> _watches;
     std::shared_ptr<tcp::Session> _session;
     std::shared_ptr<tcp::Connector> _connector;
     std::shared_ptr<RelayPeers> _relay;

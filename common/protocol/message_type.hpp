@@ -21,7 +21,6 @@ namespace cipple::message
     kDispatchRequest = 16,
     kDispatchResponse = 17,
     kRetryResponse = 18,
-    kHistoryLostResponse = 19,
     kWrongShardResponse = 20,
     kRelayAdvertise = 21,
     kRelayRoute = 22,

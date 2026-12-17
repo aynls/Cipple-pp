@@ -7,7 +7,6 @@
 #include <utility>
 #include <vector>
 
-#include "protocol/cluster/history_lost_response.hpp"
 #include "protocol/configuration/delete_request.hpp"
 #include "protocol/configuration/delete_response.hpp"
 #include "protocol/subscription/dispatch_request.hpp"
@@ -100,10 +99,6 @@ namespace cipple::client
     {
       throw std::invalid_argument{"client: relay slots must be between 1 and 64"};
     }
-    if ((options.relay_member || options.relay_port) && !handlers.on_delivery)
-    {
-      throw std::invalid_argument{"client: relayed subscriptions require an on_delivery handler"};
-    }
     auto client{std::shared_ptr<Client>{new Client{context, std::move(handlers), options}}};
     const auto weak{client->weak_from_this()};
     client->_connector = tcp::Connector::start_any(context, std::move(endpoints), {
@@ -118,6 +113,11 @@ namespace cipple::client
                                                            return;
                                                          }
                                                          self->transmit_pending();
+                                                         self->restore_watches();
+                                                         if (self->_session != session)
+                                                         {
+                                                           return;
+                                                         }
                                                          self->schedule_heartbeat();
                                                          if (self->_handlers.on_connected)
                                                          {
@@ -143,6 +143,10 @@ namespace cipple::client
                                                            relay->stop();
                                                          }
                                                          self->_session.reset();
+                                                         for (const auto& [topic, watch] : self->_watches)
+                                                         {
+                                                           watch->active = false;
+                                                         }
                                                          self->fail_session_pending(reason);
                                                          if (self->_connector && self->_handlers.on_disconnected)
                                                          {
@@ -192,6 +196,7 @@ namespace cipple::client
         relay->stop();
       }
       _session.reset();
+      _watches.clear();
       connector->stop();
       fail_pending(asio::error::operation_aborted);
     }
@@ -230,58 +235,100 @@ namespace cipple::client
          });
   }
 
-  void Client::subscribe(std::string application_name, std::string key, StatusHandler on_done,
-                         const std::optional<std::int64_t> resume_after, HistoryLostHandler on_history_lost)
+  void Client::subscribe(std::string application_name, std::string key, Subscription::Handler apply,
+                         StatusHandler on_registered)
   {
-    const RelayPeers::Topic topic{application_name, key};
-    send(message::SubscribeRequest{Uuid::generate(), std::move(application_name), std::move(key), resume_after},
-         MessageType::kSubscribeResponse,
-         [on_done{std::move(on_done)}, on_history_lost{std::move(on_history_lost)}, topic,
-          relay{std::weak_ptr<RelayPeers>{_relay}}, durable{resume_after.has_value()}](
-           const error_code error, const message::Message* response)
+    if (!_connector || !tcp::state_fits_frame(application_name.size(), key.size()))
+    {
+      if (on_registered)
+      {
+        on_registered(_connector ? asio::error::message_size : asio::error::operation_aborted, false);
+      }
+      return;
+    }
+    const entity::ConfigKey topic{std::move(application_name), std::move(key)};
+    auto watch{std::make_shared<Watch>(Watch{Subscription{std::move(apply)}, std::move(on_registered)})};
+    if (_relay && _watches.contains(topic))
+    {
+      _relay->track(topic, false);
+    }
+    _watches.insert_or_assign(topic, watch);
+    if (is_connected())
+    {
+      register_watch(topic, watch);
+    }
+  }
+
+  void Client::register_watch(const entity::ConfigKey& topic, const std::shared_ptr<Watch>& watch)
+  {
+    const message::SubscribeRequest request{Uuid::generate(), topic.first, topic.second, watch->subscription.accepted()};
+    send(request, MessageType::kSubscribeResponse,
+         [weak{weak_from_this()}, topic, watch](const error_code error, const message::Message* response)
          {
-           if (!error && response->type() == MessageType::kHistoryLostResponse)
+           const auto self{weak.lock()};
+           if (!self || !self->is_connected())
            {
-             if (on_history_lost)
-             {
-               on_history_lost(static_cast<const message::HistoryLostResponse&>(*response).minimum_cursor());
-             }
-             if (on_done)
-             {
-               on_done({}, false);
-             }
              return;
            }
-           const bool success{!error && static_cast<const message::SubscribeResponse&>(*response).success()};
-           if (const auto peers{relay.lock()}; peers && success)
+           const auto entry{self->_watches.find(topic)};
+           if (entry == self->_watches.end() || entry->second != watch)
            {
-             peers->track(topic, durable);
+             return;
            }
-           if (on_done)
+           if (error && error != ClientError::kWrongShard && error != asio::error::message_size)
            {
-             on_done(error, success);
+             // A lost SUBSCRIBE response leaves the server-side registration uncertain.
+             self->_session->close();
+             return;
+           }
+           watch->active = !error && static_cast<const message::SubscribeResponse&>(*response).success();
+           if (!watch->active)
+           {
+             self->_watches.erase(entry);
+           }
+           else if (self->_relay)
+           {
+             self->_relay->track(topic, true);
+           }
+           if (watch->on_registered)
+           {
+             watch->on_registered(error, watch->active);
            }
          });
   }
 
+  void Client::restore_watches()
+  {
+    // A synchronous send failure can close the session and reenter user code.
+    const auto watches{_watches};
+    for (const auto& [topic, watch] : watches)
+    {
+      if (!is_connected())
+      {
+        break;
+      }
+      register_watch(topic, watch);
+    }
+  }
+
   void Client::unsubscribe(std::string application_name, std::string key, StatusHandler on_done)
   {
-    const RelayPeers::Topic topic{application_name, key};
+    const entity::ConfigKey topic{application_name, key};
+    _watches.erase(topic);
+    if (_relay)
+    {
+      _relay->track(topic, false);
+    }
+    if (!is_connected())
+    {
+      if (on_done)
+      {
+        on_done({}, true);
+      }
+      return;
+    }
     send(message::UnsubscribeRequest{Uuid::generate(), std::move(application_name), std::move(key)},
-         MessageType::kUnsubscribeResponse,
-         [topic, relay{std::weak_ptr<RelayPeers>{_relay}}, on_done{std::move(on_done)}](
-           const error_code error, const message::Message* response)
-         {
-           const bool success{!error && static_cast<const message::UnsubscribeResponse&>(*response).success()};
-           if (const auto peers{relay.lock()}; peers && success)
-           {
-             peers->track(topic, false);
-           }
-           if (on_done)
-           {
-             on_done(error, success);
-           }
-         });
+         MessageType::kUnsubscribeResponse, status_handler<message::UnsubscribeResponse>(std::move(on_done)));
   }
 
   void Client::send(const message::Message& request, const MessageType response_type, ResponseHandler on_done,
@@ -441,15 +488,18 @@ namespace cipple::client
 
   void Client::deliver(tcp::Session& session, const message::DispatchRequest& dispatch)
   {
-    bool handled{false};
-    if (_handlers.on_delivery)
+    const auto& state{dispatch.state()};
+    const auto found{_watches.find({state.application_name(), state.key()})};
+    if (found == _watches.end() || !found->second->active)
     {
-      handled = _handlers.on_delivery(dispatch);
+      return;
     }
-    else if (_handlers.on_update)
+    // The application may unsubscribe or replace itself inside the callback.
+    const auto watch{found->second};
+    const bool handled{watch->subscription.accept(state)};
+    if (!handled && _handlers.on_rejected)
     {
-      _handlers.on_update(dispatch.entity());
-      handled = true;
+      _handlers.on_rejected(state);
     }
     if (_session.get() == &session && session.is_open()
       && session.async_send(message::DispatchResponse{dispatch.uuid(), handled}))
@@ -503,6 +553,11 @@ namespace cipple::client
     }
     if (message.type() == MessageType::kRetryResponse)
     {
+      if (pending->second.type == MessageType::kSubscribeResponse)
+      {
+        session.close();
+        return;
+      }
       if (!pending->second.retryable)
       {
         auto failed{_pending.extract(pending)};
@@ -514,11 +569,7 @@ namespace cipple::client
       return;
     }
 
-    const bool expected_response{
-      message.type() == pending->second.type
-      || (pending->second.type == MessageType::kSubscribeResponse
-        && message.type() == MessageType::kHistoryLostResponse)
-    };
+    const bool expected_response{message.type() == pending->second.type};
     auto completed{_pending.extract(pending)};
     if (expected_response)
     {

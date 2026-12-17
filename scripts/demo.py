@@ -41,10 +41,10 @@ def wait_listening(port, process):
 
 
 class Watcher:
-    def __init__(self, stack, client, port, state, log):
+    def __init__(self, stack, client, port, log):
         stderr = stack.enter_context(log.open("w", encoding="utf-8"))
         self.process = subprocess.Popen(
-            [str(client), "--state", str(state), str(port), "subscribe", "demo", "feature"],
+            [str(client), str(port), "subscribe", "demo", "feature"],
             stdout=subprocess.PIPE, stderr=stderr, text=True, encoding="utf-8",
         )
         stack.callback(stop, self.process)
@@ -71,7 +71,6 @@ class Watcher:
 def run_demo(server, client, directory):
     ports = reserve_ports(6)
     application_ports, raft_ports = ports[:3], ports[3:]
-    state = directory / "subscriber.db"
 
     def run_client(index, command, *args):
         ordered = [application_ports[index]] + [port for port in application_ports if port != application_ports[index]]
@@ -103,7 +102,7 @@ def run_demo(server, client, directory):
             wait_listening(port, replica)
         print(f"Started 3 replicas on {application_ports}")
 
-        subscriber = Watcher(stack, client, application_ports[1], state, directory / "subscriber-first.log")
+        subscriber = Watcher(stack, client, application_ports[1], directory / "subscriber-first.log")
         subscriber.expect("Subscribed")
         checked(0, "put", "mode=canary")
         subscriber.expect("mode=canary")
@@ -118,11 +117,12 @@ def run_demo(server, client, directory):
         if deleted.returncode != 1 or "Configuration not found" not in deleted.stderr:
             raise RuntimeError("GET did not observe the committed deletion")
 
-        resumed = Watcher(stack, client, application_ports[2], state, directory / "subscriber-resumed.log")
+        resumed = Watcher(stack, client, application_ports[2], directory / "subscriber-resumed.log")
         resumed.expect("Subscribed")
-        resumed.expect("mode=canary;region=local")
-        resumed.expect("<deleted>")
-        print("The same durable subscription caught up at replica 3.")
+        resumed.expect("<absent>")
+        checked(0, "put", "mode=production")
+        resumed.expect("mode=production")
+        print("A fresh subscriber at replica 3 observed absence and then the recreated configuration.")
 
 
 def main():

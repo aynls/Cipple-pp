@@ -1,8 +1,7 @@
 #pragma once
-#include <cstdint>
 #include <memory>
 
-#include "entity/entity_message.hpp"
+#include "entity/configuration_state.hpp"
 #include "protocol/message.hpp"
 
 namespace cipple::tcp
@@ -12,15 +11,12 @@ namespace cipple::tcp
 
 namespace cipple::message
 {
-  // 实体和分发序号。实时分发的序号为 0。
   class DispatchRequest final : public Message
   {
   public:
-    DispatchRequest(Uuid uuid, entity::EntityMessage entity, std::int64_t sequence);
+    DispatchRequest(Uuid uuid, entity::ConfigurationState state) noexcept;
 
-    const entity::EntityMessage& entity() const noexcept;
-    std::int64_t sequence() const noexcept;
-
+    const entity::ConfigurationState& state() const noexcept;
     static std::unique_ptr<DispatchRequest> decode(tcp::BufferReader& reader);
 
   protected:
@@ -28,8 +24,6 @@ namespace cipple::message
 
   private:
     friend class RelayDispatch;
-
-    entity::EntityMessage _entity;
-    std::int64_t _sequence;
+    entity::ConfigurationState _state;
   };
 }

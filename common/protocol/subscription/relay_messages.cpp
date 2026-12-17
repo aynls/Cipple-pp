@@ -158,7 +158,7 @@ namespace cipple::message
       , _deliver_local{deliver_local}
       , _targets{std::move(targets)}
   {
-    if (_dispatch.sequence() <= 0 || _targets.empty() || _targets.size() > kMaxRelaySlots
+    if (_targets.empty() || _targets.size() > kMaxRelaySlots
       || std::set<Uuid>{_targets.begin(), _targets.end()}.size() != _targets.size())
     {
       throw std::invalid_argument{"invalid relay dispatch"};

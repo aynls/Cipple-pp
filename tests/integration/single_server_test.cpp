@@ -9,13 +9,14 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <utility>
 #include <vector>
 
 #include "client.hpp"
-#include "entity/entity_message.hpp"
+#include "entity/configuration_state.hpp"
 #include "raft/raft_node.hpp"
 #include "server.hpp"
 #include "storage/sqlite_storage.hpp"
@@ -26,7 +27,7 @@ namespace
   using boost::system::error_code;
   using cipple::Uuid;
   using cipple::client::Client;
-  using cipple::entity::EntityMessage;
+  using cipple::entity::ConfigurationState;
   using cipple::raft::RaftOptions;
   using cipple::server::Server;
   using cipple::storage::SqliteStorage;
@@ -135,15 +136,19 @@ namespace
   TEST_F(SingleServerTest, WritesReadsAndPushesCommittedChanges)
   {
     start_server();
-    std::vector<EntityMessage> events;
+    std::vector<ConfigurationState> events;
     const auto writer{Client::start(_io, _server->local_endpoint())};
-    const auto reader{
-      Client::start(_io, _server->local_endpoint(), {
-                      .on_update = [&](const EntityMessage& event) { events.push_back(event); },
-                    })
-    };
-    ASSERT_TRUE(run_until([&] { return writer->is_connected() && reader->is_connected(); }));
-    ASSERT_EQ(request<bool>([&](auto done) { reader->subscribe("app", "key", std::move(done)); }), true);
+    const auto reader{Client::start(_io, _server->local_endpoint())};
+    ASSERT_EQ(request<bool>([&](auto done)
+    {
+      reader->subscribe("app", "key", [&](const ConfigurationState& state)
+      {
+        events.push_back(state);
+        return true;
+      }, std::move(done));
+    }), true);
+    ASSERT_TRUE(run_until([&] { return writer->is_connected() && events.size() == 1; }));
+    EXPECT_FALSE(events.front().value());
     ASSERT_TRUE(reads(*reader, std::nullopt));
 
     const auto uuid{Uuid::generate()};
@@ -151,23 +156,24 @@ namespace
     ASSERT_EQ(request<bool>([&](auto done) { writer->put("app", "key", value, std::move(done), uuid); }), true);
     ASSERT_TRUE(SqliteStorage{_db}.find_message(uuid));
     ASSERT_TRUE(reads(*reader, value));
-    ASSERT_TRUE(run_until([&] { return events.size() == 1; }));
-    EXPECT_EQ(events.front().uuid(), uuid);
-    EXPECT_EQ(std::get<EntityMessage::Update>(events.front().payload()).value, value);
+    ASSERT_TRUE(run_until([&] { return events.size() == 2; }));
+    EXPECT_TRUE(events.back().revision().modified());
+    EXPECT_EQ(events.back().value(), value);
 
     ASSERT_EQ(request<bool>([&](auto done) { writer->put("other", "key", "ignored", std::move(done)); }), true);
     ASSERT_TRUE(reads(*reader, value));
-    EXPECT_EQ(events.size(), 1);
+    EXPECT_EQ(events.size(), 2);
 
     ASSERT_EQ(request<bool>([&](auto done) { writer->erase("app", "key", std::move(done)); }), true);
     ASSERT_TRUE(reads(*reader, std::nullopt));
-    ASSERT_TRUE(run_until([&] { return events.size() == 2; }));
-    EXPECT_EQ(events.back().operation_type(), cipple::entity::OperationType::kDelete);
+    ASSERT_TRUE(run_until([&] { return events.size() == 3; }));
+    EXPECT_FALSE(events.back().value());
+    EXPECT_GT(events.back().revision().observed(), events[1].revision().observed());
 
     ASSERT_EQ(request<bool>([&](auto done) { reader->unsubscribe("app", "key", std::move(done)); }), true);
     ASSERT_EQ(request<bool>([&](auto done) { writer->put("app", "key", "", std::move(done)); }), true);
     ASSERT_TRUE(reads(*reader, std::string{}));
-    EXPECT_EQ(events.size(), 2);
+    EXPECT_EQ(events.size(), 3);
 
     // Reopen the file in a new server and query through a fresh connection.
     reader->stop();
@@ -177,6 +183,73 @@ namespace
     const auto fresh{Client::start(_io, _server->local_endpoint())};
     ASSERT_TRUE(run_until([&] { return fresh->is_connected(); }));
     EXPECT_TRUE(reads(*fresh, std::string{}));
+  }
+
+  TEST_F(SingleServerTest, RetriesRejectedCallbacksIndependentlyWithTheLatestState)
+  {
+    start_server();
+    unsigned rejected{0};
+    std::vector<std::optional<std::string>> slow;
+    std::vector<std::optional<std::string>> fast;
+    cipple::client::ClientHandlers handlers;
+    handlers.on_rejected = [&](const ConfigurationState& state)
+    {
+      EXPECT_EQ(state.key(), "slow");
+      ++rejected;
+    };
+    const auto client{Client::start(_io, _server->local_endpoint(), std::move(handlers))};
+    client->subscribe("app", "slow", [&](const ConfigurationState& state)
+    {
+      slow.push_back(state.value());
+      if (slow.size() == 1)
+      {
+        throw std::runtime_error{"application failed to install state"};
+      }
+      return slow.size() > 2;
+    });
+    client->subscribe("app", "fast", [&](const ConfigurationState& state)
+    {
+      fast.push_back(state.value());
+      return true;
+    });
+    ASSERT_TRUE(run_until([&] { return rejected == 1 && fast.size() == 1; }));
+    EXPECT_FALSE(slow.front());
+    EXPECT_FALSE(fast.front());
+    ASSERT_EQ(request<bool>([&](auto done) { client->put("app", "slow", "latest", std::move(done)); }), true);
+    ASSERT_EQ(request<bool>([&](auto done) { client->put("app", "fast", "ready", std::move(done)); }), true);
+    ASSERT_TRUE(run_until([&] { return slow.size() == 3 && fast.size() == 2; }));
+    EXPECT_EQ(rejected, 2);
+    EXPECT_EQ(fast.back(), "ready");
+    EXPECT_EQ(slow.back(), "latest");
+    EXPECT_TRUE(client->is_connected());
+    client->stop();
+  }
+
+  TEST_F(SingleServerTest, CanUnsubscribeAndRegisterAgainFromInsideTheCallback)
+  {
+    start_server();
+    const auto client{Client::start(_io, _server->local_endpoint())};
+    unsigned initial{0};
+    std::vector<std::optional<std::string>> replacement;
+    client->subscribe("app", "key", [&](const ConfigurationState& state)
+    {
+      EXPECT_FALSE(state.value());
+      ++initial;
+      client->unsubscribe("app", "key", {});
+      client->subscribe("app", "key", [&](const ConfigurationState& next)
+      {
+        replacement.push_back(next.value());
+        return true;
+      });
+      return true;
+    });
+    ASSERT_TRUE(run_until([&] { return replacement.size() == 1; }));
+    EXPECT_FALSE(replacement.front());
+    ASSERT_EQ(request<bool>([&](auto done) { client->put("app", "key", "ready", std::move(done)); }), true);
+    ASSERT_TRUE(run_until([&] { return replacement.size() == 2; }));
+    EXPECT_EQ(replacement.back(), "ready");
+    EXPECT_EQ(initial, 1);
+    client->stop();
   }
 
   TEST_F(SingleServerTest, ReadsLatestOverwriteAfterReopen)

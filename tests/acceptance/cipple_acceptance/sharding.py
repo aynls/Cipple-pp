@@ -94,7 +94,7 @@ def check_wrong_shard(deployment: Deployment) -> uuid.UUID:
             get_request(rpc, app, key),
             put_request(rpc, app, key, b"wrong shard"),
             delete_request(rpc, app, key),
-            subscribe_request(rpc, app, key, resume_after=0),
+            subscribe_request(rpc, app, key),
             unsubscribe_request(rpc, app, key),
         ):
             kind, reply_id, fields = decode_body(conn.request(request))
@@ -126,7 +126,7 @@ def check_routing_and_failover(deployment: Deployment) -> None:
         assert deployment.event(node, rejected_event) == [], f"node {node} applied a rejected write"
 
     watcher = deployment.command(deployment.client_args(
-        "subscribe", FIRST_KEY, "--state", str(deployment.directory / "subscriber.db")))
+        "subscribe", FIRST_KEY))
     try:
         assert watcher.wait_for("first-shard", 10, "stdout"), watcher.text()
         assert watcher.wait_for(f"Connected to 127.0.0.1:{deployment.app_ports[0]}", 10, "stderr"), watcher.text()

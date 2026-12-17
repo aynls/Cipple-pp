@@ -434,14 +434,9 @@ namespace cipple::storage
 
     bool fits_read_response(const EntityMessage& message) noexcept
     {
-      // Until subscriptions use the same encoding, the dispatch frame is the larger one.
-      constexpr std::size_t overhead{1 + 16 + 16 + 3 * 8 + 6 + 8 + 8};
-      auto size{overhead + message.application_name().size() + message.key().size()};
-      if (const auto* full{std::get_if<EntityMessage::Update>(&message.payload())})
-      {
-        size += 8 + full->value.size();
-      }
-      return size <= tcp::kDefaultMaxFrameLength;
+      const auto* full{std::get_if<EntityMessage::Update>(&message.payload())};
+      return tcp::state_fits_frame(message.application_name().size(), message.key().size(),
+                                   full ? std::optional{full->value.size()} : std::nullopt);
     }
 
     void insert_raft_message(sqlite3* db, const EntityMessage& message, const std::int64_t sequence)

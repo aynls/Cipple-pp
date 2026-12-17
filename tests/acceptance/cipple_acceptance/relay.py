@@ -27,7 +27,7 @@ def relay_status(token: uuid.UUID, ready: bool) -> bytes:
 def subscribe(stack: ExitStack, port: int, listener: int = 0) -> Conn:
     control = stack.enter_context(closing(Conn("127.0.0.1", port, timeout=8)))
     control.send(frame(RELAY_ADVERTISE, uuid.uuid4(), struct.pack(">II", listener, 8 if listener else 0)))
-    response = control.request(subscribe_request(uuid.uuid4(), *TOPIC, resume_after=0))
+    response = control.request(subscribe_request(uuid.uuid4(), *TOPIC, known=(0, 0)))
     assert decode_bool_response(response, SUBSCRIBE_RESPONSE)
     return control
 
@@ -71,13 +71,13 @@ def run_relay(server: Path, client: Path, work: Path, env: dict[str, str]) -> li
         publisher = launch(client, endpoint, "put", "relay", "config", value)
         assert publisher.finish(8) == 0, publisher.text()
 
-    status, detail = "pass", "组员走单跳转发，过半超时后更换队长，旧回执不能推进游标。"
+    status, detail = "pass", "组员走单跳转发，过半超时后更换队长，旧回执不能确认新投递。"
     try:
         with ExitStack() as stack:
             service = launch(server, str(port), "server.db")
             stack.callback(service.kill)
             assert service.wait_for("Listening on", 8), service.text()
-            captain = launch(client, "--state", "captain.db", "--relay-port", "0",
+            captain = launch(client, "--relay-port", "0",
                              endpoint, "subscribe", "relay", "config")
             stack.callback(captain.kill)
             assert captain.wait_for("Subscribed", 8, "stdout"), captain.text()
@@ -89,7 +89,7 @@ def run_relay(server: Path, client: Path, work: Path, env: dict[str, str]) -> li
             deliveries = [decode_dispatch(peer.read_frame()) for peer in peers]
             original = deliveries[0]
             assert all(item == original for item in deliveries)
-            assert original.entity.value == value.encode() and original.sequence > 0
+            assert original.state.value == value.encode() and original.state.modified > 0
             assert captain.wait_for(value, 5, "stdout"), captain.text()
             controls[0].send(dispatch_response(original.uuid, True))
 
@@ -101,13 +101,13 @@ def run_relay(server: Path, client: Path, work: Path, env: dict[str, str]) -> li
                 assert kind == RELAY_ROUTE and (route.blob(), route.blob()) == TOPIC
                 assert route.blob() == b"" and route.i32() == 0
             for control, retry in zip(controls[1:], retries):
-                assert retry.uuid != original.uuid and retry.entity == original.entity
-                assert retry.sequence == original.sequence
+                assert retry.uuid != original.uuid and retry.state.value == original.state.value
+                assert retry.state.modified == original.state.modified
                 control.send(dispatch_response(original.uuid, True))
 
             publish("after-recovery")
             direct = read_direct(controls[0], [])
-            assert direct.entity.value == b"after-recovery"
+            assert direct.state.value == b"after-recovery"
             controls[0].send(dispatch_response(direct.uuid, True))
             for control, auth in zip(controls[1:], authorizations):
                 try:
@@ -118,7 +118,7 @@ def run_relay(server: Path, client: Path, work: Path, env: dict[str, str]) -> li
             for control, retry in zip(controls[1:], retries):
                 control.send(dispatch_response(retry.uuid, True))
                 direct = read_direct(control, [])
-                assert direct.entity.value == b"after-recovery" and direct.sequence > retry.sequence
+                assert direct.state.value == b"after-recovery" and direct.state.modified > retry.state.modified
                 control.send(dispatch_response(direct.uuid, True))
             observations.append("3 个组员从队长收到同一投递，2 个超时组员经新的投递 ID 恢复。")
     except Exception:

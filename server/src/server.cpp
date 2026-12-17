@@ -23,7 +23,6 @@
 #include <vector>
 
 #include "binary/buffer_writer.hpp"
-#include "protocol/cluster/history_lost_response.hpp"
 #include "protocol/cluster/retry_response.hpp"
 #include "protocol/cluster/wrong_shard_response.hpp"
 #include "protocol/configuration/delete_request.hpp"
@@ -253,7 +252,7 @@ namespace cipple::server
             {
               self->_subscriptions->wake(changed);
             }
-            self->schedule_replay();
+            self->schedule_dispatch();
           }
         });
       });
@@ -351,7 +350,7 @@ namespace cipple::server
                               self->_subscriptions->detach(id);
                               if (self->_acceptor.is_open())
                               {
-                                self->schedule_replay();
+                                self->schedule_dispatch();
                               }
                             }
                           })
@@ -434,9 +433,9 @@ namespace cipple::server
     }
   }
 
-  void Server::schedule_replay() noexcept
+  void Server::schedule_dispatch() noexcept
   {
-    if (_replay_scheduled || !_subscriptions->has_ready())
+    if (_dispatch_scheduled || !_subscriptions->has_ready())
     {
       return;
     }
@@ -446,17 +445,17 @@ namespace cipple::server
       {
         if (const auto self{weak.lock()}; self && self->_acceptor.is_open())
         {
-          self->_replay_scheduled = false;
-          self->_subscriptions->replay_ready();
-          self->schedule_replay();
+          self->_dispatch_scheduled = false;
+          self->_subscriptions->dispatch_ready();
+          self->schedule_dispatch();
           self->schedule_recovery();
         }
       });
-      _replay_scheduled = true;
+      _dispatch_scheduled = true;
     }
     catch (const std::exception& error)
     {
-      std::cerr << "Scheduling subscription replay failed: " << error.what() << '\n';
+      std::cerr << "Scheduling subscription dispatch failed: " << error.what() << '\n';
     }
   }
 
@@ -474,7 +473,7 @@ namespace cipple::server
       {
         if (const auto self{weak.lock()}; self && !error && self->_acceptor.is_open())
         {
-          self->schedule_replay();
+          self->schedule_dispatch();
         }
       });
     }
@@ -492,7 +491,7 @@ namespace cipple::server
       if (const auto self{weak.lock()}; self && !error && self->_acceptor.is_open())
       {
         self->_subscriptions->expire();
-        self->schedule_replay();
+        self->schedule_dispatch();
         self->check_delivery_deadlines();
       }
     });
@@ -517,18 +516,18 @@ namespace cipple::server
       case MessageType::kSubscribeRequest:
         {
           const auto& request{static_cast<const message::SubscribeRequest&>(message)};
-          const auto floor{_machine->reader().journal_floor(request.application_name(), request.key())};
-          if (request.resume_after() && *request.resume_after() < floor)
+          if (const auto known{request.known()}; known && known->observed() > _machine->reader().raft_applied_index())
           {
-            send(session, message::HistoryLostResponse{request.uuid(), floor});
+            // A lagging replica cannot distinguish a missing key from a future creation.
+            send(session, message::RetryResponse{request.uuid()});
             break;
           }
           const ConfigKey key{request.application_name(), request.key()};
-          _subscriptions->subscribe(connection_id, key, request.resume_after());
+          _subscriptions->subscribe(connection_id, key, request.known());
           if (send(session, message::SubscribeResponse{request.uuid(), true}))
           {
             _subscriptions->enable_relay(connection_id, key);
-            schedule_replay();
+            schedule_dispatch();
           }
           break;
         }
@@ -537,14 +536,14 @@ namespace cipple::server
           const auto& request{static_cast<const message::UnsubscribeRequest&>(message)};
           _subscriptions->unsubscribe(connection_id, {request.application_name(), request.key()});
           send(session, message::UnsubscribeResponse{request.uuid(), true});
-          schedule_replay();
+          schedule_dispatch();
           break;
         }
       case MessageType::kDispatchResponse:
         {
           const auto& reply{static_cast<const message::DispatchResponse&>(message)};
           _subscriptions->acknowledge(connection_id, reply.uuid(), reply.success());
-          schedule_replay();
+          schedule_dispatch();
           break;
         }
       case MessageType::kRelayAdvertise:
@@ -557,7 +556,7 @@ namespace cipple::server
         {
           const auto& status{static_cast<const message::RelayStatus&>(message)};
           _subscriptions->relay_status(connection_id, status.uuid(), status.ready());
-          schedule_replay();
+          schedule_dispatch();
           break;
         }
       case MessageType::kHeartbeatRequest:

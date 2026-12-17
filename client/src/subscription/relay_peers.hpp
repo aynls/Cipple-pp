@@ -39,7 +39,7 @@ namespace cipple::client
 
     void start(bool ipv6, std::optional<std::uint16_t> port, std::uint16_t slots);
     void stop() noexcept;
-    void track(Topic topic, bool durable);
+    void track(Topic topic, bool subscribed);
     void route(const message::RelayRoute& request);
     void revoke(const Uuid& token) noexcept;
     void forward(const message::RelayDispatch& batch);

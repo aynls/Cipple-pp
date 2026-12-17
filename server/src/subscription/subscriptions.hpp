@@ -12,8 +12,8 @@
 #include <vector>
 
 #include "entity/configuration_state.hpp"
-#include "entity/entity_message.hpp"
 #include "protocol/frame_codec.hpp"
+#include "uuid.hpp"
 
 namespace cipple::message
 {
@@ -46,7 +46,7 @@ namespace cipple::server
     void relay_status(std::uint64_t id, const Uuid& token, bool ready);
     void detach(std::uint64_t id) noexcept;
     void stop() noexcept;
-    void subscribe(std::uint64_t id, ConfigKey key, std::optional<std::int64_t> cursor);
+    void subscribe(std::uint64_t id, ConfigKey key, std::optional<entity::StateRevision> known);
     void enable_relay(std::uint64_t id, const ConfigKey& key);
     void unsubscribe(std::uint64_t id, const ConfigKey& key) noexcept;
     void acknowledge(std::uint64_t id, const Uuid& reply_id, bool success);
@@ -54,7 +54,7 @@ namespace cipple::server
     void wake(const ConfigKey& key);
     void wake_all();
     bool has_ready() const noexcept;
-    void replay_ready() noexcept;
+    void dispatch_ready() noexcept;
     void expire() noexcept;
     std::optional<std::chrono::steady_clock::time_point> recovery_due() const noexcept;
 
@@ -66,20 +66,22 @@ namespace cipple::server
     struct PendingDelivery
     {
       Uuid reply_id;
-      std::int64_t sequence;
+      entity::StateRevision revision;
       Clock::time_point deadline;
     };
 
     struct Subscription
     {
-      std::int64_t cursor;
-      bool durable;
+      std::optional<entity::StateRevision> acknowledged;
       std::optional<PendingDelivery> pending;
       std::uint64_t generation;
       std::uint64_t branch{0};
       Clock::time_point link_after{};
       Clock::time_point captain_after{};
       std::optional<Uuid> link;
+      Clock::time_point retry_after{};
+      std::chrono::milliseconds backoff{250};
+      bool dirty{false};
       bool retry{false};
       bool queued{false};
       bool waiting{false};
@@ -135,14 +137,6 @@ namespace cipple::server
       ConnectionId id;
       ConfigKey key;
       std::uint64_t generation;
-      std::int64_t cursor;
-    };
-
-    struct PreparedRecovery
-    {
-      Uuid attempt;
-      std::int64_t sequence;
-      tcp::EncodedFrame frame;
     };
 
     void disconnect(ConnectionId id) noexcept;
@@ -160,17 +154,14 @@ namespace cipple::server
     void refill_recovery_queue();
     void drain_recovery();
     void finish_rounds(Clock::time_point now);
-    void enqueue_replay(ConnectionId id, const ConfigKey& key, std::int64_t cursor);
-    void cancel_replay(ConnectionId id, const ConfigKey& key, std::int64_t cursor) noexcept;
-    void replay_group(const ConfigKey& key, std::int64_t cursor, const Recipients& recipients) noexcept;
-    void relay_group(const ConfigKey& key, std::int64_t cursor, const Recipients& recipients,
-                     const entity::EntityMessage& version,
-                     std::int64_t sequence, const Uuid& reply_id, tcp::EncodedFrame& direct, Recipients& sent);
+    void dispatch_group(const ConfigKey& key, Recipients& recipients) noexcept;
+    void relay_group(const ConfigKey& key, const Recipients& recipients, const entity::ConfigurationState& state,
+                     const Uuid& reply_id, tcp::EncodedFrame& direct, Recipients& sent);
 
     storage::SqliteStorage& _reader;
     std::unordered_map<ConnectionId, Connection> _connections;
     std::map<ConfigKey, Recipients> _subscribers;
-    std::map<ConfigKey, std::map<std::int64_t, Recipients>> _ready;
+    std::map<ConfigKey, Recipients> _ready;
     std::map<ConfigKey, std::map<std::uint64_t, Branch>> _branches;
     std::unordered_map<Uuid, Link> _links;
     std::unordered_map<Uuid, Round> _rounds;
@@ -179,7 +170,6 @@ namespace cipple::server
     bool _stopping{false};
     std::deque<RecoveryTask> _recovery_queue;
     std::size_t _recovery_waiters{0};
-    std::optional<PreparedRecovery> _prepared;
     std::optional<Clock::time_point> _recovery_due;
     double _bytes_per_second;
     double _burst_bytes;

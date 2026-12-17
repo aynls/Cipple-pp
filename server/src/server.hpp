@@ -73,7 +73,7 @@ namespace cipple::server
     void on_message(std::uint64_t connection_id, tcp::Session& session, const message::Message& message);
     std::optional<std::uint32_t> wrong_shard(const message::Message& message) const noexcept;
     void submit(tcp::Session& session, const message::Message& command);
-    void schedule_replay() noexcept;
+    void schedule_dispatch() noexcept;
     void schedule_recovery() noexcept;
     void check_delivery_deadlines();
 
@@ -89,6 +89,6 @@ namespace cipple::server
     boost::asio::ip::tcp::endpoint _local_endpoint;
     std::uint64_t _next_connection_id{0};
     std::size_t _pending_reads{0};
-    bool _replay_scheduled{false};
+    bool _dispatch_scheduled{false};
   };
 }

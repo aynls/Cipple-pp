@@ -4,6 +4,7 @@
 #include <optional>
 #include <string>
 
+#include "entity/configuration_state.hpp"
 #include "protocol/message.hpp"
 
 namespace cipple::tcp
@@ -13,16 +14,16 @@ namespace cipple::tcp
 
 namespace cipple::message
 {
-  // 在当前 TCP 会话上订阅。游标 -1 表示实时订阅，非负值表示持久回放。
+  // No revision on a fresh subscription. Reconnects carry the last applied state.
   class SubscribeRequest final : public Message
   {
   public:
     SubscribeRequest(Uuid uuid, std::string application_name, std::string key,
-                     std::optional<std::int64_t> resume_after = std::nullopt);
+                     std::optional<entity::StateRevision> known = std::nullopt);
 
     const std::string& application_name() const noexcept;
     const std::string& key() const noexcept;
-    std::optional<std::int64_t> resume_after() const noexcept;
+    std::optional<entity::StateRevision> known() const noexcept;
 
     static std::unique_ptr<SubscribeRequest> decode(tcp::BufferReader& reader);
 
@@ -32,6 +33,6 @@ namespace cipple::message
   private:
     std::string _application_name;
     std::string _key;
-    std::optional<std::int64_t> _resume_after;
+    std::optional<entity::StateRevision> _known;
   };
 }

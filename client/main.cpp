@@ -23,10 +23,8 @@
 
 #include "client.hpp"
 #include "entity/configuration_state.hpp"
-#include "protocol/subscription/dispatch_request.hpp"
 #include "protocol/subscription/relay_messages.hpp"
 #include "sharding/shard_layout.hpp"
-#include "subscription/subscription_store.hpp"
 
 namespace
 {
@@ -34,9 +32,7 @@ namespace
   using asio::ip::tcp;
   using boost::system::error_code;
   using cipple::Uuid;
-  using cipple::client::AcceptedDelivery;
   using cipple::client::Client;
-  using cipple::client::SubscriptionStore;
 
   enum class Command
   {
@@ -60,11 +56,10 @@ namespace
     std::string application;
     std::string key;
     std::string value;
-    std::optional<std::string> state;
+    bool relay_member{false};
     std::optional<std::uint16_t> relay_port;
     std::optional<std::uint16_t> relay_slots;
     std::optional<Uuid> request_id;
-    std::optional<std::int64_t> resume_after;
     std::optional<std::uint64_t> unsubscribe_after;
     std::optional<std::chrono::milliseconds> heartbeat_interval;
     std::optional<std::filesystem::path> shard_layout;
@@ -182,6 +177,11 @@ namespace
     while (index < argc && std::string_view{argv[index]}.starts_with("--"))
     {
       const std::string_view flag{argv[index++]};
+      if (flag == "--relay-member")
+      {
+        options.relay_member = true;
+        continue;
+      }
       if (flag == "--verbose")
       {
         options.verbose = true;
@@ -195,10 +195,6 @@ namespace
       if (flag == "--shards")
       {
         options.shard_layout = std::filesystem::path{std::string{value}};
-      }
-      else if (flag == "--state")
-      {
-        options.state.emplace(value);
       }
       else if (flag == "--relay-port")
       {
@@ -237,15 +233,6 @@ namespace
           throw std::invalid_argument{"Heartbeat interval must be positive"};
         }
         options.heartbeat_interval = std::chrono::milliseconds{milliseconds};
-      }
-      else if (flag == "--resume-after")
-      {
-        const auto cursor{parse_integer<std::int64_t>(value, "Invalid subscription resume cursor")};
-        if (cursor < 0)
-        {
-          throw std::invalid_argument{"Subscription resume cursor must be non-negative"};
-        }
-        options.resume_after = cursor;
       }
       else if ((flag == "--selector" || flag == "--route") && (value == "ordered" || value == "hash"))
       {
@@ -305,20 +292,18 @@ namespace
       throw std::invalid_argument{"Invalid command or arguments"};
     }
 
-    if ((options.state || options.resume_after || options.unsubscribe_after || options.heartbeat_interval)
-      && options.command != Command::kSubscribe)
+    if ((options.relay_member || options.relay_port || options.unsubscribe_after || options.heartbeat_interval)
+        && options.command != Command::kSubscribe)
     {
-      throw std::invalid_argument{
-        "--state, --resume-after, --unsubscribe-after and --heartbeat-ms apply to subscriptions"
-      };
+      throw std::invalid_argument{"Relay, unsubscribe and heartbeat options apply to subscriptions"};
     }
     if (options.request_id && !writes_configuration(options.command))
     {
       throw std::invalid_argument{"--request-id requires a write command"};
     }
-    if ((options.relay_port && !options.state) || (options.relay_slots && !options.relay_port))
+    if (options.relay_slots && !options.relay_port)
     {
-      throw std::invalid_argument{"--relay-port requires --state and --relay-slots requires --relay-port"};
+      throw std::invalid_argument{"--relay-slots requires --relay-port"};
     }
     if (options.shard_layout)
     {
@@ -343,21 +328,13 @@ namespace
     {
       request_id = Uuid::generate();
     }
-    std::optional<SubscriptionStore> state;
-    if (options.state)
-    {
-      state.emplace(*options.state);
-    }
-
     asio::io_context context;
     asio::steady_timer deadline{context, options.timeout};
     asio::signal_set signals{context, SIGINT, SIGTERM};
     int result{1};
     std::shared_ptr<Client> client;
-    std::optional<std::int64_t> resume_override{options.resume_after};
     std::uint64_t deliveries{0};
     bool command_started{false};
-    bool history_lost{false};
     bool unsubscribing{false};
     bool finished{false};
 
@@ -522,7 +499,7 @@ namespace
           return;
         }
         const auto endpoint{client->remote_endpoint()};
-        if (options.verbose || options.endpoints.size() > 1 || state)
+        if (options.verbose || options.endpoints.size() > 1 || watching)
         {
           std::cerr << "Connected to " << *endpoint << '\n';
         }
@@ -547,62 +524,13 @@ namespace
           client->erase(options.application, options.key, on_status, *request_id);
           break;
         case Command::kSubscribe:
-        {
-          std::optional<std::int64_t> cursor;
-          if (state)
-          {
-            cursor = resume_override ? *resume_override
-              : state->cursor(options.application, options.key);
-          }
-          else if (options.resume_after)
-          {
-            cursor = *options.resume_after;
-          }
-          history_lost = false;
-          client->subscribe(options.application, options.key, [&](const error_code error, const bool success)
-          {
-            if (error)
-            {
-              if (client->is_connected())
-              {
-                report_error(error);
-              }
-            }
-            else if (!success)
-            {
-              if (!history_lost)
-              {
-                std::cerr << "Subscribe rejected\n";
-              }
-              finish(1);
-            }
-            else
-            {
-              deadline.cancel();
-              std::cout << "Subscribed" << std::endl;
-              if (options.unsubscribe_after && *options.unsubscribe_after == 0)
-              {
-                unsubscribe();
-              }
-            }
-          }, cursor, [&](const std::int64_t minimum_cursor)
-          {
-            if (finished)
-            {
-              return;
-            }
-            history_lost = true;
-            std::cerr << "Subscription history is unavailable at the requested cursor; minimum available cursor is "
-              << minimum_cursor << ". Use --resume-after " << minimum_cursor << " to continue.\n";
-          });
           break;
-        }
         }
       }
     };
 
     auto heartbeat_interval{options.heartbeat_interval};
-    if (state && !heartbeat_interval)
+    if (watching && !heartbeat_interval)
     {
       heartbeat_interval = std::chrono::seconds{1};
     }
@@ -620,63 +548,71 @@ namespace
                                      std::cerr << "Disconnected: " << error.message() << '\n';
                                    }
                                  },
-                                 .on_delivery = [&](const cipple::message::DispatchRequest& dispatch)
+                                 .on_rejected = [](const cipple::entity::ConfigurationState& rejected)
                                  {
-                                   if (finished)
-                                   {
-                                     return false;
-                                   }
-                                   try
-                                   {
-                                     const auto& version{dispatch.entity()};
-                                     if (!watching || version.application_name() != options.application || version.key()
-                                       != options.key)
-                                     {
-                                       throw std::runtime_error{"Received a version outside the current subscription"};
-                                     }
-                                     const auto accepted{
-                                       state
-                                         ? state->accept(dispatch)
-                                         : AcceptedDelivery{
-                                           true, true,
-                                           cipple::client::materialize_delivery(dispatch)
-                                         }
-                                     };
-                                     if (state && resume_override && dispatch.sequence() > *resume_override)
-                                     {
-                                       resume_override.reset();
-                                     }
-                                     if (accepted.first_seen)
-                                     {
-                                       if (accepted.current)
-                                       {
-                                         std::cout << (accepted.value ? *accepted.value : "<deleted>") << std::endl;
-                                       }
-                                       else
-                                       {
-                                         std::cerr << "Historical version " << version.uuid().to_string() << '\n';
-                                       }
-                                       ++deliveries;
-                                       if (options.unsubscribe_after && deliveries == *options.unsubscribe_after)
-                                       {
-                                         asio::post(context, unsubscribe);
-                                       }
-                                     }
-                                     return true;
-                                   }
-                                   catch (const std::exception& error)
-                                   {
-                                     std::cerr << "Delivery failed: " << error.what() << '\n';
-                                     finish(1);
-                                     return false;
-                                   }
+                                   std::cerr << "Application rejected revision " << rejected.revision().observed()
+                                     << "; awaiting retry\n";
                                  },
                                }, {
                                  .request_timeout = options.timeout, .connect_timeout = connect_timeout,
                                  .heartbeat_interval = heartbeat_interval,
-                                 .relay_member = state.has_value(), .relay_port = options.relay_port,
+                                 .relay_member = options.relay_member, .relay_port = options.relay_port,
                                  .relay_slots = options.relay_slots.value_or(16)
                                });
+    if (watching)
+    {
+      client->subscribe(options.application, options.key,
+        [&](const cipple::entity::ConfigurationState& state)
+        {
+          if (finished || unsubscribing)
+          {
+            return false;
+          }
+          if (options.verbose)
+          {
+            std::cerr << "Observed revision " << state.revision().observed() << '\n';
+          }
+          if (state.value())
+          {
+            std::cout << *state.value() << std::endl;
+          }
+          else
+          {
+            std::cout << "<absent>" << std::endl;
+          }
+          if (!std::cout)
+          {
+            return false;
+          }
+          ++deliveries;
+          if (options.unsubscribe_after && deliveries == *options.unsubscribe_after)
+          {
+            asio::post(context, unsubscribe);
+          }
+          return true;
+        },
+        [&](const error_code error, const bool success)
+        {
+          if (error)
+          {
+            report_error(error);
+          }
+          else if (!success)
+          {
+            std::cerr << "Subscribe rejected\n";
+            finish(1);
+          }
+          else
+          {
+            deadline.cancel();
+            std::cout << "Subscribed" << std::endl;
+            if (options.unsubscribe_after && *options.unsubscribe_after == 0)
+            {
+              unsubscribe();
+            }
+          }
+        });
+    }
     context.run();
     return result;
   }
@@ -694,12 +630,12 @@ int main(const int argc, char** argv)
     std::cerr << error.what() << '\n'
       << "Usage: cipple_client [OPTIONS] PORT|IP:PORT[,IP:PORT...] put APP KEY VALUE\n"
       "       cipple_client [OPTIONS] ENDPOINT get|delete APP KEY\n"
-      "       cipple_client [--state DB] [--resume-after N] [--unsubscribe-after COUNT] ENDPOINT subscribe APP KEY\n"
+      "       cipple_client [--unsubscribe-after COUNT] ENDPOINT subscribe APP KEY\n"
       "       cipple_client [OPTIONS] --shards FILE COMMAND APP KEY [ARGS...]\n"
       "Options: --shards FILE (route by APP and KEY; omit ENDPOINT), --selector ordered|hash (alias --route)\n"
       "         --timeout-ms MS, --verbose, --request-id UUID (write command)\n"
-      "         --heartbeat-ms MS (subscribe, defaults to 1000 with --state)\n"
-      "         --relay-port PORT (captain, 0 selects a port), --relay-slots N (default 16, max 64)\n"
+      "         --heartbeat-ms MS (subscribe, defaults to 1000)\n"
+      "         --relay-member, --relay-port PORT (captain, 0 selects a port), --relay-slots N (default 16, max 64)\n"
       "Shard mode uses only the selected shard's application endpoints; wrong-shard replies are fatal.\n"
       "Ctrl+C unsubscribes on the active subscription connection.\n";
     return 2;

@@ -28,11 +28,12 @@ def enc_str(b: bytearray, s: str):
     b += struct.pack(">Q", len(d)) + d
 
 
-def dec_str(buf: bytes, pos: int):
+def dec_bytes(buf: bytes, pos: int):
     (n,) = struct.unpack_from(">Q", buf, pos)
     pos += 8
-    s = buf[pos: pos + n].decode()
-    return s, pos + n
+    if n > len(buf) - pos:
+        raise ValueError("truncated state field")
+    return buf[pos: pos + n], pos + n
 
 
 def send_frame(sock: socket.socket, body: bytes):
@@ -56,33 +57,19 @@ def recv_frame(sock: socket.socket):
     return recv_exact(sock, ln)
 
 
-def parse_entity(buf: bytes, pos: int):
-    euuid = buf[pos: pos + 16]
-    pos += 16
-    op, pos = dec_str(buf, pos)
-    app, pos = dec_str(buf, pos)
-    key, pos = dec_str(buf, pos)
-    val = None
-    if op == "update":
-        val, pos = dec_str(buf, pos)
-    elif op == "delete":
-        pass
-    else:
-        raise ValueError("unknown op " + op)
-    (log_index,) = struct.unpack_from(">q", buf, pos)
-    pos += 8
-    return {"uuid": euuid, "op": op, "app": app, "key": key, "value": val, "log_index": log_index}, pos
-
-
 def parse_dispatch(body: bytes):
-    assert body[0] == T_DISPATCH_REQ
-    reply_uuid = body[1:17]
-    ent, pos = parse_entity(body, 17)
-    (sequence,) = struct.unpack_from(">q", body, pos)
-    pos += 8
-    if sequence < 0 or pos != len(body):
-        raise ValueError("invalid dispatch sequence or trailing bytes")
-    return reply_uuid, ent, sequence
+    if body[0] != T_DISPATCH_REQ:
+        raise ValueError("expected a state dispatch")
+    app, pos = dec_bytes(body, 17)
+    key, pos = dec_bytes(body, pos)
+    observed, modified = struct.unpack_from(">qq", body, pos)
+    pos += 16
+    value = None
+    if modified:
+        value, pos = dec_bytes(body, pos)
+    if not 0 <= modified <= observed or pos != len(body):
+        raise ValueError("invalid state revision or trailing bytes")
+    return body[1:17], {"app": app, "key": key, "value": value}, modified
 
 
 def put_encode(rid: bytes, app: str, key: str, value: str) -> bytes:
@@ -101,7 +88,7 @@ def sub_encode(rid: bytes, app: str, key: str) -> bytes:
     b += rid
     enc_str(b, app)
     enc_str(b, key)
-    b += struct.pack(">q", -1)
+    b += struct.pack(">qq", -1, 0)
     return bytes(b)
 
 
@@ -113,9 +100,9 @@ def dispatch_resp_encode(reply_uuid: bytes) -> bytes:
     return bytes(b)
 
 
-def parse_seq(value: str):
+def parse_seq(value: bytes):
     try:
-        return int(value.split(" ", 3)[1])
+        return int(value.split(b" ", 3)[1])
     except Exception:
         return None
 
@@ -183,7 +170,7 @@ def main():
                 if body[0] != T_DISPATCH_REQ:
                     continue
                 try:
-                    reply_uuid, ent, sequence = parse_dispatch(body)
+                    reply_uuid, ent, modified = parse_dispatch(body)
                 except Exception as e:
                     with lock:
                         errors.append(f"sub{idx}: dispatch parse {e}")
@@ -191,8 +178,8 @@ def main():
                 t_recv = int(time.time() * 1000)
                 t_recv_ns = time.perf_counter_ns()
                 send_frame(sk, dispatch_resp_encode(reply_uuid))
-                if (ent["app"] == a.app and ent["key"] == a.key
-                        and (ent["value"] or "").startswith(f"{t0} ")):
+                if (ent["app"] == a.app.encode() and ent["key"] == a.key.encode()
+                        and (ent["value"] or b"").startswith(f"{t0} ".encode())):
                     s = parse_seq(ent["value"])
                     if s is not None:
                         with lock:
@@ -201,7 +188,7 @@ def main():
                                     "attempt": reply_uuid.hex(),
                                     "t_recv": t_recv,
                                     "t_recv_ns": t_recv_ns,
-                                    "seq_server": sequence,
+                                    "modified": modified,
                                 }
         except Exception as e:
             with lock:
@@ -341,6 +328,7 @@ def main():
                                 "seq": seq,
                                 "subscriber": i,
                                 "delivery_id": r["attempt"],
+                                "modified": r["modified"],
                                 "req_uuid": recv.get(("req", seq), ""),
                                 "t_publish_ms": tp,
                                 "t_recv_ms": r["t_recv"],

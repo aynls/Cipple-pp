@@ -27,11 +27,6 @@ UNSUBSCRIBE_RESPONSE = 13
 DISPATCH_REQUEST = 16
 DISPATCH_RESPONSE = 17
 RETRY_RESPONSE = 18
-HISTORY_LOST_RESPONSE = 19
-
-OP_UPDATE = "update"
-OP_DELETE = "delete"
-
 
 class ProtocolError(Exception):
     pass
@@ -93,36 +88,6 @@ class Reader:
         return uuid.UUID(bytes=self.take(16))
 
 
-@dataclass
-class Entity:
-    uuid: uuid.UUID
-    op: str
-    application: bytes
-    key: bytes
-    value: bytes | None
-    log_index: int
-
-
-def decode_entity(reader: Reader) -> Entity:
-    msg_id = reader.uid()
-    op = reader.text()
-    application = reader.blob()
-    key = reader.blob()
-    value = None
-    if op == OP_UPDATE:
-        value = reader.blob()
-    elif op != OP_DELETE:
-        raise ProtocolError(f"unknown operation {op!r}")
-    return Entity(msg_id, op, application, key, value, reader.i64())
-
-
-@dataclass
-class Dispatch:
-    uuid: uuid.UUID
-    entity: Entity
-    sequence: int
-
-
 def decode_body(body: bytes) -> tuple[int, uuid.UUID, Reader]:
     if len(body) < 17:
         raise ProtocolError("frame body is shorter than type and uuid")
@@ -146,10 +111,10 @@ def subscribe_request(
         application: bytes,
         key: bytes,
         *,
-        resume_after: int | None = None,
+        known: tuple[int, int] | None = None,
 ) -> bytes:
-    cursor = -1 if resume_after is None else resume_after
-    return frame(SUBSCRIBE_REQUEST, msg_id, _str(application) + _str(key) + _i64(cursor))
+    observed, modified = (-1, 0) if known is None else known
+    return frame(SUBSCRIBE_REQUEST, msg_id, _str(application) + _str(key) + _i64(observed) + _i64(modified))
 
 
 def unsubscribe_request(msg_id: uuid.UUID, application: bytes, key: bytes) -> bytes:
@@ -158,17 +123,6 @@ def unsubscribe_request(msg_id: uuid.UUID, application: bytes, key: bytes) -> by
 
 def dispatch_response(msg_id: uuid.UUID, success: bool) -> bytes:
     return frame(DISPATCH_RESPONSE, msg_id, bytes([1 if success else 0]))
-
-
-def decode_dispatch(body: bytes) -> Dispatch:
-    msg_type, msg_id, reader = decode_body(body)
-    if msg_type != DISPATCH_REQUEST:
-        raise ProtocolError(f"expected dispatch, got type {msg_type}")
-    entity = decode_entity(reader)
-    sequence = reader.i64()
-    if sequence < 0 or reader.remaining():
-        raise ProtocolError("invalid dispatch sequence or trailing bytes")
-    return Dispatch(msg_id, entity, sequence)
 
 
 @dataclass
@@ -186,6 +140,22 @@ def decode_state(reader: Reader) -> State:
     if not 0 <= modified <= observed:
         raise ProtocolError("invalid configuration revision")
     return State(application, key, observed, modified, reader.blob() if modified else None)
+
+
+@dataclass
+class Dispatch:
+    uuid: uuid.UUID
+    state: State
+
+
+def decode_dispatch(body: bytes) -> Dispatch:
+    msg_type, msg_id, reader = decode_body(body)
+    if msg_type != DISPATCH_REQUEST:
+        raise ProtocolError(f"expected dispatch, got type {msg_type}")
+    state = decode_state(reader)
+    if reader.remaining():
+        raise ProtocolError("trailing bytes in dispatch")
+    return Dispatch(msg_id, state)
 
 
 def decode_get(body: bytes) -> State:

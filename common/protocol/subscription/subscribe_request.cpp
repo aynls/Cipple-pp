@@ -10,20 +10,16 @@ namespace cipple::message
 {
   namespace
   {
-    constexpr std::int64_t kLiveSubscription{-1};
+    constexpr std::int64_t kUnknown{-1};
   }
 
   SubscribeRequest::SubscribeRequest(const Uuid uuid, std::string application_name, std::string key,
-                                     const std::optional<std::int64_t> resume_after)
+                                     const std::optional<entity::StateRevision> known)
     : Message{MessageType::kSubscribeRequest, uuid}
       , _application_name{std::move(application_name)}
       , _key{std::move(key)}
-      , _resume_after{resume_after}
+      , _known{known}
   {
-    if (_resume_after&& * _resume_after<0)
-    {
-      throw std::invalid_argument{"negative subscription cursor"};
-    }
   }
 
   const std::string& SubscribeRequest::application_name() const noexcept
@@ -36,16 +32,24 @@ namespace cipple::message
     return _key;
   }
 
-  std::optional<std::int64_t> SubscribeRequest::resume_after() const noexcept
+  std::optional<entity::StateRevision> SubscribeRequest::known() const noexcept
   {
-    return _resume_after;
+    return _known;
   }
 
   void SubscribeRequest::encode_fields(tcp::BufferWriter& writer) const
   {
     writer.write_string(_application_name);
     writer.write_string(_key);
-    writer.write_i64(_resume_after.value_or(kLiveSubscription));
+    if (_known)
+    {
+      _known->encode(writer);
+    }
+    else
+    {
+      writer.write_i64(kUnknown);
+      writer.write_i64(0);
+    }
   }
 
   std::unique_ptr<SubscribeRequest> SubscribeRequest::decode(tcp::BufferReader& reader)
@@ -53,8 +57,13 @@ namespace cipple::message
     const auto uuid{Uuid::from_bytes(reader.read_fixed<16>())};
     auto application_name{reader.read_string()};
     auto key{reader.read_string()};
-    const auto cursor{reader.read_i64()};
-    const auto resume_after{cursor == kLiveSubscription ? std::nullopt : std::optional{cursor}};
-    return std::make_unique < SubscribeRequest > (uuid, std::move(application_name), std::move(key), resume_after);
+    const auto observed{reader.read_i64()};
+    const auto modified{reader.read_i64()};
+    std::optional<entity::StateRevision> known;
+    if (observed != kUnknown || modified != 0)
+    {
+      known.emplace(observed, modified == 0 ? std::nullopt : std::optional{modified});
+    }
+    return std::make_unique<SubscribeRequest>(uuid, std::move(application_name), std::move(key), known);
   }
 }

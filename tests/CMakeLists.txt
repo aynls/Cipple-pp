@@ -11,7 +11,6 @@ add_executable(cipple_tests
         server/raft_persistence_test.cpp
         server/sqlite_storage_test.cpp
         client/subscription_test.cpp
-        client/subscription_store_test.cpp
         integration/single_server_test.cpp
 )
 

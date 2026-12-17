@@ -4,7 +4,6 @@
 #include <stdexcept>
 
 #include "binary/buffer_reader.hpp"
-#include "protocol/cluster/history_lost_response.hpp"
 #include "protocol/cluster/retry_response.hpp"
 #include "protocol/cluster/wrong_shard_response.hpp"
 #include "protocol/configuration/delete_request.hpp"
@@ -57,7 +56,7 @@ namespace cipple::tcp
       &decode_as<message::DispatchRequest>,
       &decode_as<message::DispatchResponse>,
       &decode_as<message::RetryResponse>,
-      &decode_as<message::HistoryLostResponse>,
+      Decoder{nullptr},
       &decode_as<message::WrongShardResponse>,
       &decode_as<message::RelayAdvertise>,
       &decode_as<message::RelayRoute>,

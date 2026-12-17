@@ -18,8 +18,8 @@ namespace cipple::client
 
     bool matches(const RelayPeers::Topic& topic, const message::DispatchRequest& dispatch) noexcept
     {
-      return dispatch.sequence() > 0 && topic.first == dispatch.entity().application_name()
-        && topic.second == dispatch.entity().key();
+      return topic.first == dispatch.state().application_name()
+        && topic.second == dispatch.state().key();
     }
   }
 
@@ -89,9 +89,9 @@ namespace cipple::client
     _topics.clear();
   }
 
-  void RelayPeers::track(Topic topic, const bool durable)
+  void RelayPeers::track(Topic topic, const bool subscribed)
   {
-    if (durable)
+    if (subscribed)
     {
       _topics.insert(std::move(topic));
       return;
@@ -338,7 +338,7 @@ namespace cipple::client
   void RelayPeers::forward(const message::RelayDispatch& batch)
   {
     const auto& dispatch{batch.dispatch()};
-    if (!_topics.contains({dispatch.entity().application_name(), dispatch.entity().key()}))
+    if (!_topics.contains({dispatch.state().application_name(), dispatch.state().key()}))
     {
       return;
     }

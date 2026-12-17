@@ -11,7 +11,7 @@
 #include <string>
 #include <vector>
 
-#include "entity/entity_message.hpp"
+#include "entity/configuration_state.hpp"
 #include "protocol/subscription/dispatch_request.hpp"
 #include "protocol/message.hpp"
 #include "protocol/frame_codec.hpp"
@@ -61,12 +61,8 @@ namespace cipple::bench
     const auto warmup{arg_count(args, "--warmup", 5)};
     const auto value_bytes{arg_count(args, "--value-bytes", 256)};
 
-    const entity::EntityMessage entity{
-      Uuid::generate(), "bench-app", "bench-key",
-      7,
-      entity::EntityMessage::Update{std::string(value_bytes, 'x')}
-    };
-    const message::DispatchRequest dispatch{Uuid::generate(), entity, 7};
+    const entity::ConfigurationState state{"bench-app", "bench-key", {7, 7}, std::string(value_bytes, 'x')};
+    const message::DispatchRequest dispatch{Uuid::generate(), state};
     const auto frame_size{tcp::encode_frame(dispatch).size()};
 
     asio::io_context server_io, client_io;

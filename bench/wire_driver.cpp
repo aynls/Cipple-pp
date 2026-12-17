@@ -12,7 +12,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "entity/entity_message.hpp"
+#include "entity/configuration_state.hpp"
 #include "protocol/subscription/dispatch_request.hpp"
 #include "protocol/subscription/dispatch_response.hpp"
 #include "protocol/message.hpp"
@@ -152,10 +152,9 @@ namespace
         {
           const auto& d{static_cast<const cipple::message::DispatchRequest&>(msg)};
           const auto now{Clock::now()};
-          if (const auto* update{std::get_if<cipple::entity::EntityMessage::Update>(&d.entity().payload())};
-              update && update->value.size() >= 16)
+          if (const auto& value{d.state().value()}; value && value->size() >= 16)
           {
-            const auto bytes{reinterpret_cast<const std::uint8_t*>(update->value.data())};
+            const auto bytes{reinterpret_cast<const std::uint8_t*>(value->data())};
             const auto it{seq_of.find(Uuid::from_bytes(std::span<const std::uint8_t, 16>{bytes, 16}))};
             if (it != seq_of.end() && it->second + 1 > last_seen[&session])
             {

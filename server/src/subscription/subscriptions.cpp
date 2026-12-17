@@ -15,7 +15,6 @@ namespace cipple::server
 {
   namespace
   {
-    using entity::EntityMessage;
     constexpr auto kDeliveryTimeout{std::chrono::seconds{2}};
     constexpr auto kLinkTimeout{std::chrono::seconds{3}};
     constexpr auto kRetryDelay{std::chrono::seconds{5}};
@@ -89,7 +88,6 @@ namespace cipple::server
     }
     _rounds.clear();
     _recovery_queue.clear();
-    _prepared.reset();
     _recovery_due.reset();
   }
 
@@ -103,24 +101,19 @@ namespace cipple::server
     }
   }
 
-  void Subscriptions::subscribe(const ConnectionId id, ConfigKey key, const std::optional<std::int64_t> cursor)
+  void Subscriptions::subscribe(const ConnectionId id, ConfigKey key, const std::optional<entity::StateRevision> known)
   {
     unsubscribe(id, key);
-    auto& connection{_connections.at(id)};
-    const auto start{cursor ? *cursor : _reader.journal_watermark()};
-    const auto [entry, inserted] = connection.subscriptions.emplace(
-      std::move(key), Subscription{start, cursor.has_value(), {}, ++_next_subscription});
-    _subscribers[entry->first].insert(id);
-    if (cursor)
-    {
-      enqueue_replay(id, entry->first, start);
-    }
+    auto& subscriptions{_connections.at(id).subscriptions};
+    subscriptions.emplace(key, Subscription{known, {}, ++_next_subscription});
+    _subscribers[key].insert(id);
+    _ready[std::move(key)].insert(id);
   }
 
   void Subscriptions::enable_relay(const ConnectionId id, const ConfigKey& key)
   {
     auto* sub{find_subscription(id, key)};
-    if (sub && sub->durable && _connections.at(id).relay)
+    if (sub && _connections.at(id).relay)
     {
       join_branch(id, key, *sub);
     }
@@ -143,7 +136,14 @@ namespace cipple::server
             _subscribers.erase(topic);
           }
         }
-        cancel_replay(id, entry->first, subscription.cursor);
+        if (const auto ready{_ready.find(key)}; ready != _ready.end())
+        {
+          ready->second.erase(id);
+          if (ready->second.empty())
+          {
+            _ready.erase(ready);
+          }
+        }
         recheck_recovery_head(id, subscription);
         _recovery_waiters -= subscription.waiting;
         try
@@ -176,11 +176,6 @@ namespace cipple::server
     {
       return;
     }
-    if (!success)
-    {
-      disconnect(id);
-      return;
-    }
     auto& subscription{it->second};
     if (const auto round{_rounds.find(reply_id)}; round != _rounds.end())
     {
@@ -197,10 +192,23 @@ namespace cipple::server
         _rounds.erase(round);
       }
     }
-    subscription.cursor = subscription.pending->sequence;
+    const auto revision{subscription.pending->revision};
     subscription.pending.reset();
+    if (!success)
+    {
+      // A rejected value is not a broken relay. Back off only this subscription.
+      subscription.retry = true;
+      subscription.retry_after = Clock::now() + subscription.backoff;
+      subscription.backoff = std::min(subscription.backoff * 2, std::chrono::milliseconds{5000});
+      return;
+    }
+    subscription.acknowledged = revision;
     subscription.retry = false;
-    enqueue_replay(id, it->first, subscription.cursor);
+    subscription.backoff = std::chrono::milliseconds{250};
+    if (subscription.dirty)
+    {
+      _ready[it->first].insert(id);
+    }
   }
 
   void Subscriptions::wake(const ConfigKey& key)
@@ -213,9 +221,13 @@ namespace cipple::server
     for (const auto id : topic->second)
     {
       auto& sub{*find_subscription(id, key)};
-      if (!sub.pending && !sub.queued && !sub.waiting)
+      if (sub.pending)
       {
-        enqueue_replay(id, key, sub.cursor);
+        sub.dirty = true;
+      }
+      else if (!sub.queued && !sub.waiting && sub.retry_after == Clock::time_point{})
+      {
+        _ready[key].insert(id);
       }
     }
   }
@@ -469,32 +481,6 @@ namespace cipple::server
     return branch.captain != id && (!subscription.link || _links.at(*subscription.link).phase != LinkPhase::kReady);
   }
 
-  void Subscriptions::enqueue_replay(const ConnectionId id, const ConfigKey& key, const std::int64_t cursor)
-  {
-    _ready[key][cursor].insert(id);
-  }
-
-  void Subscriptions::cancel_replay(const ConnectionId id, const ConfigKey& key, const std::int64_t cursor) noexcept
-  {
-    const auto topic{_ready.find(key)};
-    if (topic == _ready.end())
-    {
-      return;
-    }
-    if (const auto group{topic->second.find(cursor)}; group != topic->second.end())
-    {
-      group->second.erase(id);
-      if (group->second.empty())
-      {
-        topic->second.erase(group);
-      }
-    }
-    if (topic->second.empty())
-    {
-      _ready.erase(topic);
-    }
-  }
-
   bool Subscriptions::has_ready() const noexcept
   {
     return !_ready.empty() || (_recovery_due && *_recovery_due <= Clock::now());
@@ -505,16 +491,13 @@ namespace cipple::server
     return _recovery_due;
   }
 
-  void Subscriptions::replay_ready() noexcept
+  void Subscriptions::dispatch_ready() noexcept
   {
     decltype(_ready) batch;
     batch.swap(_ready);
-    for (const auto& [key, groups] : batch)
+    for (auto& [key, recipients] : batch)
     {
-      for (const auto& [cursor, recipients] : groups)
-      {
-        replay_group(key, cursor, recipients);
-      }
+      dispatch_group(key, recipients);
     }
     try
     {
@@ -529,10 +512,9 @@ namespace cipple::server
     }
   }
 
-  void Subscriptions::relay_group(const ConfigKey& key, const std::int64_t cursor,
-                                  const Recipients& recipients, const EntityMessage& version,
-                                  const std::int64_t sequence,
-                                  const Uuid& reply_id, tcp::EncodedFrame& direct, Recipients& sent)
+  void Subscriptions::relay_group(const ConfigKey& key, const Recipients& recipients,
+                                  const entity::ConfigurationState& state, const Uuid& reply_id,
+                                  tcp::EncodedFrame& direct, Recipients& sent)
   {
     const auto topic{_branches.find(key)};
     if (topic == _branches.end())
@@ -543,7 +525,7 @@ namespace cipple::server
     for (const auto id : recipients)
     {
       const auto* sub{find_subscription(id, key)};
-      if (sub && sub->cursor == cursor && !sub->pending && !sub->queued && !sub->waiting && sub->link
+      if (sub && sub->link
         && !needs_recovery(id, key, *sub))
       {
         batches[sub->branch].push_back({id, sub->generation});
@@ -557,7 +539,7 @@ namespace cipple::server
       }
       if (!direct)
       {
-        direct = tcp::encode_frame_shared(message::DispatchRequest{reply_id, version, sequence});
+        direct = tcp::encode_frame_shared(message::DispatchRequest{reply_id, state});
       }
       if (direct->size() < kMinimumRelayBytes)
       {
@@ -572,14 +554,13 @@ namespace cipple::server
       }
       const auto captain{branch.captain};
       auto& captain_sub{*find_subscription(captain, key)};
-      const bool deliver_local{recipients.contains(captain) && captain_sub.cursor == cursor
-        && !captain_sub.pending && !captain_sub.retry && !captain_sub.queued && !captain_sub.waiting};
+      const bool deliver_local{recipients.contains(captain) && !captain_sub.retry};
       const auto attempt{Uuid::generate()};
       tcp::EncodedFrame frame;
       try
       {
         frame = tcp::encode_frame_shared(message::RelayDispatch{
-          message::DispatchRequest{attempt, version, sequence},
+          message::DispatchRequest{attempt, state},
           deliver_local, std::move(links)
         });
       }
@@ -594,7 +575,7 @@ namespace cipple::server
         continue;
       }
       const auto deadline{Clock::now() + kDeliveryTimeout};
-      const PendingDelivery pending{attempt, sequence, deadline};
+      const PendingDelivery pending{attempt, state.revision(), deadline};
       for (const auto& target : targets)
       {
         find_subscription(target.id, key)->pending = pending;
@@ -609,80 +590,54 @@ namespace cipple::server
     }
   }
 
-  void Subscriptions::replay_group(const ConfigKey& key, const std::int64_t cursor,
-                                   const Recipients& recipients) noexcept
+  void Subscriptions::dispatch_group(const ConfigKey& key, Recipients& recipients) noexcept
   {
     try
     {
-      auto entries{_reader.journal_after(key.first, key.second, cursor, 1)};
-      // Recheck after the query in case apply compacted the prefix concurrently.
-      if (_reader.journal_floor(key.first, key.second) > cursor)
+      const auto state{_reader.read_state(key.first, key.second)};
+      std::erase_if(recipients, [&](const ConnectionId id)
       {
-        for (const auto id : recipients)
+        auto* sub{find_subscription(id, key)};
+        if (!sub || sub->pending || sub->queued || sub->waiting || sub->retry_after != Clock::time_point{})
         {
-          disconnect(id);
+          return true;
         }
-        return;
-      }
-      if (entries.empty())
-      {
-        return;
-      }
-      const auto& [sequence, version] = entries.front();
+        sub->dirty = false;
+        return !sub->retry && sub->acknowledged && sub->acknowledged->modified() == state.revision().modified();
+      });
       const auto reply_id{Uuid::generate()};
-      tcp::EncodedFrame durable_frame;
-      tcp::EncodedFrame live_frame;
+      tcp::EncodedFrame frame;
       Recipients relayed;
-      relay_group(key, cursor, recipients, version, sequence, reply_id, durable_frame, relayed);
+      relay_group(key, recipients, state, reply_id, frame, relayed);
       for (const auto id : recipients)
       {
         if (relayed.contains(id))
         {
           continue;
         }
-        const auto connection{_connections.find(id)};
-        if (connection == _connections.end())
+        auto& sub{*find_subscription(id, key)};
+        if (needs_recovery(id, key, sub))
         {
+          enqueue_recovery(id, key, sub);
           continue;
         }
-        auto& subscriptions{connection->second.subscriptions};
-        const auto entry{subscriptions.find(key)};
-        if (entry == subscriptions.end() || entry->second.cursor != cursor || entry->second.pending
-          || entry->second.queued || entry->second.waiting)
-        {
-          continue;
-        }
-        auto& subscription{entry->second};
-        if (needs_recovery(id, key, subscription))
-        {
-          enqueue_recovery(id, key, subscription);
-          continue;
-        }
-        auto& frame{subscription.durable ? durable_frame : live_frame};
         if (!frame)
         {
-          frame = tcp::encode_frame_shared(message::DispatchRequest{
-            reply_id, version, subscription.durable ? sequence : 0,
-          });
+          frame = tcp::encode_frame_shared(message::DispatchRequest{reply_id, state});
         }
-        if (!send_frame(*connection->second.session, frame))
+        if (!send_frame(*_connections.at(id).session, frame))
         {
           disconnect(id);
         }
-        else if (subscription.durable)
-        {
-          subscription.pending = PendingDelivery{reply_id, sequence, Clock::now() + kDeliveryTimeout};
-        }
         else
         {
-          subscription.cursor = sequence;
-          enqueue_replay(id, key, sequence);
+          sub.pending = PendingDelivery{reply_id, state.revision(), Clock::now() + kDeliveryTimeout};
         }
       }
     }
     catch (const std::exception& error)
     {
-      std::cerr << "Subscription replay failed: " << error.what() << '\n';
+      std::cerr << "State dispatch failed: " << error.what() << '\n';
       for (const auto id : recipients)
       {
         disconnect(id);
@@ -698,7 +653,7 @@ namespace cipple::server
       ++_recovery_waiters;
       return;
     }
-    _recovery_queue.push_back({id, key, sub.generation, sub.cursor});
+    _recovery_queue.push_back({id, key, sub.generation});
     sub.queued = true;
     if (!_recovery_due)
     {
@@ -749,62 +704,46 @@ namespace cipple::server
       const auto& task{_recovery_queue.front()};
       const auto id{task.id};
       auto* sub{find_subscription(id, task.key)};
-      if (!sub || sub->generation != task.generation || sub->cursor != task.cursor || sub->pending)
+      if (!sub || sub->generation != task.generation || sub->pending)
       {
         _recovery_queue.pop_front();
-        _prepared.reset();
         continue;
       }
       if (!needs_recovery(id, task.key, *sub))
       {
-        enqueue_replay(id, task.key, task.cursor);
+        _ready[task.key].insert(id);
       }
       else
       {
         try
         {
-          if (!_prepared)
+          // Always reread after throttling. The missed state may have been superseded
+          // or deleted, even if the client applied it and only its ACK was lost.
+          const auto state{_reader.read_state(task.key.first, task.key.second)};
+          const auto attempt{Uuid::generate()};
+          const auto frame{tcp::encode_frame_shared(message::DispatchRequest{attempt, state})};
+          const auto now{Clock::now()};
+          _tokens = std::min(_burst_bytes,
+            _tokens + std::chrono::duration<double>{now - _refill_at}.count() * _bytes_per_second);
+          _refill_at = now;
+          const auto bytes{static_cast<double>(frame->size())};
+          if (_tokens < bytes)
           {
-            auto events{_reader.journal_after(task.key.first, task.key.second, task.cursor, 1)};
-            if (!events.empty())
-            {
-              const auto& [sequence, version] = events.front();
-              const auto attempt{Uuid::generate()};
-              _prepared = PreparedRecovery{attempt, sequence, tcp::encode_frame_shared(
-                message::DispatchRequest{attempt, version, sequence}
-              )};
-            }
+            _recovery_due = now + std::chrono::ceil<Clock::duration>(
+              std::chrono::duration<double>{(bytes - _tokens) / _bytes_per_second});
+            refill_recovery_queue();
+            return;
           }
-          if (_reader.journal_floor(task.key.first, task.key.second) > task.cursor)
+          if (send_frame(*_connections.at(id).session, frame))
           {
-            _prepared.reset();
+            _tokens -= bytes;
+            sub->dirty = false;
+            sub->pending = PendingDelivery{attempt, state.revision(), Clock::now() + kDeliveryTimeout};
+          }
+          else
+          {
             disconnect(id);
             sub = nullptr;
-          }
-          if (_prepared)
-          {
-            const auto now{Clock::now()};
-            _tokens = std::min(_burst_bytes,
-              _tokens + std::chrono::duration<double>{now - _refill_at}.count() * _bytes_per_second);
-            _refill_at = now;
-            const auto bytes{static_cast<double>(_prepared->frame->size())};
-            if (_tokens < bytes)
-            {
-              _recovery_due = now + std::chrono::ceil<Clock::duration>(
-                std::chrono::duration<double>{(bytes - _tokens) / _bytes_per_second});
-              refill_recovery_queue();
-              return;
-            }
-            if (send_frame(*_connections.at(id).session, _prepared->frame))
-            {
-              _tokens -= bytes;
-              sub->pending = PendingDelivery{_prepared->attempt, _prepared->sequence, Clock::now() + kDeliveryTimeout};
-            }
-            else
-            {
-              disconnect(id);
-              sub = nullptr;
-            }
           }
         }
         catch (const std::exception& error)
@@ -819,7 +758,6 @@ namespace cipple::server
         sub->queued = false;
       }
       _recovery_queue.pop_front();
-      _prepared.reset();
     }
     refill_recovery_queue();
     _recovery_due = _recovery_queue.empty() ? std::nullopt : std::optional{Clock::now()};
@@ -896,6 +834,11 @@ namespace cipple::server
       auto& [id, connection] = *it++;
       for (auto& [key, sub] : connection.subscriptions)
       {
+        if (sub.retry_after != Clock::time_point{} && sub.retry_after <= now)
+        {
+          sub.retry_after = {};
+          _ready[key].insert(id);
+        }
         if (!sub.pending || sub.pending->deadline > now)
         {
           continue;

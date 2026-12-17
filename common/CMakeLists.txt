@@ -5,7 +5,6 @@ add_library(cipple_common STATIC
         entity/configuration_state.cpp
         entity/entity_message.cpp
         entity/operation_type.cpp
-        protocol/cluster/history_lost_response.cpp
         protocol/cluster/retry_response.cpp
         protocol/cluster/wrong_shard_response.cpp
         protocol/configuration/delete_request.cpp
