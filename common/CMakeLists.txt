@@ -26,6 +26,7 @@ add_library(cipple_common STATIC
         protocol/subscription/unsubscribe_request.cpp
         protocol/subscription/unsubscribe_response.cpp
         sharding/shard_layout.cpp
+        tcp/buffer_budget.cpp
         tcp/connector.cpp
         tcp/session.cpp
 )

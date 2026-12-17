@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "protocol/configuration/put_request.hpp"
+#include "tcp/buffer_budget.hpp"
 #include "tcp/connector.hpp"
 #include "tcp/session.hpp"
 
@@ -25,6 +26,7 @@ namespace
   using cipple::Uuid;
   using cipple::message::Message;
   using cipple::message::PutRequest;
+  using cipple::tcp::BufferBudget;
   using cipple::tcp::Connector;
   using cipple::tcp::Session;
   using cipple::tcp::SessionLimits;
@@ -137,6 +139,79 @@ namespace
     ASSERT_EQ(writes.size(), 2);
     EXPECT_EQ(writes[0], asio::error::operation_aborted);
     EXPECT_EQ(writes[1], asio::error::operation_aborted);
+  }
+
+  TEST_F(TcpTransportTest, ChargesSharedWritesOnceUntilTheLastWriteCompletes)
+  {
+    Socket first{_io};
+    Socket second{_io};
+    first.connect(_listener.local_endpoint());
+    second.connect(_listener.local_endpoint());
+    const PutRequest message{Uuid::generate_v7(), "app", "key", "value"};
+    const auto frame{cipple::tcp::encode_frame_shared(message)};
+    const auto budget{std::make_shared<BufferBudget>(frame->capacity())};
+    const SessionLimits limits{.max_queued_bytes = 2 * frame->size(), .buffer_budget = budget};
+    const auto ignore{[](Session&, std::unique_ptr<Message>) {}};
+    const auto a{Session::start(_listener.accept(), ignore, {}, limits)};
+    const auto b{Session::start(_listener.accept(), ignore, {}, limits)};
+
+    ASSERT_FALSE(a->async_send(frame));
+    ASSERT_FALSE(a->async_send(frame));
+    EXPECT_EQ(a->async_send(frame), asio::error::no_buffer_space);
+    ASSERT_FALSE(b->async_send(frame));
+    EXPECT_EQ(budget->used_bytes(), frame->capacity());
+    EXPECT_EQ(b->async_send(message), asio::error::no_buffer_space);
+    a->close();
+    EXPECT_EQ(budget->used_bytes(), frame->capacity());
+    ASSERT_TRUE(run_until([&] { return budget->used_bytes() == 0; }));
+
+    ASSERT_FALSE(b->async_send(message));
+    b->close();
+    EXPECT_EQ(budget->used_bytes(), frame->capacity());
+    EXPECT_TRUE(run_until([&] { return budget->used_bytes() == 0; }));
+  }
+
+  TEST_F(TcpTransportTest, ReservesBeforeReadingAndReleasesBeforeReplyingOrAfterCancellation)
+  {
+    const PutRequest message{Uuid::generate_v7(), "app", "key", "value"};
+    const auto frame{encode_frame(message)};
+    const auto budget{std::make_shared<BufferBudget>(frame.capacity())};
+    const SessionLimits limits{.buffer_budget = budget};
+    Socket first{_io};
+    Socket second{_io};
+    first.connect(_listener.local_endpoint());
+    second.connect(_listener.local_endpoint());
+    const auto ignore{[](Session&, std::unique_ptr<Message>) {}};
+    std::optional<error_code> reason;
+    const auto a{Session::start(_listener.accept(), ignore, {}, limits)};
+    const auto b{Session::start(_listener.accept(), ignore, [&](error_code error) { reason = error; }, limits)};
+
+    const auto prefix{asio::buffer(frame.data(), cipple::tcp::kFrameLengthPrefixSize)};
+    asio::write(first, prefix);
+    ASSERT_TRUE(run_until([&] { return budget->used_bytes() == frame.size() - prefix.size(); }));
+    EXPECT_EQ(b->async_send(message), asio::error::no_buffer_space);
+    asio::write(second, prefix);
+    ASSERT_TRUE(run_until([&] { return reason.has_value(); }));
+    EXPECT_EQ(*reason, asio::error::no_buffer_space);
+    a->close();
+    EXPECT_GT(budget->used_bytes(), 0);
+    ASSERT_TRUE(run_until([&] { return budget->used_bytes() == 0; }));
+
+    Socket third{_io};
+    third.connect(_listener.local_endpoint());
+    bool received{false};
+    const auto c{Session::start(_listener.accept(), [&](Session& connection, std::unique_ptr<Message> decoded)
+    {
+      EXPECT_EQ(budget->used_bytes(), 0);
+      EXPECT_FALSE(connection.async_send(*decoded));
+      received = true;
+    }, {}, limits)};
+    asio::write(third, asio::buffer(frame));
+    ASSERT_TRUE(run_until([&] { return received && budget->used_bytes() == 0; }));
+    const std::array<std::uint8_t, 5> invalid{0, 0, 0, 1, 0};
+    asio::write(third, asio::buffer(invalid));
+    ASSERT_TRUE(run_until([&] { return !c->is_open(); }));
+    EXPECT_EQ(budget->used_bytes(), 0);
   }
 
   TEST_F(TcpTransportTest, ExchangesMessagesAfterReconnectAndCancelsTheNextRetry)

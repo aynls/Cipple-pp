@@ -10,17 +10,19 @@
 #include <functional>
 #include <memory>
 #include <optional>
-#include <vector>
 
 #include "protocol/frame_codec.hpp"
 
 namespace cipple::tcp
 {
+  class BufferBudget;
+
   struct SessionLimits
   {
     std::size_t max_frame_length{kDefaultMaxFrameLength};
     // Includes each length prefix and the frame currently being written.
     std::size_t max_queued_bytes{2 * (kDefaultMaxFrameLength + kFrameLengthPrefixSize)};
+    std::shared_ptr<BufferBudget> buffer_budget{};
 
     void validate() const;
   };
@@ -53,8 +55,13 @@ namespace cipple::tcp
   private:
     struct PendingWrite
     {
+      PendingWrite(EncodedFrame frame, WriteHandler handler, BufferBudget* owner) noexcept;
+      PendingWrite(PendingWrite&&) noexcept;
+      ~PendingWrite() noexcept;
+
       EncodedFrame bytes;
       WriteHandler on_written;
+      BufferBudget* budget; // Owned by the enclosing session's limits.
     };
 
     Session(boost::asio::ip::tcp::socket socket, MessageHandler on_message, CloseHandler on_close,
@@ -63,6 +70,7 @@ namespace cipple::tcp
     void read_prefix();
     void on_prefix(boost::system::error_code error);
     void on_body(boost::system::error_code error);
+    void release_body() noexcept;
     void write_next();
     void on_write(boost::system::error_code error);
     void finish(boost::system::error_code reason);
@@ -72,7 +80,8 @@ namespace cipple::tcp
     MessageHandler _on_message;
     CloseHandler _on_close;
     std::array<std::uint8_t, kFrameLengthPrefixSize> _prefix{};
-    std::vector<std::uint8_t> _body;
+    std::unique_ptr<std::uint8_t[]> _body;
+    std::size_t _body_length{0};
     std::deque<PendingWrite> _pending_writes;
     std::optional<PendingWrite> _active_write;
     std::size_t _queued_bytes{0};

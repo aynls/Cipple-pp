@@ -5,11 +5,13 @@
 #include <boost/asio/read.hpp>
 #include <boost/asio/write.hpp>
 
+#include <new>
 #include <stdexcept>
 #include <utility>
 
 #include "protocol/message.hpp"
 #include "protocol/message_decoder.hpp"
+#include "tcp/buffer_budget.hpp"
 
 namespace cipple::tcp
 {
@@ -48,7 +50,27 @@ namespace cipple::tcp
   {
   }
 
-  Session::~Session() noexcept = default;
+  Session::~Session() noexcept
+  {
+    release_body();
+  }
+
+  Session::PendingWrite::PendingWrite(EncodedFrame frame, WriteHandler handler, BufferBudget* owner) noexcept
+    : bytes{std::move(frame)}
+      , on_written{std::move(handler)}
+      , budget{owner}
+  {
+  }
+
+  Session::PendingWrite::PendingWrite(PendingWrite&&) noexcept = default;
+
+  Session::PendingWrite::~PendingWrite() noexcept
+  {
+    if (budget && bytes)
+    {
+      budget->release_frame(bytes);
+    }
+  }
 
   boost::system::error_code Session::async_send(const message::Message& message, WriteHandler on_written)
   {
@@ -82,8 +104,13 @@ namespace cipple::tcp
     {
       return boost::asio::error::no_buffer_space;
     }
+    auto* budget{_limits.buffer_budget.get()};
+    if (budget && !budget->reserve_frame(frame))
+    {
+      return boost::asio::error::no_buffer_space;
+    }
     const auto size{frame->size()};
-    _pending_writes.push_back({std::move(frame), std::move(on_written)});
+    _pending_writes.push_back({std::move(frame), std::move(on_written), budget});
     _queued_bytes += size;
     _last_enqueued = std::chrono::steady_clock::now();
     write_next();
@@ -148,8 +175,23 @@ namespace cipple::tcp
       return;
     }
 
-    _body.resize(body_length);
-    boost::asio::async_read(_socket, boost::asio::buffer(_body),
+    if (_limits.buffer_budget && !_limits.buffer_budget->reserve(body_length))
+    {
+      finish(boost::asio::error::no_buffer_space);
+      return;
+    }
+    _body_length = body_length;
+    try
+    {
+      _body = std::make_unique_for_overwrite<std::uint8_t[]>(body_length);
+    }
+    catch (const std::bad_alloc&)
+    {
+      release_body();
+      finish(boost::asio::error::no_buffer_space);
+      return;
+    }
+    boost::asio::async_read(_socket, boost::asio::buffer(_body.get(), _body_length),
                             [self{shared_from_this()}](const boost::system::error_code read_error, std::size_t)
                             {
                               self->on_body(read_error);
@@ -158,12 +200,9 @@ namespace cipple::tcp
 
   void Session::on_body(const boost::system::error_code error)
   {
-    if (_closed)
+    if (_closed || error)
     {
-      return;
-    }
-    if (error)
-    {
+      release_body();
       finish(error);
       return;
     }
@@ -171,13 +210,15 @@ namespace cipple::tcp
     std::unique_ptr<message::Message> message;
     try
     {
-      message = decode_message(_body);
+      message = decode_message({_body.get(), _body_length});
     }
     catch (const std::logic_error&)
     {
+      release_body();
       finish(make_error_code(boost::system::errc::protocol_error));
       return;
     }
+    release_body();
 
     // A length prefix or an incomplete body cannot keep a connection alive.
     _last_received = std::chrono::steady_clock::now();
@@ -189,6 +230,17 @@ namespace cipple::tcp
       _on_message = std::move(handler);
       read_prefix();
     }
+  }
+
+  void Session::release_body() noexcept
+  {
+    // Asio still borrows the memory between close() and the read completion.
+    _body.reset();
+    if (_limits.buffer_budget && _body_length)
+    {
+      _limits.buffer_budget->release(_body_length);
+    }
+    _body_length = 0;
   }
 
   void Session::write_next()
