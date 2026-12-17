@@ -1,21 +1,28 @@
 # 性能测量
 
-完成 Windows 构建配置后，从项目根目录构建测量工具。 [Windows 构建](../doc/delivery.md#windows-构建)
+按 [Windows 构建说明](../doc/delivery.md#windows-构建) 配置项目。在根目录执行以下命令。
 
 ```powershell
 cmake --build --preset windows-release --target cipple_bench
-build/windows-release/bench/cipple_bench.exe codec --subs 32 --reps 1000 --value-bytes 256
-build/windows-release/bench/cipple_bench.exe fanout --subs 32 --ops 50 --warmup 5 --value-bytes 256
-build/windows-release/bench/cipple_bench.exe commit --ops 100
+$bench = './build/windows-release/bench/cipple_bench.exe'
+& $bench codec --subs 32 --reps 1000 --value-bytes 256
+& $bench fanout --subs 32 --ops 50 --warmup 5 --value-bytes 256
+& $bench commit --ops 100
 ```
 
-`codec` 测量帧编码，`fanout` 测量回环扇出，`--reverse` 交换每轮中两个变体的先后顺序以消除顺序偏差；`commit` 用各自的新数据库对比在 I/O 线程和专用线程执行事务的 SQLite 开销。
+`codec` 测量帧编码，`fanout` 测量回环扇出。`--reverse` 交换每轮中两个变体的先后顺序。`commit` 在新建的数据库上对比 I/O 线程和专用线程执行 SQLite 事务的开销。
 
-`drive` 和 Python 驱动测量从发出写入请求到收到分发帧的时间。两者的发布端都必须能提交写入，即当前 Leader：`drive` 的 `--server` 与 Python 驱动的 `--servers` 第一项。`drive` 把发布者和全部订阅者连到这同一个端点，跨节点扇出使用 Python 驱动。
+## 端到端订阅
+
+两个驱动都要求发布者连接当前 Leader。C++ 的 `--server` 同时接收所有订阅。Python 的 `--servers` 接受逗号分隔的端点，第一项用于发布，订阅者按下标轮流分配到各副本。以下示例假设本机 7001 是 Leader。
 
 ```powershell
-build/windows-release/bench/cipple_bench.exe drive --server 127.0.0.1:7001 --subs 8 --ops 30
+& $bench drive --server 127.0.0.1:7001 --app bench --key state --subs 8 --ops 30
 py -3 -B bench/wire_driver.py --servers 127.0.0.1:7001 --app bench --key state --subs 8 --ops 30 --out out/wire.json
 ```
 
-驱动在解析分发帧后、发送回执前计时。成功要求所有写入得到确认，所有订阅者均观察到最后一次写入。覆盖率另行报告实际观察到的中间值比例，延迟分位数只包含已观察的值。每次运行使用专用的配置键，比较结果时记录相同的负载和计时边界。
+每次运行独占测试键。订阅者收到并回执初始状态后才开始发布。两个驱动都用值的前 16 字节存放本次 PUT 的 UUID，用于关联写入响应和推送的修改版本。`--value-bytes` 包含这 16 字节。Python 的 `--t0` 仅作为报告标识。
+
+延迟从发送 PUT 前开始，到解析出推送状态后、发送回执前结束。成功要求所有写入获确认，且每个订阅者都看到最后一次写入。连续更新可能被合并，`--gap-ms 0` 可以检验这种负载下的收敛情况。
+
+覆盖率是已观测到的「写入、订阅者」组合占比。延迟分位数只统计实际收到的状态。Python 的 `completed_ops` 统计所有订阅者都观察到的写入数，`goodput_ops` 由这个计数计算。判断最终状态是否送达时，查看 `converged_subscribers` 和 `errors`。

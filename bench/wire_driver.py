@@ -8,6 +8,7 @@ Report intermediate observations separately from final convergence.
 import argparse
 import json
 import os
+import select
 import socket
 import struct
 import threading
@@ -41,18 +42,18 @@ def send_frame(sock: socket.socket, body: bytes):
 
 
 def recv_exact(sock: socket.socket, n: int):
-    out = b""
+    out = bytearray()
     while len(out) < n:
         ch = sock.recv(n - len(out))
         if not ch:
             raise ConnectionError("eof")
         out += ch
-    return out
+    return bytes(out)
 
 
 def recv_frame(sock: socket.socket):
     (ln,) = struct.unpack(">i", recv_exact(sock, 4))
-    if ln <= 0:
+    if not 0 < ln <= 16 * 1024 * 1024:
         raise ValueError("bad frame len")
     return recv_exact(sock, ln)
 
@@ -72,13 +73,13 @@ def parse_dispatch(body: bytes):
     return body[1:17], {"app": app, "key": key, "value": value}, modified
 
 
-def put_encode(rid: bytes, app: str, key: str, value: str) -> bytes:
+def put_encode(rid: bytes, app: str, key: str, value: bytes) -> bytes:
     b = bytearray()
     b.append(T_PUT_REQ)
     b += rid
     enc_str(b, app)
     enc_str(b, key)
-    enc_str(b, value)
+    b += struct.pack(">Q", len(value)) + value
     b += struct.pack(">q", -1)
     return bytes(b)
 
@@ -101,13 +102,6 @@ def dispatch_resp_encode(reply_uuid: bytes) -> bytes:
     return bytes(b)
 
 
-def parse_seq(value: bytes):
-    try:
-        return int(value.split(b" ", 3)[1])
-    except Exception:
-        return None
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--servers", required=True, help="host:port,host:port...")
@@ -127,6 +121,8 @@ def main():
     a = ap.parse_args()
     if a.subs < 1 or a.ops < 1 or a.warmup < 0 or a.gap_ms < 0:
         ap.error("need positive subs/ops and nonnegative warmup/gap")
+    if a.value_bytes < 16 or a.timeout <= 0 or a.deadline_ms <= 0:
+        ap.error("need at least 16 payload bytes and positive timeouts")
     servers = []
     for s in a.servers.split(","):
         h, p = s.rsplit(":", 1)
@@ -142,7 +138,8 @@ def main():
     errors = []
     stop = threading.Event()
     ready = set()
-    put_replies = {}
+    put_replies = {}  # request UUID -> committed modification revision (0 on failure)
+    publications = {}  # payload UUID -> sequence in this run
 
     def subscriber_loop(idx, host, port):
         sk = None
@@ -156,41 +153,30 @@ def main():
                 with lock:
                     errors.append(f"sub{idx}: subscribe rejected")
                 return
-            with lock:
-                ready.add(idx)
             while not stop.is_set():
-                try:
-                    sk.settimeout(0.2)
-                    body = recv_frame(sk)
-                except socket.timeout:
+                # Only poll between frames. A timeout partway through a state would
+                # otherwise discard a partial prefix or value and desynchronize TCP.
+                if not select.select([sk], [], [], 0.2)[0]:
                     continue
-                except Exception as e:
-                    with lock:
-                        errors.append(f"sub{idx}: conn closed {e}")
-                    return
-                if body[0] != T_DISPATCH_REQ:
-                    continue
-                try:
-                    reply_uuid, ent, modified = parse_dispatch(body)
-                except Exception as e:
-                    with lock:
-                        errors.append(f"sub{idx}: dispatch parse {e}")
-                    continue
+                reply_uuid, ent, modified = parse_dispatch(recv_frame(sk))
                 t_recv = int(time.time() * 1000)
                 t_recv_ns = time.perf_counter_ns()
+                if ent["app"] != a.app.encode() or ent["key"] != a.key.encode():
+                    raise ValueError("unexpected topic")
                 send_frame(sk, dispatch_resp_encode(reply_uuid))
-                if (ent["app"] == a.app.encode() and ent["key"] == a.key.encode()
-                        and (ent["value"] or b"").startswith(f"{t0} ".encode())):
-                    s = parse_seq(ent["value"])
-                    if s is not None:
-                        with lock:
-                            if (s, idx) not in recv:
-                                recv[(s, idx)] = {
-                                    "attempt": reply_uuid.hex(),
-                                    "t_recv": t_recv,
-                                    "t_recv_ns": t_recv_ns,
-                                    "modified": modified,
-                                }
+                with lock:
+                    if idx not in ready:
+                        # A new subscription always sends its current state, including absence.
+                        ready.add(idx)
+                        continue
+                    sequence = publications.get((ent["value"] or b"")[:16])
+                    if sequence is not None and (sequence, idx) not in recv:
+                        recv[(sequence, idx)] = {
+                            "attempt": reply_uuid.hex(),
+                            "t_recv": t_recv,
+                            "t_recv_ns": t_recv_ns,
+                            "modified": modified,
+                        }
         except Exception as e:
             with lock:
                 errors.append(f"sub{idx}: {e}")
@@ -212,7 +198,6 @@ def main():
         time.sleep(0.01)
     if len(ready) != a.subs:
         errors.append(f"subscribe barrier: {len(ready)}/{a.subs} ready")
-    time.sleep(2.0)
     t_pub = {}
     t_pub_ns = {}
     warmup_ids = []
@@ -228,19 +213,24 @@ def main():
                     if len(response) != 26 or response[0] != T_PUT_RESP:
                         errors.append("invalid PUT response")
                     else:
-                        put_replies[response[1:17]] = response[17] == 1 and struct.unpack_from(">q", response, 18)[0] > 0
+                        rid = response[1:17]
+                        if rid not in publications or rid in put_replies:
+                            errors.append("unknown or duplicate PUT reply")
+                        revision = struct.unpack_from(">q", response, 18)[0]
+                        put_replies[rid] = revision if response[17] == 1 and revision > 0 else 0
         except Exception as error:
             if not stop.is_set():
                 with lock:
                     errors.append(f"publisher: {error}")
 
     def publish(sequence, request_id, measured=False):
-        now_ms = int(time.time() * 1000)
-        prefix = f"{t0} {sequence} {now_ms} "
-        value = prefix + "x" * max(0, a.value_bytes - len(prefix.encode()))
+        # Use the same binary request tag and exact payload length as the C++ driver.
+        value = request_id + b"x" * (a.value_bytes - len(request_id))
         frame = put_encode(request_id, a.app, a.key, value)
+        with lock:
+            publications[request_id] = sequence
         if measured:
-            t_pub[sequence] = now_ms
+            t_pub[sequence] = int(time.time() * 1000)
             t_pub_ns[sequence] = time.perf_counter_ns()
         send_frame(publisher, frame)
 
@@ -249,7 +239,7 @@ def main():
     try:
         # warmup
         for w in range(a.warmup):
-            seq = 1000000 + w
+            seq = -1 - w
             rid = u16()
             warmup_ids.append(rid)
             publish(seq, rid)
@@ -272,8 +262,6 @@ def main():
                 time.sleep(remaining)
             rid = u16()
             request_ids.append(rid)
-            with lock:
-                recv.setdefault(("req", seq), rid.hex())
             publish(seq, rid, measured=True)
         last_pub = t_pub.get(a.ops - 1, 0)
         # drain
@@ -282,7 +270,7 @@ def main():
         while time.monotonic() < deadline:
             with lock:
                 ok = all((a.ops - 1, i) in recv for i in range(a.subs))
-                ok = ok and all(rid in put_replies for rid in request_ids)
+                ok = ok and len(put_replies) == len(request_ids) + len(warmup_ids)
             if ok:
                 drained = True
                 break
@@ -292,10 +280,10 @@ def main():
             with lock:
                 errors.append(f"drain_timeout within {a.deadline_ms}ms")
         with lock:
-            accepted = sum(put_replies.get(rid, False) for rid in request_ids)
+            accepted = sum(bool(put_replies.get(rid)) for rid in request_ids)
             if accepted != a.ops:
                 errors.append(f"publisher accepted {accepted}/{a.ops}")
-            warmup_accepted = sum(put_replies.get(rid, False) for rid in warmup_ids)
+            warmup_accepted = sum(bool(put_replies.get(rid)) for rid in warmup_ids)
             if warmup_accepted != a.warmup:
                 errors.append(f"warm-up accepted {warmup_accepted}/{a.warmup}")
     finally:
@@ -319,6 +307,8 @@ def main():
             for i in range(a.subs):
                 r = recv.get((seq, i))
                 if r and tp != -1:
+                    if r["modified"] != put_replies.get(request_ids[seq]):
+                        errors.append(f"sub{i}: revision mismatch for write {seq}")
                     lat = round((r["t_recv_ns"] - t_pub_ns[seq]) / 1_000_000, 3)
                     lats.append(lat)
                     per[i].append(lat)
@@ -330,7 +320,7 @@ def main():
                                 "subscriber": i,
                                 "delivery_id": r["attempt"],
                                 "modified": r["modified"],
-                                "req_uuid": recv.get(("req", seq), ""),
+                                "req_uuid": request_ids[seq].hex(),
                                 "t_publish_ms": tp,
                                 "t_recv_ms": r["t_recv"],
                                 "latency_ms": lat,
@@ -347,7 +337,7 @@ def main():
                                 "seq": seq,
                                 "subscriber": i,
                                 "delivery_id": "",
-                                "req_uuid": recv.get(("req", seq), ""),
+                                "req_uuid": request_ids[seq].hex(),
                                 "t_publish_ms": tp,
                                 "t_recv_ms": -1,
                                 "latency_ms": -1,
@@ -372,8 +362,8 @@ def main():
     wall_s = max(1, wall_end - wall_start) / 1000.0
     last_recv = 0
     with lock:
-        for (k, i), r in list(recv.items()):
-            if isinstance(k, int) and k < a.ops and r.get("t_recv", 0) > last_recv:
+        for (k, _), r in recv.items():
+            if 0 <= k < a.ops and r["t_recv"] > last_recv:
                 last_recv = r["t_recv"]
     converged = sum((a.ops - 1, i) in recv for i in range(a.subs))
     summary = {
@@ -393,7 +383,7 @@ def main():
         "deadline_ms": a.deadline_ms,
         "value_bytes": a.value_bytes,
         "t0_ms": t0,
-        "subscribe_settle_ms": 2000,
+        "subscribe_barrier": "initial state received and ACK sent",
         "subscribed": len(ready),
         "measurement_start_ms": wall_start,
         "measurement_end_ms": wall_end,

@@ -54,7 +54,13 @@ namespace
 
     std::vector<std::shared_ptr<Session>> sub_sessions;
     std::shared_ptr<Session> pub_session;
-    std::unordered_map<Uuid, std::size_t> seq_of;
+    struct Publication
+    {
+      std::size_t index;
+      std::int64_t revision{0};
+      bool confirmed{false};
+    };
+    std::unordered_map<Uuid, Publication> publications;
     std::vector<Clock::time_point> t_pub;
     std::vector<double> lats;
     std::unordered_map<Session*, std::size_t> last_seen;
@@ -63,14 +69,29 @@ namespace
     bool pub_up{false}, started{false}, finished{false};
     Clock::time_point wall_start, last_pub, last_recv;
 
-    std::size_t total_pairs() const { return subs * ops; }
-    std::size_t total_puts() const { return warmup + ops; }
+    std::size_t total_pairs() const noexcept { return subs * ops; }
+    std::size_t total_puts() const noexcept { return warmup + ops; }
+
+    void arm_deadline()
+    {
+      wall_start = Clock::now();
+      deadline.expires_after(deadline_ms);
+      deadline.async_wait([this](boost::system::error_code ec)
+      {
+        if (!ec)
+        {
+          ++errors;
+          finish();
+        }
+      });
+    }
 
     void connect_all(const asio::ip::tcp::endpoint& endpoint)
     {
+      arm_deadline();
       for (std::size_t i{0}; i < subs; ++i)
       {
-        connect(endpoint, [this, i](std::shared_ptr<Session> s)
+        connect(endpoint, [this](std::shared_ptr<Session> s)
         {
           sub_sessions.push_back(s);
           if (s->async_send(cipple::message::SubscribeRequest{Uuid::generate(), app, key}))
@@ -124,23 +145,30 @@ namespace
       case MessageType::kSubscribeResponse:
         {
           const auto& resp{static_cast<const cipple::message::SubscribeResponse&>(msg)};
-          if (resp.success())
-          {
-            ++ready;
-          }
-          else
+          if (!resp.success())
           {
             ++errors;
+            finish();
           }
-          maybe_start();
           break;
         }
       case MessageType::kPutResponse:
         {
-          if (!static_cast<const cipple::message::PutResponse&>(msg).result().success())
+          const auto& result{static_cast<const cipple::message::PutResponse&>(msg).result()};
+          const auto entry{publications.find(msg.uuid())};
+          if (!result.success() || entry == publications.end() || entry->second.confirmed)
+          {
+            ++errors;
+            finish();
+            break;
+          }
+          auto& publication{entry->second};
+          if (publication.revision && publication.revision != *result.revision())
           {
             ++errors;
           }
+          publication.revision = *result.revision();
+          publication.confirmed = true;
           ++responses;
           if (responses == total_puts() && converged == subs)
           {
@@ -152,14 +180,29 @@ namespace
         {
           const auto& d{static_cast<const cipple::message::DispatchRequest&>(msg)};
           const auto now{Clock::now()};
-          if (const auto& value{d.state().value()}; value && value->size() >= 16)
+          if (d.state().application_name() != app || d.state().key() != key)
+          {
+            ++errors;
+            finish();
+            break;
+          }
+          const auto [subscriber, initial]{last_seen.try_emplace(&session, 0)};
+          const auto& value{d.state().value()};
+          if (!initial && value && value->size() >= 16)
           {
             const auto bytes{reinterpret_cast<const std::uint8_t*>(value->data())};
-            const auto it{seq_of.find(Uuid::from_bytes(std::span<const std::uint8_t, 16>{bytes, 16}))};
-            if (it != seq_of.end() && it->second + 1 > last_seen[&session])
+            const auto it{publications.find(Uuid::from_bytes(std::span<const std::uint8_t, 16>{bytes, 16}))};
+            if (it != publications.end() && it->second.index + 1 > subscriber->second)
             {
-              const auto index{it->second};
-              last_seen[&session] = index + 1;
+              auto& publication{it->second};
+              const auto revision{*d.state().revision().modified()};
+              if (publication.revision && publication.revision != revision)
+              {
+                ++errors;
+              }
+              publication.revision = revision;
+              const auto index{publication.index};
+              subscriber->second = index + 1;
               if (index >= warmup)
               {
                 last_recv = now;
@@ -171,6 +214,11 @@ namespace
           if (session.async_send(cipple::message::DispatchResponse{d.uuid(), true}))
           {
             ++errors;
+          }
+          if (initial)
+          {
+            ++ready;
+            maybe_start();
           }
           if (converged == subs && responses == total_puts())
           {
@@ -190,15 +238,7 @@ namespace
         return;
       }
       started = true;
-      wall_start = Clock::now();
-      deadline.expires_after(deadline_ms);
-      deadline.async_wait([this](boost::system::error_code ec)
-      {
-        if (!ec)
-        {
-          finish();
-        }
-      });
+      arm_deadline();
       send_next();
     }
 
@@ -209,8 +249,8 @@ namespace
         return;
       }
       const auto id{Uuid::generate()};
-      seq_of.emplace(id, seq);
-      // A new run may receive a previous run's initial state on this key.
+      publications.emplace(id, Publication{seq});
+      // Link each delivered value to the original PUT even if its reply arrives later.
       std::string value{reinterpret_cast<const char*>(id.bytes().data()), id.bytes().size()};
       value.append(value_bytes > value.size() ? value_bytes - value.size() : 0, 'x');
       t_pub.push_back(Clock::now());
@@ -258,6 +298,7 @@ namespace
       }
       pub_session.reset();
       sub_sessions.clear();
+      io.stop();
     }
   };
 }
@@ -286,9 +327,9 @@ namespace cipple::bench
     d.value_bytes = arg_count(args, "--value-bytes", 256);
     d.gap = std::chrono::milliseconds{arg_count(args, "--gap-ms", 50)};
     d.deadline_ms = std::chrono::milliseconds{arg_count(args, "--deadline-ms", 15000)};
-    if (!d.ops || !d.subs || d.value_bytes < 16)
+    if (!d.ops || !d.subs || d.value_bytes < 16 || d.deadline_ms.count() <= 0)
     {
-      std::fprintf(stderr, "drive requires subscribers, measured writes and at least 16 payload bytes\n");
+      std::fprintf(stderr, "drive requires subscribers, measured writes, a positive deadline and at least 16 payload bytes\n");
       return 2;
     }
 
