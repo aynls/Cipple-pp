@@ -129,7 +129,7 @@ namespace cipple::raft
         params.use_bg_thread_for_urgent_commit_ = true;
 
         nuraft::raft_server::init_options init;
-        init.raft_callback_ = [state_mgr{_state_manager}, log_store, state{_state}](
+        init.raft_callback_ = [state_mgr{_state_manager}, log_store, state{_state}, state_machine](
           const nuraft::cb_func::Type type, nuraft::cb_func::Param* event)
         {
           if (type == nuraft::cb_func::BecomeLeader)
@@ -140,9 +140,13 @@ namespace cipple::raft
           else if (type == nuraft::cb_func::SaveSnapshot)
           {
             const auto& request{*static_cast<const nuraft::snapshot_sync_req*>(event->ctx)};
+            const auto& snapshot{request.get_snapshot()};
+            if (!state_machine->accepts_snapshot_object(snapshot, request.get_offset()))
+            {
+              return nuraft::cb_func::ReturnCode::ReturnNull;
+            }
             if (request.is_done())
             {
-              const auto& snapshot{request.get_snapshot()};
               if (!snapshot.get_last_config())
               {
                 return nuraft::cb_func::ReturnCode::ReturnNull;

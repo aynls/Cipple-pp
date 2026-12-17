@@ -448,6 +448,20 @@ namespace cipple::raft
     }
   }
 
+  bool ConfigurationMachine::accepts_snapshot_object(const nuraft::snapshot& snapshot,
+                                                     const nuraft::ulong object) const noexcept
+  {
+    const std::lock_guard lock{_snapshot_mutex};
+    if (_failed.load() || (_incoming && _incoming->complete))
+    {
+      return false;
+    }
+    return object == 0 ||
+           (_incoming && object <= _incoming->next_object &&
+            _incoming->snapshot->get_last_log_idx() == snapshot.get_last_log_idx() &&
+            _incoming->snapshot->get_last_log_term() == snapshot.get_last_log_term());
+  }
+
   void ConfigurationMachine::save_logical_snp_obj(nuraft::snapshot& s, nuraft::ulong& obj_id,
                                                   nuraft::buffer& data, const bool is_first_obj,
                                                   const bool is_last_obj)

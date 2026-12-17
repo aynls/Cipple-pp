@@ -41,6 +41,9 @@ namespace cipple::raft
     // Run outside NuRaft callbacks. refresh asks Raft for the current applied
     // index, term and membership if the previous checkpoint is already stale.
     void serve_snapshot_requests(std::stop_token stop, const std::function<void()>& refresh);
+    // NuRaft can resume at a nonzero offset after this process has restarted.
+    // Declining that RPC makes the sender reopen the transfer at object zero.
+    bool accepts_snapshot_object(const nuraft::snapshot& snapshot, nuraft::ulong object) const noexcept;
 
     nuraft::ptr<nuraft::buffer> commit(nuraft::ulong log_idx, nuraft::buffer& data) override;
     nuraft::ptr<nuraft::buffer> pre_commit(nuraft::ulong log_idx, nuraft::buffer& data) override;
