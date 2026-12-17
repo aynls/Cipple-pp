@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+import struct
 import time
+import traceback
 import uuid
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 from cipple_acceptance.protocol import (
     DELETE_RESPONSE,
+    HEARTBEAT_REQUEST,
+    HEARTBEAT_RESPONSE,
     PUT_RESPONSE,
     SUBSCRIBED,
+    SUBSCRIPTION_BUSY,
+    SUBSCRIPTION_KEY_TOO_LONG,
+    SUBSCRIPTION_LIMIT,
     UNSUBSCRIBE_RESPONSE,
     Conn,
     decode_bool_response,
@@ -21,6 +28,7 @@ from cipple_acceptance.protocol import (
     decode_write,
     delete_request,
     dispatch_response,
+    frame,
     get_request,
     put_request,
     subscribe_request,
@@ -85,8 +93,95 @@ def run_single_node(server_bin: Path, client_bin: Path, work: Path, env: dict[st
         cases.append(_reconcile_deleted(port))
     finally:
         server.kill()
+    cases.append(_connection_limits(server_bin, client_bin, env, work))
     cases.append(_restart(server_bin, client_bin, work / "restart.db", env, work))
     return cases
+
+
+def _connection_limits(server_bin: Path, client_bin: Path, env: dict[str, str], work: Path) -> dict:
+    port = reserve_ports(1)[0]
+    server = [str(server_bin), str(port), "limits.db", "--bind", "127.0.0.1",
+              "--max-connections", "4", "--max-subscriptions-per-connection", "2",
+              "--max-subscriptions", "3", "--max-subscription-key-bytes", "6",
+              "--max-buffer-bytes", "4096", "--idle-timeout-ms", "1500"]
+    client = [str(client_bin), "--heartbeat-ms", "250", "--unsubscribe-after", "2",
+              _endpoint(port), "subscribe", "acc", "cli"]
+    commands = [cmdline(server), cmdline(client)]
+    observations = []
+
+    def connect():
+        return closing(Conn("127.0.0.1", port, timeout=3))
+
+    def heartbeat(conn: Conn) -> None:
+        reply = conn.request(frame(HEARTBEAT_REQUEST, uuid.uuid4()))
+        assert decode_bool_response(reply, HEARTBEAT_RESPONSE)
+
+    def watch(conn: Conn, key: bytes) -> int:
+        return decode_subscribe(conn.request(subscribe_request(uuid.uuid4(), APP, key, known=(0, 0))))
+
+    def expect_closed(conn: Conn) -> None:
+        try:
+            conn.read_frame(0.5)
+        except (EOFError, ConnectionError):
+            return
+        raise AssertionError("expected the server to close this connection")
+
+    try:
+        with ExitStack() as stack:
+            service = Child(server, work, env)
+            stack.callback(service.kill)
+            assert service.wait_for("Listening on", 8), service.text()
+            live = stack.enter_context(connect())
+            holder = stack.enter_context(connect())
+            assert watch(live, b"one") == watch(live, b"two") == SUBSCRIBED
+            assert watch(holder, b"one") == SUBSCRIBED
+            assert watch(live, b"one") == SUBSCRIBED
+            assert watch(live, b"new") == SUBSCRIPTION_LIMIT
+            assert watch(holder, b"long") == SUBSCRIPTION_KEY_TOO_LONG
+            assert watch(holder, b"new") == SUBSCRIPTION_BUSY
+            watcher = Child(client, work, env)
+            stack.callback(watcher.kill)
+            assert watcher.wait_for("capacity exhausted", 3), watcher.text()
+            with connect() as fourth:
+                heartbeat(fourth)
+                with connect() as overflow:
+                    expect_closed(overflow)
+                fourth.send(struct.pack(">i", 4097))
+                expect_closed(fourth)
+            observations.append("连接满时只拒绝新连接，重复订阅不额外计数，三类拒绝可区分。")
+
+            heartbeat(holder)
+            holder.send(struct.pack(">i", 3840))
+            time.sleep(0.1)
+            with connect() as probe:
+                heartbeat(probe)
+                probe.send(struct.pack(">i", 257))
+                expect_closed(probe)
+            for i in range(6):
+                time.sleep(0.3)
+                heartbeat(live)
+                if i == 2:
+                    holder.send(b"x")
+            expect_closed(holder)
+            assert watcher.wait_for("<absent>", 5), watcher.text()
+            observations.append("半帧占用共享额度，零星字节不能续期。名额释放后客户端自动完成注册。")
+
+            # Let the raw connection expire and verify that the CLI survives on heartbeats alone.
+            time.sleep(2)
+            expect_closed(live)
+            with connect() as writer:
+                assert watch(writer, b"one") == watch(writer, b"two") == SUBSCRIBED
+                reply = writer.request(put_request(write_id(), APP, b"cli", b"updated"))
+                assert decode_write(reply, PUT_RESPONSE).status == 1
+            assert watcher.finish(4) == 0, watcher.text()
+            assert watcher.text("stdout").splitlines() == [
+                "Subscribed", "<absent>", "updated", "Unsubscribed"], watcher.text()
+            assert watcher.text("stderr").count("capacity exhausted") == 1, watcher.text()
+            assert "Disconnected" not in watcher.text("stderr"), watcher.text()
+            observations.append("静默连接释放两个订阅，CLI 在原连接上收到更新并成功退订。")
+    except Exception:
+        return _case("connection_limits", "fail", traceback.format_exc(), commands, observations)
+    return _case("connection_limits", "pass", "连接和订阅按副本限额，超时回收后可重用。", commands, observations)
 
 
 def _cli_crud(client_bin: Path, port: int, env: dict[str, str], work: Path) -> dict:
