@@ -92,13 +92,29 @@ namespace cipple::tcp
     {
       return boost::asio::error::not_connected;
     }
-    if (!frame || frame->size() < kFrameLengthPrefixSize)
+    if (!frame || frame->size() <= kFrameLengthPrefixSize)
     {
       return boost::asio::error::invalid_argument;
     }
     if (frame->size() - kFrameLengthPrefixSize > _limits.max_frame_length)
     {
       return boost::asio::error::message_size;
+    }
+    try
+    {
+      const auto decoded{try_decode_frame(*frame, _limits.max_frame_length)};
+      if (!decoded || decoded->bytes_consumed != frame->size())
+      {
+        return boost::asio::error::invalid_argument;
+      }
+    }
+    catch (const std::length_error&)
+    {
+      return boost::asio::error::message_size;
+    }
+    catch (const std::invalid_argument&)
+    {
+      return boost::asio::error::invalid_argument;
     }
     if (frame->size() > _limits.max_queued_bytes - _queued_bytes)
     {
@@ -212,6 +228,12 @@ namespace cipple::tcp
     {
       message = decode_message({_body.get(), _body_length});
     }
+    catch (const std::bad_alloc&)
+    {
+      release_body();
+      finish(boost::asio::error::no_buffer_space);
+      return;
+    }
     catch (const std::logic_error&)
     {
       release_body();
@@ -294,7 +316,7 @@ namespace cipple::tcp
     _on_message = {};
 
     // The in-flight buffer stays valid until the cancelled write completes.
-    if (_active_write&& _active_write->on_written)
+    if (_active_write && _active_write->on_written)
     {
       auto on_written{std::move(_active_write->on_written)};
       on_written(reason);

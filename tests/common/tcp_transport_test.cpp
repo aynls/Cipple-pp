@@ -114,6 +114,29 @@ namespace
     EXPECT_EQ(closes.front(), asio::error::message_size);
   }
 
+  TEST_F(TcpTransportTest, RejectsInvalidPreencodedFramesWithoutConsumingCapacity)
+  {
+    Socket peer{_io};
+    peer.connect(_listener.local_endpoint());
+    const auto budget{std::make_shared<BufferBudget>(256)};
+    const auto session{Session::start(_listener.accept(), [](auto&, auto) {}, {},
+                                      {.max_frame_length = 80, .buffer_budget = budget})};
+    const auto send{[&](std::vector<std::uint8_t> bytes)
+    {
+      return session->async_send(std::make_shared<const std::vector<std::uint8_t>>(std::move(bytes)));
+    }};
+    EXPECT_EQ(send({0, 0, 0}), asio::error::invalid_argument);
+    EXPECT_EQ(send({0, 0, 0, 0}), asio::error::invalid_argument);
+    EXPECT_EQ(send({0, 0, 0, 2, 1}), asio::error::invalid_argument);
+    EXPECT_EQ(send({0, 0, 0, 1, 1, 1}), asio::error::invalid_argument);
+    EXPECT_EQ(send({0, 0, 0, 81, 1}), asio::error::message_size);
+    EXPECT_EQ(budget->used_bytes(), 0);
+    EXPECT_FALSE(send(encode_frame(PutRequest{Uuid::generate_v7(), "app", "key", "value"})));
+    session->close();
+    run_for(100ms);
+    EXPECT_EQ(budget->used_bytes(), 0);
+  }
+
   TEST_F(TcpTransportTest, BoundsTheSendQueueAndCompletesCancelledWritesOnce)
   {
     Socket peer{_io};
