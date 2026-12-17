@@ -122,7 +122,8 @@ def check_routing_and_failover(deployment: Deployment) -> None:
 
     for node in range(6):
         expected, foreign = (first, second) if node < 3 else (second, first)
-        [(index,)] = eventually(lambda: deployment.writes(node, expected), f"node {node} did not apply its write")
+        [(index,)] = eventually(lambda: deployment.writes(node, expected) or None,
+                                f"node {node} did not apply its write")
         key, value = (FIRST_KEY, b"first-shard") if node < 3 else (SECOND_KEY, b"second-shard")
         assert rows(deployment.db(node), "SELECT application_name, key, value, modification_revision "
                                         "FROM configuration") == [(APP.encode(), key.encode(), value, index)]
