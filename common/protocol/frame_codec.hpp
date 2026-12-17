@@ -33,6 +33,9 @@ namespace cipple::tcp
   std::size_t decode_frame_length(std::span<const std::uint8_t, kFrameLengthPrefixSize> prefix,
                                   std::size_t max_frame_length = kDefaultMaxFrameLength);
 
+  // Encode a message without a length prefix for the internal Raft command.
+  std::vector<std::uint8_t> encode_body(const message::Message& message);
+
   // Encode int32 length (BE) + type + uuid + fields. Length excludes its own 4 bytes.
   // The configurable limit covers the body only and must be in [1, INT32_MAX].
   // Invalid limits throw std::invalid_argument; oversized frames throw std::length_error.

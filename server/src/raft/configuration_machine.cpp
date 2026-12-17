@@ -213,7 +213,7 @@ namespace cipple::raft
       writer.write_bytes(header.metadata);
       writer.write_u64(header.file_size);
       writer.write_bytes(header.sha256);
-      return writer.bytes();
+      return writer.take_bytes();
     }
 
     SnapshotHeader decode_snapshot_header(const std::span<const std::uint8_t> bytes)
@@ -283,13 +283,6 @@ namespace cipple::raft
         throw std::overflow_error{"Raft log index cannot be represented in SQLite"};
       }
       return static_cast<std::int64_t>(index);
-    }
-
-    std::vector<std::uint8_t> encode_message(const message::Message& response)
-    {
-      tcp::BufferWriter writer;
-      response.encode(writer);
-      return writer.bytes();
     }
 
     nuraft::ptr<nuraft::buffer> nuraft_buffer(const std::vector<std::uint8_t>& bytes)
@@ -414,20 +407,16 @@ namespace cipple::raft
       }};
       if (const auto* request{dynamic_cast<const message::PutRequest*>(decoded.get())})
       {
-        response = encode_message(message::PutResponse{request->uuid(), apply(*request, request->value())});
+        response = tcp::encode_body(message::PutResponse{request->uuid(), apply(*request, request->value())});
       }
       else if (const auto* request{dynamic_cast<const message::DeleteRequest*>(decoded.get())})
       {
-        response = encode_message(message::DeleteResponse{request->uuid(), apply(*request, std::nullopt)});
+        response = tcp::encode_body(message::DeleteResponse{request->uuid(), apply(*request, std::nullopt)});
       }
       else if (const auto* request{dynamic_cast<const message::GetRequest*>(decoded.get())})
       {
         auto state{_writer->apply_raft_get(request->application_name(), request->key(), context)};
-        response = encode_message(message::GetResponse{request->uuid(), std::move(state)});
-        if (response.size() > tcp::kDefaultMaxFrameLength)
-        {
-          throw std::runtime_error{"linearized GET response exceeds the application frame limit"};
-        }
+        response = tcp::encode_body(message::GetResponse{request->uuid(), std::move(state)});
       }
       else
       {

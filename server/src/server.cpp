@@ -89,7 +89,7 @@ namespace cipple::server
       frame.reserve(tcp::kFrameLengthPrefixSize + result->size());
       frame.write_u32(static_cast<std::uint32_t>(result->size()));
       frame.write_bytes(*result);
-      if (session.async_send(std::make_shared<const std::vector<std::uint8_t>>(frame.bytes())))
+      if (session.async_send(std::make_shared<const std::vector<std::uint8_t>>(frame.take_bytes())))
       {
         session.close();
       }
@@ -412,10 +412,8 @@ namespace cipple::server
       return;
     }
 
-    tcp::BufferWriter body;
-    command.encode(body);
     const bool accepted{
-      _raft->submit(body.bytes(), [context{&_context}, weak{weak_from_this()}, recipient{session.weak_from_this()},
+      _raft->submit(tcp::encode_body(command), [context{&_context}, weak{weak_from_this()}, recipient{session.weak_from_this()},
                                   id, reading](auto result)
       {
         asio::post(*context, [weak, recipient, id, reading, result{std::move(result)}]

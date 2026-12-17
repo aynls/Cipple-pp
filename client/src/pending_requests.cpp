@@ -55,27 +55,19 @@ namespace cipple::client
       handler(ClientError::kClientBusy, nullptr);
       return;
     }
-    tcp::EncodedFrame frame;
-    try
-    {
-      frame = tcp::encode_frame_shared(request);
-    }
-    catch (const std::length_error&)
+    const auto body_size{request.encoded_size()};
+    if (body_size > tcp::kDefaultMaxFrameLength || body_size + tcp::kFrameLengthPrefixSize > _max_bytes)
     {
       handler(asio::error::message_size, nullptr);
       return;
     }
-    if (frame->size() > _max_bytes)
-    {
-      handler(asio::error::message_size, nullptr);
-      return;
-    }
-    if (frame->size() > _max_bytes - _bytes)
+    if (body_size + tcp::kFrameLengthPrefixSize > _max_bytes - _bytes)
     {
       handler(ClientError::kClientBusy, nullptr);
       return;
     }
 
+    auto frame{tcp::encode_frame_shared(request)};
     const auto generation{++_generation};
     const auto entry{_requests.emplace(id, Request{response_type, std::move(handler), generation,
                                                    asio::steady_timer{_context, _timeout}, std::move(frame)}).first};

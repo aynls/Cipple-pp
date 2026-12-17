@@ -10,6 +10,33 @@
 
 using cipple::tcp::BufferWriter;
 
+TEST(BufferWriterTest, MeasuresTheSameFieldsWithoutAllocatingPayloadStorage)
+{
+  auto counter{BufferWriter::counting()};
+  BufferWriter output;
+  const std::string payload(64 << 10, 'x');
+  auto encode = [&](BufferWriter& writer)
+  {
+    writer.reserve(payload.size());
+    writer.write_bool(true);
+    writer.write_i32(1);
+    writer.write_u64(2);
+    writer.write_string(payload);
+    writer.write_string({});
+  };
+  encode(counter);
+  encode(output);
+  EXPECT_EQ(counter.size(), output.size());
+  EXPECT_EQ(counter.bytes().capacity(), 0);
+  const auto* original{output.bytes().data()};
+  const auto encoded{output.take_bytes()};
+  EXPECT_EQ(encoded.data(), original);
+  EXPECT_EQ(encoded.size(), counter.size());
+  EXPECT_EQ(output.size(), 0);
+  counter.clear();
+  EXPECT_EQ(counter.size(), 0);
+}
+
 TEST(BufferWriterTest, WritesU8)
 {
   BufferWriter writer;

@@ -31,20 +31,37 @@ namespace cipple::tcp
     }
   }
 
+  namespace
+  {
+    std::vector<std::uint8_t> encode(const message::Message& message, const std::size_t limit, const bool framed)
+    {
+      // Size the immutable message before allocating or copying any payload.
+      const auto length{message.encoded_size()};
+      if (length > limit)
+      {
+        throw std::length_error{"Encoded message exceeds frame limit"};
+      }
+      BufferWriter writer;
+      writer.reserve(length + (framed ? kFrameLengthPrefixSize : 0));
+      if (framed)
+      {
+        writer.write_u32(static_cast<std::uint32_t>(length));
+      }
+      message.encode(writer);
+      return writer.take_bytes();
+    }
+  }
+
+  std::vector<std::uint8_t> encode_body(const message::Message& message)
+  {
+    return encode(message, kDefaultMaxFrameLength, false);
+  }
+
   std::vector<std::uint8_t> encode_frame(
     const message::Message& message, const std::size_t max_frame_length)
   {
     validate_frame_limit(max_frame_length);
-    BufferWriter writer;
-    writer.write_i32(0);
-    message.encode(writer);
-    const auto length{writer.size() - kFrameLengthPrefixSize};
-    if (length > max_frame_length)
-    {
-      throw std::length_error{"encode_frame: frame length exceeds limit"};
-    }
-    writer.patch_u32(0, static_cast<std::uint32_t>(length));
-    return writer.bytes();
+    return encode(message, max_frame_length, true);
   }
 
   EncodedFrame encode_frame_shared(

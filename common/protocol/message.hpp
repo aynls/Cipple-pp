@@ -1,4 +1,6 @@
 #pragma once
+#include <cstddef>
+
 #include "protocol/message_type.hpp"
 #include "uuid.hpp"
 
@@ -20,6 +22,7 @@ namespace cipple::message
     const Uuid& uuid() const noexcept;
 
     // 序列化 type 字节 + payload 到 writer；帧长前缀由帧层负责
+    std::size_t encoded_size() const;
     void encode(tcp::BufferWriter& writer) const;
 
   protected:

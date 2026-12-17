@@ -1,17 +1,47 @@
 #include "buffer_writer.hpp"
 
 #include <bit>
+#include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace cipple::tcp
 {
+  BufferWriter BufferWriter::counting() noexcept
+  {
+    BufferWriter writer;
+    writer._count = 0;
+    return writer;
+  }
+
+  bool BufferWriter::count_only(const std::size_t n)
+  {
+    if (!_count)
+    {
+      return false;
+    }
+    if (n > std::numeric_limits<std::size_t>::max() - *_count)
+    {
+      throw std::length_error{"BufferWriter: encoded size overflow"};
+    }
+    *_count += n;
+    return true;
+  }
+
   void BufferWriter::write_u8(const std::uint8_t value)
   {
-    _buffer.push_back(value);
+    if (!count_only(1))
+    {
+      _buffer.push_back(value);
+    }
   }
 
   void BufferWriter::write_u32(const std::uint32_t value)
   {
+    if (count_only(4))
+    {
+      return;
+    }
     _buffer.push_back(static_cast<std::uint8_t>(value >> 24));
     _buffer.push_back(static_cast<std::uint8_t>(value >> 16));
     _buffer.push_back(static_cast<std::uint8_t>(value >> 8));
@@ -47,7 +77,10 @@ namespace cipple::tcp
 
   void BufferWriter::write_bytes(const std::span<const std::uint8_t> value)
   {
-    _buffer.insert(_buffer.end(), value.begin(), value.end());
+    if (!count_only(value.size()) && !value.empty())
+    {
+      _buffer.insert(_buffer.end(), value.begin(), value.end());
+    }
   }
 
   void BufferWriter::patch_u32(const std::size_t pos, const std::uint32_t value)
@@ -64,21 +97,33 @@ namespace cipple::tcp
 
   std::size_t BufferWriter::size() const noexcept
   {
-    return _buffer.size();
+    return _count.value_or(_buffer.size());
   }
 
   void BufferWriter::clear() noexcept
   {
+    if (_count)
+    {
+      _count = 0;
+    }
     _buffer.clear();
   }
 
   void BufferWriter::reserve(const std::size_t n)
   {
-    _buffer.reserve(n);
+    if (!_count)
+    {
+      _buffer.reserve(n);
+    }
   }
 
   const std::vector<std::uint8_t>& BufferWriter::bytes() const noexcept
   {
     return _buffer;
+  }
+
+  std::vector<std::uint8_t> BufferWriter::take_bytes() noexcept
+  {
+    return std::exchange(_buffer, {});
   }
 }

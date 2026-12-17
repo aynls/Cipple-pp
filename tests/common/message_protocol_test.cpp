@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <stdexcept>
+#include <string>
 
 #include "entity/configuration_state.hpp"
 #include "entity/configuration_write.hpp"
@@ -10,6 +12,7 @@
 #include "protocol/configuration/put_response.hpp"
 #include "protocol/subscription/subscribe_request.hpp"
 #include "protocol/subscription/subscribe_response.hpp"
+#include "protocol/frame_codec.hpp"
 #include "protocol/message.hpp"
 #include "protocol/message_type.hpp"
 #include "binary/buffer_writer.hpp"
@@ -41,6 +44,22 @@ namespace
     body.write_u8(to_byte(type));
     body.write_bytes(Uuid::generate().bytes());
     return body;
+  }
+
+  TEST(MessageProtocolTest, ChecksTheExactBodyLimitBeforeEncodingAFrame)
+  {
+    const PutRequest put{Uuid::generate_v7(), "app", "key", std::string(64 << 10, '\0'),
+                         WriteCondition::if_revision(42)};
+    BufferWriter reference;
+    put.encode(reference);
+    EXPECT_EQ(put.encoded_size(), reference.size());
+    EXPECT_EQ(cipple::tcp::encode_body(put), reference.bytes());
+    EXPECT_THROW(cipple::tcp::encode_frame(put, reference.size() - 1), std::length_error);
+    const auto frame{cipple::tcp::encode_frame(put, reference.size())};
+    ASSERT_EQ(frame.size(), reference.size() + cipple::tcp::kFrameLengthPrefixSize);
+    const auto view{cipple::tcp::try_decode_frame(frame, reference.size())};
+    ASSERT_TRUE(view);
+    EXPECT_TRUE(std::ranges::equal(view->body, reference.bytes()));
   }
 
   TEST(MessageProtocolTest, PreservesWriteConditionsAndOriginalCommitRevisions)
