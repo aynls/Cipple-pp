@@ -7,8 +7,9 @@ import traceback
 import uuid
 
 from .protocol import (
-    Conn, DISPATCH_REQUEST, HEARTBEAT_REQUEST, HEARTBEAT_RESPONSE, SUBSCRIBE_RESPONSE, decode_body,
-    decode_bool_response, decode_dispatch, dispatch_response, frame, subscribe_request,
+    Conn, DELETE_RESPONSE, DISPATCH_REQUEST, HEARTBEAT_REQUEST, HEARTBEAT_RESPONSE, MAX_FRAME,
+    PUT_RESPONSE, SUBSCRIBE_RESPONSE, decode_body, decode_bool_response, decode_dispatch, decode_write,
+    delete_request, dispatch_response, frame, put_request, subscribe_request,
 )
 from .runtime import Child, cmdline, reserve_ports
 
@@ -124,4 +125,42 @@ def run_relay(server: Path, client: Path, work: Path, env: dict[str, str]) -> li
     except Exception:
         status, detail = "fail", traceback.format_exc().strip()
     return [{"name": "subscription_relay", "status": status, "detail": detail,
-             "commands": commands, "observations": observations}]
+             "commands": commands, "observations": observations}, throttled_deletion(server, work, env)]
+
+
+def throttled_deletion(server: Path, work: Path, env: dict[str, str]) -> dict:
+    port = reserve_ports(1)[0]
+    command = [str(server), str(port), "throttled.db",
+               "--relay-burst-bytes", str(MAX_FRAME + 4), "--relay-bytes-per-second", "1024"]
+    status, detail = "pass", "大值的回执丢失且重发被限速后，删除仍可及时发送新的缺失状态。"
+    observations = []
+    try:
+        with ExitStack() as stack:
+            service = Child(command, work, env)
+            stack.callback(service.kill)
+            assert service.wait_for("Listening on", 8), service.text()
+            # With no captain, this member receives rate-limited direct deliveries.
+            control = subscribe(stack, port)
+            writer = stack.enter_context(closing(Conn("127.0.0.1", port, timeout=15)))
+            value = b"x" * (9 * 1024 * 1024)
+            reply = writer.request(put_request(uuid.uuid4(), *TOPIC, value))
+            initial = decode_write(reply, PUT_RESPONSE)
+            first = decode_dispatch(control.read_frame())
+            assert first.state.value == value and first.state.modified == initial.revision
+            # Lose the ACK. Only ~7 MiB remain, so a 9 MiB retry cannot be sent for many minutes.
+            try:
+                control.read_frame(2.5)
+                raise AssertionError("the retransmission exceeded its byte budget")
+            except TimeoutError:
+                pass
+            deletion = decode_write(writer.request(delete_request(uuid.uuid4(), *TOPIC)), DELETE_RESPONSE)
+            assert deletion.revision > initial.revision
+            latest = decode_dispatch(control.read_frame(2))
+            assert latest.uuid != first.uuid and latest.state.value is None
+            assert latest.state.observed >= deletion.revision and latest.state.modified == 0
+            control.send(dispatch_response(latest.uuid, True))
+            observations.append(f"large value at {initial.revision}, absent at {latest.state.observed}")
+    except Exception:
+        status, detail = "fail", traceback.format_exc().strip()
+    return {"name": "throttled_deletion", "status": status, "detail": detail,
+            "commands": [cmdline(command)], "observations": observations}

@@ -225,7 +225,12 @@ namespace cipple::server
       {
         sub.dirty = true;
       }
-      else if (!sub.queued && !sub.waiting && sub.retry_after == Clock::time_point{})
+      else if (sub.queued)
+      {
+        // The old frame size no longer determines when the head can be sent.
+        recheck_recovery_head(id, sub);
+      }
+      else if (!sub.waiting && sub.retry_after == Clock::time_point{})
       {
         _ready[key].insert(id);
       }
