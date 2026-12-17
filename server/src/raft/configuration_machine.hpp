@@ -13,6 +13,7 @@
 #include <stop_token>
 
 #include "entity/configuration_state.hpp"
+#include "storage/configuration_limits.hpp"
 
 namespace cipple::storage
 {
@@ -34,7 +35,8 @@ namespace cipple::raft
     // A full snapshot invalidates every subscribed key.
     using AppliedHandler = std::function<void(std::optional<entity::ConfigKey>)>;
 
-    ConfigurationMachine(const std::filesystem::path& database, AppliedHandler on_applied);
+    ConfigurationMachine(const std::filesystem::path& database, AppliedHandler on_applied,
+                         storage::ConfigurationLimits limits = {});
     ~ConfigurationMachine() noexcept override;
 
     storage::SqliteStorage& reader() const noexcept;

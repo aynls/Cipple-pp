@@ -119,6 +119,7 @@ int main(const int argc, char** argv)
               << "   or: cipple_server <port> <database> --shards <file> --shard-id <uint32> --id <id>\n"
               << "       [--bind <ip>] [--snapshot-distance <entries>]\n"
               << "Either form accepts [--relay-bytes-per-second <bytes>] [--relay-burst-bytes <bytes>]\n"
+              << "       [--max-configurations <count>] [--max-configuration-bytes <bytes>]\n"
               << "       [--max-raft-connections <count>] [--raft-rpc-timeout-ms <ms>]\n"
               << "       [--max-connections <count>] [--max-subscriptions-per-connection <count>]\n"
               << "       [--max-subscriptions <count>] [--max-subscription-key-bytes <bytes>]\n"
@@ -177,6 +178,14 @@ int main(const int argc, char** argv)
       else if (flag == "--snapshot-distance")
       {
         options.snapshot_distance = parse_integer<std::int32_t>(value, "snapshot distance");
+      }
+      else if (flag == "--max-configurations")
+      {
+        options.configuration_limits.max_keys = parse_integer<std::int64_t>(value, "configuration count limit");
+      }
+      else if (flag == "--max-configuration-bytes")
+      {
+        options.configuration_limits.max_bytes = parse_integer<std::int64_t>(value, "configuration byte limit");
       }
       else if (flag == "--max-raft-connections")
       {

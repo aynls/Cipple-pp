@@ -313,15 +313,16 @@ namespace cipple::raft
     bool complete{false};
   };
 
-  ConfigurationMachine::ConfigurationMachine(const std::filesystem::path& database, AppliedHandler on_applied)
+  ConfigurationMachine::ConfigurationMachine(const std::filesystem::path& database, AppliedHandler on_applied,
+                                             const storage::ConfigurationLimits limits)
     : _database{database}
       , _on_applied{std::move(on_applied)}
   {
-    _writer = std::make_unique<SqliteStorage>(database);
+    _writer = std::make_unique<SqliteStorage>(database, limits);
     recover_pending_snapshot();
     load_checkpoint();
     _exporter = std::make_unique<SnapshotExporter>(_database);
-    _reader = std::make_unique<SqliteStorage>(database);
+    _reader = std::make_unique<SqliteStorage>(database, limits);
     _last_commit_index.store(static_cast<std::uint64_t>(_writer->raft_applied_index()));
   }
 

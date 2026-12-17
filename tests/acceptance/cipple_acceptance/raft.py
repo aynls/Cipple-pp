@@ -181,6 +181,44 @@ def rpc_limits(cluster: Cluster) -> None:
                "replication did not resume after RPC slots were released")
 
 
+def configuration_capacity(cluster: Cluster) -> None:
+    limits = ("--max-configurations", "1", "--max-configuration-bytes", "12")
+    cluster.start(0, *limits)
+    cluster.start(2, *limits[:-1], "13")
+    eventually(lambda: any("Rejected Raft peer" in child.text("stderr") for child in cluster.nodes.values()),
+               "incompatible state-machine limits did not reject peer traffic")
+    for node in cluster.nodes:
+        probe = uuid.uuid4()
+        decode_retry(cluster.request(node, get_request(probe, APP, b"switch")), probe)
+
+    cluster.start(1, *limits)
+    leader = cluster.leader()
+    assert leader != 2
+    assert cluster.cli(leader, "put", "ok")[:2] == (0, "OK\n")  # 4 + 6 + 2 bytes
+    code, _, error = cluster.cli(leader, "put", "big")
+    assert code != 0 and "capacity exceeded" in error, (code, error)
+    denied = put_request(write_id(), APP, b"k", b"x")
+    assert decode_write(cluster.request(leader, denied), PUT_RESPONSE).status == 6
+    assert cluster.cli(leader, "get")[:2] == (0, "ok\n")
+
+    def usage(node):
+        return rows(cluster.db(node), "SELECT configuration_count,configuration_bytes FROM raft_state")[0]
+
+    eventually(lambda: usage(0) == usage(1) == (1, 12), "replicas disagree on live configuration usage")
+    assert usage(2) == (0, 0)
+    assert decode_write(cluster.request(leader, delete_request(write_id(), APP, b"switch")), DELETE_RESPONSE).status == 1
+    eventually(lambda: usage(0) == usage(1) == (0, 0), "delete failed to refund capacity")
+    cluster.close()
+
+    for node in (0, 1):
+        cluster.start(node, *limits)
+    leader = cluster.leader()
+    assert decode_write(cluster.request(leader, denied), PUT_RESPONSE).status == 6
+    fresh = put_request(write_id(), APP, b"k", b"x")
+    assert decode_write(cluster.request(leader, fresh), PUT_RESPONSE).status == 1
+    eventually(lambda: usage(0) == usage(1) == (1, 6), "reopened group did not reuse freed capacity")
+
+
 def failover(cluster: Cluster) -> None:
     cluster.start_all()
     first = cluster.leader()
@@ -456,7 +494,8 @@ def snapshot_catchup(cluster: Cluster) -> None:
 
 def run_raft(server: Path, client: Path, work: Path, env: dict[str, str]) -> list[dict]:
     cases = []
-    for name, run in (("raft_rpc_limits", rpc_limits), ("raft_failover", failover), ("raft_expired_retry", expired_retry),
+    for name, run in (("raft_rpc_limits", rpc_limits), ("configuration_capacity", configuration_capacity),
+                      ("raft_failover", failover), ("raft_expired_retry", expired_retry),
                       ("raft_checkpoint_restart", checkpoint_restart), ("raft_snapshot_catchup", snapshot_catchup)):
         cluster = Cluster(server, client, work / name, env)
         status, detail = "pass", "通过"

@@ -3,6 +3,8 @@
 #include "binary/buffer_writer.hpp"
 #include "raft/configuration_machine.hpp"
 #include "raft/raft_persistence.hpp"
+#include "raft/rpc_options.hpp"
+#include "storage/sqlite_storage.hpp"
 
 #include <libnuraft/asio_service.hxx>
 #include <libnuraft/buffer.hxx>
@@ -89,6 +91,7 @@ namespace cipple::raft
 
   void RaftOptions::validate() const
   {
+    configuration_limits.validate();
     if (snapshot_distance <= 0)
     {
       throw std::invalid_argument{"Raft snapshot distance must be positive"};
@@ -115,6 +118,10 @@ namespace cipple::raft
         throw std::invalid_argument{"RaftNode needs a state machine"};
       }
       options.validate();
+      if (options.configuration_limits != state_machine->reader().limits())
+      {
+        throw std::invalid_argument{"Raft and state-machine configuration limits must agree"};
+      }
 
       try
       {
@@ -123,12 +130,7 @@ namespace cipple::raft
         reconcile_checkpoint(*state_machine, *log_store);
 
         _logger = nuraft::cs_new<RaftEventLogger>();
-        nuraft::asio_service::options asio_options;
-        asio_options.thread_pool_size_ = 2;
-        asio_options.max_incoming_sessions_ = options.incoming_session_limit();
-        asio_options.incoming_rpc_timeout_ms_ = options.rpc_timeout_ms;
-        // 8 MiB batch hint + one final 16 MiB frame + NuRaft metadata.
-        asio_options.max_incoming_payload_bytes_ = 32u << 20;
+        auto asio_options{make_rpc_options(options, *_state_manager)};
         _asio_service = nuraft::cs_new<nuraft::asio_service>(asio_options, _logger);
 
         if (!_standalone)

@@ -265,7 +265,7 @@ namespace cipple::server
             self->schedule_dispatch();
           }
         });
-      });
+      }, options.configuration_limits);
     if (!has_raft_database && server->_machine->last_commit_index() != 0)
     {
       throw std::runtime_error{"Raft database missing beside a previously applied state machine"};
