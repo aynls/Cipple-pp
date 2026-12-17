@@ -14,11 +14,11 @@ from cipple_acceptance.protocol import (
     GET_RESPONSE,
     PUT_REQUEST,
     PUT_RESPONSE,
-    SUBSCRIBE_RESPONSE,
+    SUBSCRIBED,
     Conn,
     ProtocolError,
     decode_body,
-    decode_bool_response,
+    decode_subscribe,
     decode_dispatch,
     decode_get,
     decode_retry,
@@ -353,7 +353,7 @@ def snapshot_catchup(cluster: Cluster) -> None:
     cluster.start(follower)
     with closing(cluster.connect(follower, timeout=15)) as watching:
         response = watching.request(subscribe_request(uuid.uuid4(), APP, removed_key))
-        assert decode_bool_response(response, SUBSCRIBE_RESPONSE)
+        assert decode_subscribe(response) == SUBSCRIBED
         old = decode_dispatch(watching.read_frame())
         assert old.state.value == b"old" and old.state.modified == old_revision, old
         watching.send(dispatch_response(old.uuid, True))
@@ -381,7 +381,7 @@ def snapshot_catchup(cluster: Cluster) -> None:
     try:
         # Only the current value is needed, even if the subscriber predates the snapshot.
         response = consumer.request(subscribe_request(uuid.uuid4(), APP, b"batch", known=(seed_index, seed_index)))
-        assert decode_bool_response(response, SUBSCRIBE_RESPONSE)
+        assert decode_subscribe(response) == SUBSCRIBED
         state = decode_dispatch(consumer.read_frame()).state
         assert state.modified == expected and state.value == b"159", state
     finally:

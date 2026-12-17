@@ -8,7 +8,7 @@ import uuid
 
 from .protocol import (
     Conn, DELETE_RESPONSE, DISPATCH_REQUEST, HEARTBEAT_REQUEST, HEARTBEAT_RESPONSE, MAX_FRAME,
-    PUT_RESPONSE, SUBSCRIBE_RESPONSE, decode_body, decode_bool_response, decode_dispatch, decode_write,
+    PUT_RESPONSE, SUBSCRIBED, decode_body, decode_bool_response, decode_dispatch, decode_subscribe, decode_write,
     delete_request, dispatch_response, frame, put_request, subscribe_request, write_id,
 )
 from .runtime import Child, cmdline, reserve_ports
@@ -29,7 +29,7 @@ def subscribe(stack: ExitStack, port: int, listener: int = 0) -> Conn:
     control = stack.enter_context(closing(Conn("127.0.0.1", port, timeout=8)))
     control.send(frame(RELAY_ADVERTISE, uuid.uuid4(), struct.pack(">II", listener, 8 if listener else 0)))
     response = control.request(subscribe_request(uuid.uuid4(), *TOPIC, known=(0, 0)))
-    assert decode_bool_response(response, SUBSCRIBE_RESPONSE)
+    assert decode_subscribe(response) == SUBSCRIBED
     return control
 
 

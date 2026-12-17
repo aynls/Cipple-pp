@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <memory>
 
 #include "protocol/message.hpp"
@@ -10,13 +11,20 @@ namespace cipple::tcp
 
 namespace cipple::message
 {
-  // Fields after the RPC UUID are bool success.
+  enum class SubscribeStatus : std::uint8_t
+  {
+    kAccepted = 1,
+    kConnectionLimit = 2,
+    kServerBusy = 3,
+    kKeyTooLong = 4,
+  };
+
   class SubscribeResponse final : public Message
   {
   public:
-    SubscribeResponse(Uuid uuid, bool success);
+    SubscribeResponse(Uuid uuid, SubscribeStatus status);
 
-    bool success() const noexcept;
+    SubscribeStatus status() const noexcept;
 
     static std::unique_ptr<SubscribeResponse> decode(tcp::BufferReader& reader);
 
@@ -24,6 +32,6 @@ namespace cipple::message
     void encode_fields(tcp::BufferWriter& writer) const override;
 
   private:
-    bool _success;
+    SubscribeStatus _status;
   };
 }

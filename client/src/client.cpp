@@ -50,13 +50,36 @@ namespace cipple::client
 
       std::string message(const int value) const override
       {
-        if (value == static_cast<int>(ClientError::kWrongShard))
+        switch (static_cast<ClientError>(value))
         {
+        case ClientError::kWrongShard:
           return "request routed to the wrong shard";
+        case ClientError::kSubscriptionLimit:
+          return "connection subscription limit reached";
+        case ClientError::kServerBusy:
+          return "server subscription capacity exhausted";
+        case ClientError::kSubscriptionKeyTooLong:
+          return "subscription application and key exceed the byte limit";
         }
         return "unknown client error";
       }
     };
+
+    error_code subscription_error(const message::SubscribeStatus status) noexcept
+    {
+      switch (status)
+      {
+      case message::SubscribeStatus::kAccepted:
+        return {};
+      case message::SubscribeStatus::kConnectionLimit:
+        return ClientError::kSubscriptionLimit;
+      case message::SubscribeStatus::kServerBusy:
+        return ClientError::kServerBusy;
+      case message::SubscribeStatus::kKeyTooLong:
+        return ClientError::kSubscriptionKeyTooLong;
+      }
+      return make_error_code(boost::system::errc::protocol_error);
+    }
 
     template <typename Response>
     auto write_handler(Client::WriteHandler on_done)
@@ -283,7 +306,9 @@ namespace cipple::client
              self->_session->close();
              return;
            }
-           watch->active = !error && static_cast<const message::SubscribeResponse&>(*response).success();
+           const auto result{error ? error : subscription_error(
+             static_cast<const message::SubscribeResponse&>(*response).status())};
+           watch->active = !result;
            if (!watch->active)
            {
              self->_watches.erase(entry);
@@ -294,7 +319,7 @@ namespace cipple::client
            }
            if (watch->on_registered)
            {
-             watch->on_registered(error, watch->active);
+             watch->on_registered(result, watch->active);
            }
          });
   }

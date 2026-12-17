@@ -43,6 +43,9 @@ namespace cipple::client
   enum class ClientError
   {
     kWrongShard = 1,
+    kSubscriptionLimit,
+    kServerBusy,
+    kSubscriptionKeyTooLong,
   };
 
   boost::system::error_code make_error_code(ClientError error) noexcept;
@@ -77,7 +80,7 @@ namespace cipple::client
   class Client final : public std::enable_shared_from_this<Client>
   {
   public:
-    // An empty error code means the server replied. The bool is the server's result.
+    // A subscription refusal carries its specific ClientError and false.
     using StatusHandler = std::function<void(boost::system::error_code, bool)>;
     // Inspect the result only when the error code is empty.
     using WriteHandler = std::function<void(boost::system::error_code, entity::WriteResult)>;

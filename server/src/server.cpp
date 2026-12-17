@@ -525,7 +525,7 @@ namespace cipple::server
           }
           const ConfigKey key{request.application_name(), request.key()};
           _subscriptions->subscribe(connection_id, key, request.known());
-          if (send(session, message::SubscribeResponse{request.uuid(), true}))
+          if (send(session, message::SubscribeResponse{request.uuid(), message::SubscribeStatus::kAccepted}))
           {
             _subscriptions->enable_relay(connection_id, key);
             schedule_dispatch();

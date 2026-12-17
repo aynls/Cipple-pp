@@ -9,6 +9,7 @@
 #include "protocol/configuration/put_request.hpp"
 #include "protocol/configuration/put_response.hpp"
 #include "protocol/subscription/subscribe_request.hpp"
+#include "protocol/subscription/subscribe_response.hpp"
 #include "protocol/message.hpp"
 #include "protocol/message_type.hpp"
 #include "binary/buffer_writer.hpp"
@@ -84,6 +85,30 @@ namespace
       result.write_u8(static_cast<std::uint8_t>(status));
       result.write_i64(revision);
       EXPECT_THROW(decode_message(result.bytes()), std::invalid_argument);
+    }
+  }
+
+  TEST(MessageProtocolTest, DistinguishesSubscriptionRefusalsAndRejectsUnknownCodes)
+  {
+    using cipple::message::SubscribeResponse;
+    using cipple::message::SubscribeStatus;
+    const auto id{Uuid::generate()};
+    for (const auto status : {SubscribeStatus::kAccepted, SubscribeStatus::kConnectionLimit,
+                              SubscribeStatus::kServerBusy, SubscribeStatus::kKeyTooLong})
+    {
+      BufferWriter body;
+      SubscribeResponse{id, status}.encode(body);
+      ASSERT_EQ(body.size(), 18);
+      EXPECT_EQ(body.bytes().back(), static_cast<std::uint8_t>(status));
+      const auto decoded{decode_message(body.bytes())};
+      EXPECT_EQ(decoded->uuid(), id);
+      EXPECT_EQ(dynamic_cast<const SubscribeResponse&>(*decoded).status(), status);
+    }
+    for (const auto code : {0, 5, 255})
+    {
+      auto body{message_body(MessageType::kSubscribeResponse)};
+      body.write_u8(static_cast<std::uint8_t>(code));
+      EXPECT_THROW(decode_message(body.bytes()), std::invalid_argument);
     }
   }
 

@@ -145,7 +145,7 @@ namespace
       case MessageType::kSubscribeResponse:
         {
           const auto& resp{static_cast<const cipple::message::SubscribeResponse&>(msg)};
-          if (!resp.success())
+          if (resp.status() != cipple::message::SubscribeStatus::kAccepted)
           {
             ++errors;
             finish();

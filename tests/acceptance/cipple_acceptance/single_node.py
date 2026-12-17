@@ -10,10 +10,11 @@ from pathlib import Path
 from cipple_acceptance.protocol import (
     DELETE_RESPONSE,
     PUT_RESPONSE,
-    SUBSCRIBE_RESPONSE,
+    SUBSCRIBED,
     UNSUBSCRIBE_RESPONSE,
     Conn,
     decode_bool_response,
+    decode_subscribe,
     decode_dispatch,
     decode_get,
     decode_retry,
@@ -240,9 +241,7 @@ def _protocol_bytes_and_subscription(port: int) -> dict:
         if reply.value != b"a\x00b":
             return _case("protocol_subscription", "fail", "含 NUL 的值没有按长度前缀原样读回。", [], observations)
 
-        subscribed = decode_bool_response(
-            reader.request(subscribe_request(uuid.uuid4(), APP, b"live")), SUBSCRIBE_RESPONSE
-        )
+        subscribed = decode_subscribe(reader.request(subscribe_request(uuid.uuid4(), APP, b"live"))) == SUBSCRIBED
         observations.append(f"subscribe={subscribed}")
         if not subscribed:
             return _case("protocol_subscription", "fail", "会话内订阅被拒绝。", [], observations)
@@ -293,7 +292,7 @@ def _subscriber_ack(port: int) -> dict:
             assert decode_write(writer.request(put_request(write_id(), APP, key, value)), PUT_RESPONSE).revision
 
         put(b"one")
-        assert decode_bool_response(reader.request(subscribe_request(uuid.uuid4(), APP, key)), SUBSCRIBE_RESPONSE)
+        assert decode_subscribe(reader.request(subscribe_request(uuid.uuid4(), APP, key))) == SUBSCRIBED
         first = decode_dispatch(reader.read_frame())
         assert first.state.value == b"one"
         for value in (b"two", b"three", b"four"):
@@ -319,7 +318,7 @@ def _subscriber_ack(port: int) -> dict:
         with closing(Conn("127.0.0.1", port)) as restored:
             request = subscribe_request(uuid.uuid4(), APP, key,
                                         known=(first.state.observed, first.state.modified))
-            assert decode_bool_response(restored.request(request), SUBSCRIBE_RESPONSE)
+            assert decode_subscribe(restored.request(request)) == SUBSCRIBED
             final = decode_dispatch(restored.read_frame())
             assert final.state.value == b"five" and final.state.modified == retry.state.modified
             restored.send(dispatch_response(final.uuid, True))
@@ -337,7 +336,7 @@ def _unchanged_reconnect(port: int) -> dict:
         assert known.modified == original.revision
         decode_get(writer.request(get_request(uuid.uuid4(), APP, b"other")))
         request = subscribe_request(uuid.uuid4(), APP, key, known=(known.observed, known.modified))
-        assert decode_bool_response(reader.request(request), SUBSCRIBE_RESPONSE)
+        assert decode_subscribe(reader.request(request)) == SUBSCRIBED
         assert decode_write(writer.request(first), PUT_RESPONSE) == original
         stale = put_request(write_id(), APP, key, b"conflict", expected=known.observed)
         assert decode_write(writer.request(stale), PUT_RESPONSE).status == 2
@@ -402,7 +401,7 @@ def _reconcile_deleted(port: int) -> dict:
         decode_retry(reader.request(subscribe_request(ahead, APP, key, known=(newer.observed + 500, old.modified))),
                      ahead)
         request = subscribe_request(uuid.uuid4(), APP, key, known=(old.observed, old.modified))
-        assert decode_bool_response(reader.request(request), SUBSCRIBE_RESPONSE)
+        assert decode_subscribe(reader.request(request)) == SUBSCRIBED
         absent = decode_dispatch(reader.read_frame())
         assert absent.state.value is None and absent.state.observed >= newer.observed, absent
         reader.send(dispatch_response(absent.uuid, True))

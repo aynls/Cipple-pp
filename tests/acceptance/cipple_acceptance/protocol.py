@@ -24,6 +24,10 @@ PUT_REQUEST = 8
 PUT_RESPONSE = 9
 SUBSCRIBE_REQUEST = 10
 SUBSCRIBE_RESPONSE = 11
+SUBSCRIBED = 1
+SUBSCRIPTION_LIMIT = 2
+SUBSCRIPTION_BUSY = 3
+SUBSCRIPTION_KEY_TOO_LONG = 4
 UNSUBSCRIBE_REQUEST = 12
 UNSUBSCRIBE_RESPONSE = 13
 DISPATCH_REQUEST = 16
@@ -195,6 +199,16 @@ def decode_write(body: bytes, expected: int) -> WriteResult:
     if status not in range(6) or revision < 0 or (revision > 0) != (status == 1) or reader.remaining():
         raise ProtocolError(f"invalid write result ({status}, {revision})")
     return WriteResult(status, revision)
+
+
+def decode_subscribe(body: bytes) -> int:
+    kind, _, reader = decode_body(body)
+    if kind != SUBSCRIBE_RESPONSE:
+        raise ProtocolError(f"expected subscription response, got {kind}")
+    status = reader.u8()
+    if status not in (SUBSCRIBED, SUBSCRIPTION_LIMIT, SUBSCRIPTION_BUSY, SUBSCRIPTION_KEY_TOO_LONG) or reader.remaining():
+        raise ProtocolError(f"invalid subscription result {status}")
+    return status
 
 
 def decode_bool_response(body: bytes, expected: int) -> bool:
