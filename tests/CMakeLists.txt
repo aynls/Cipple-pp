@@ -10,6 +10,7 @@ add_executable(cipple_tests
         common/uuid_test.cpp
         common/wrong_shard_response_test.cpp
         server/raft_persistence_test.cpp
+        server/snapshot_exporter_test.cpp
         server/sqlite_storage_test.cpp
         client/subscription_test.cpp
         integration/single_server_test.cpp
