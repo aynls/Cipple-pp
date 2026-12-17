@@ -32,12 +32,21 @@ add_library(cipple_common STATIC
         tcp/session.cpp
 )
 
+target_compile_features(cipple_common PUBLIC cxx_std_23)
 target_include_directories(cipple_common PUBLIC
-        ${CMAKE_CURRENT_SOURCE_DIR}
+        "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>"
+        "$<INSTALL_INTERFACE:include>"
+        "$<INSTALL_INTERFACE:include/cipple>"
 )
+target_link_libraries(cipple_common PUBLIC "$<BUILD_INTERFACE:Boost::asio>")
 
-target_link_libraries(cipple_common
-        PUBLIC Boost::asio
+# The installed SDK ships the header-only Boost components from this build.
+# Match the public definitions of the pinned boost-asio-core target.
+target_include_directories(cipple_common SYSTEM INTERFACE "$<INSTALL_INTERFACE:include/cipple/third_party>")
+target_compile_definitions(cipple_common INTERFACE
+        "$<INSTALL_INTERFACE:BOOST_ASIO_DISABLE_BOOST_DATE_TIME>"
+        "$<INSTALL_INTERFACE:BOOST_ASIO_DISABLE_BOOST_CONTEXT_FIBER>"
+        "$<INSTALL_INTERFACE:_WIN32_WINNT=0x0A00>"
 )
 
 if (MINGW)

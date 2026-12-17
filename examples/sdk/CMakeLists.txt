@@ -1,0 +1,10 @@
+cmake_minimum_required(VERSION 3.28)
+project(CippleExample LANGUAGES CXX)
+
+find_package(Cipple CONFIG REQUIRED)
+add_executable(read_feature main.cpp)
+target_link_libraries(read_feature PRIVATE Cipple::client)
+if (MSVC)
+    set_property(TARGET read_feature PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(read_feature PRIVATE /utf-8)
+endif ()
