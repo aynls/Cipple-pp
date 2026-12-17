@@ -325,7 +325,11 @@ namespace cipple::raft
     _last_commit_index.store(static_cast<std::uint64_t>(_writer->raft_applied_index()));
   }
 
-  ConfigurationMachine::~ConfigurationMachine() noexcept = default;
+  ConfigurationMachine::~ConfigurationMachine() noexcept
+  {
+    // On orderly shutdown only a completed transfer can be useful on restart.
+    expire_partial_snapshot(std::chrono::steady_clock::time_point::max());
+  }
 
   storage::SqliteStorage& ConfigurationMachine::reader() const noexcept
   {

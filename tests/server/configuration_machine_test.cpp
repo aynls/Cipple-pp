@@ -214,6 +214,9 @@ namespace
       ASSERT_TRUE(std::filesystem::exists(_pending));
       ASSERT_FALSE(std::filesystem::exists(_done));
     }
+    EXPECT_FALSE(std::filesystem::exists(_pending));
+    // A hard process kill bypasses the destructor and leaves the partial file.
+    std::ofstream{_pending} << "incomplete image";
     std::ofstream{_directory / "follower.db.snapshot.pending.done.tmp"} << "incomplete marker";
     ConfigurationMachine reopened{_db, {}};
     EXPECT_EQ(reopened.last_commit_index(), 1);
