@@ -1,7 +1,9 @@
 #include "uuid.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <random>
+#include <stdexcept>
 
 namespace cipple
 {
@@ -35,6 +37,43 @@ namespace cipple
     id._bytes[6] = (id._bytes[6] & 0x0F) | 0x40;
     id._bytes[8] = (id._bytes[8] & 0x3F) | 0x80;
     return id;
+  }
+
+  Uuid Uuid::generate_v7()
+  {
+    const auto now{std::chrono::system_clock::now().time_since_epoch()};
+    return generate_v7(std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+  }
+
+  Uuid Uuid::generate_v7(const std::int64_t unix_ms)
+  {
+    if (unix_ms < 0 || unix_ms >= (std::int64_t{1} << 48))
+    {
+      throw std::invalid_argument{"UUIDv7 timestamp must fit in 48 bits"};
+    }
+    // Keep the random tail and RFC variant of a fresh UUID, replacing its
+    // first 48 bits with the big-endian Unix timestamp and setting version 7.
+    auto id{generate()};
+    for (int i{0}; i < 6; ++i)
+    {
+      id._bytes[i] = static_cast<std::uint8_t>(unix_ms >> (8 * (5 - i)));
+    }
+    id._bytes[6] = (id._bytes[6] & 0x0F) | 0x70;
+    return id;
+  }
+
+  std::optional<std::int64_t> Uuid::timestamp_ms() const noexcept
+  {
+    if ((_bytes[6] >> 4) != 7 || (_bytes[8] & 0xC0) != 0x80)
+    {
+      return std::nullopt;
+    }
+    std::int64_t timestamp{0};
+    for (int i{0}; i < 6; ++i)
+    {
+      timestamp = (timestamp << 8) | _bytes[i];
+    }
+    return timestamp;
   }
 
   Uuid Uuid::from_bytes(const std::span<const std::uint8_t, 16> bytes) noexcept

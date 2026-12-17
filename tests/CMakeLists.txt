@@ -7,6 +7,7 @@ add_executable(cipple_tests
         common/message_protocol_test.cpp
         common/shard_layout_test.cpp
         common/tcp_transport_test.cpp
+        common/uuid_test.cpp
         common/wrong_shard_response_test.cpp
         server/raft_persistence_test.cpp
         server/sqlite_storage_test.cpp

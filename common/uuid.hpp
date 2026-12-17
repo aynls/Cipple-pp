@@ -10,12 +10,17 @@
 
 namespace cipple
 {
-  // 16 字节二进制 UUID（v4 随机）。值类型，构造后不可变；
+  // 16 字节二进制 UUID。值类型，构造后不可变。
   // 线上协议按定长（16字节）裸字节读写，不加长度前缀。
   class Uuid
   {
   public:
     static Uuid generate(); // v4 随机，线程安全
+    // RFC 9562, section 5.7. The timestamp is part of the identity.
+    static Uuid generate_v7();
+    static Uuid generate_v7(std::int64_t unix_ms);
+    std::optional<std::int64_t> timestamp_ms() const noexcept;
+
     static Uuid from_bytes(std::span<const std::uint8_t, 16>) noexcept; // 解码用
     static std::optional<Uuid> parse(std::string_view) noexcept; // "8-4-4-4-12" 格式，日志/测试用
 
