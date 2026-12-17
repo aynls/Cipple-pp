@@ -376,7 +376,7 @@ namespace cipple::client
   void Client::unsubscribe(std::string application_name, std::string key, StatusHandler on_done)
   {
     const entity::ConfigKey topic{application_name, key};
-    _watches.erase(topic);
+    const bool tracked{_watches.erase(topic) != 0};
     if (_relay)
     {
       _relay->track(topic, false);
@@ -391,11 +391,21 @@ namespace cipple::client
     }
     send(message::UnsubscribeRequest{Uuid::generate(), std::move(application_name), std::move(key)},
          MessageType::kUnsubscribeResponse,
-         [on_done{std::move(on_done)}](const error_code error, const message::Message* response)
+         [session{std::weak_ptr<tcp::Session>{_session}}, tracked, on_done{std::move(on_done)}](
+           const error_code error, const message::Message* response)
          {
+           const bool success{!error && static_cast<const message::UnsubscribeResponse&>(*response).success()};
+           // Without confirmation, heartbeats could keep an orphaned server watch alive.
+           if (tracked && !success)
+           {
+             if (const auto owner{session.lock()}; owner && owner->is_open())
+             {
+               owner->close();
+             }
+           }
            if (on_done)
            {
-             on_done(error, !error && static_cast<const message::UnsubscribeResponse&>(*response).success());
+             on_done(error, success);
            }
          });
   }

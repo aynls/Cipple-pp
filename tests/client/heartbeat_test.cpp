@@ -50,7 +50,7 @@ namespace
               message->uuid(), cipple::message::SubscribeStatus::kAccepted
             }));
           }
-          else if (message->type() == MessageType::kUnsubscribeRequest && _respond)
+          else if (message->type() == MessageType::kUnsubscribeRequest && _respond && !_ignore_unsubscribe)
           {
             EXPECT_FALSE(peer.async_send(cipple::message::UnsubscribeResponse{message->uuid(), true}));
           }
@@ -59,10 +59,11 @@ namespace
       });
     }
 
-    void start()
+    void start(const std::chrono::milliseconds request_timeout = 10s)
     {
       listen();
-      _client = Client::start_any(_io, {_listener.local_endpoint()}, {}, {.heartbeat_interval = 150ms});
+      _client = Client::start_any(_io, {_listener.local_endpoint()}, {},
+                                  {.request_timeout = request_timeout, .heartbeat_interval = 150ms});
       for (const auto key : {"one", "two"})
       {
         _client->subscribe("app", key, [](const auto&) { return true; }, [this](error_code error, bool active)
@@ -92,6 +93,7 @@ namespace
     int _registrations{0};
     int _heartbeats{0};
     bool _respond{true};
+    bool _ignore_unsubscribe{false};
   };
 
   TEST_F(HeartbeatTest, TrafficPostponesOneSharedHeartbeatForAllWatches)
@@ -127,6 +129,26 @@ namespace
     EXPECT_EQ(_connections, 2);
     _respond = true;
     EXPECT_TRUE(until([&] { return _registrations == 4; }));
+    _client->stop();
+  }
+
+  TEST_F(HeartbeatTest, UnconfirmedUnsubscribeReleasesTheOldSessionAndRestoresOnlyRemainingWatches)
+  {
+    start(350ms);
+    ASSERT_TRUE(until([&] { return _registrations == 2; }));
+    _ignore_unsubscribe = true;
+    bool timed_out{false};
+    _client->unsubscribe("app", "one", [&](const error_code error, const bool success)
+    {
+      EXPECT_EQ(error, asio::error::timed_out);
+      EXPECT_FALSE(success);
+      timed_out = true;
+    });
+    ASSERT_TRUE(until([&] { return timed_out; }));
+    EXPECT_GT(_heartbeats, 0);
+    ASSERT_TRUE(until([&] { return _connections == 2 && _registrations == 3; }));
+    _io.run_for(200ms);
+    EXPECT_EQ(_registrations, 3);
     _client->stop();
   }
 
