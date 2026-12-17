@@ -181,6 +181,37 @@ def rpc_limits(cluster: Cluster) -> None:
                "replication did not resume after RPC slots were released")
 
 
+def follower_pressure(cluster: Cluster) -> None:
+    cluster.start_all()
+    leader = cluster.leader()
+    follower = (leader + 1) % 3
+    db = cluster.db(follower)
+    wal = Path(str(db) + "-wal")
+    with closing(cluster.connect(leader, timeout=10)) as conn:
+        seed = write_id()
+        assert decode_write(conn.request(put_request(seed, APP, b"large", b"start")), PUT_RESPONSE).status == 1
+        eventually(lambda: cluster.committed_index(follower, seed), "missing seed on follower")
+        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as reader:
+            reader.execute("BEGIN")
+            reader.execute("SELECT count(*) FROM configuration").fetchone()
+            for i in range(15):
+                last = write_id()
+                request = put_request(last, APP, b"large", bytes([i]) * (6 << 20))
+                result = decode_write(conn.request(request), PUT_RESPONSE)
+                assert result.status == 1, result
+                if i < 10:
+                    eventually(lambda: cluster.committed_index(follower, last), "follower fell behind before pressure")
+            eventually(lambda: "Pausing new Raft entries" in cluster.nodes[follower].text("stderr"),
+                       "follower did not pause replication")
+            assert not cluster.committed_index(follower, last)
+            assert wal.stat().st_size < 85 << 20
+            assert cluster.leader() == leader, "large writes caused an unnecessary election"
+        eventually(lambda: cluster.committed_index(follower, last) == result.revision,
+                   "follower did not catch up after the reader closed", timeout=25)
+        assert rows(db, "SELECT length(value), hex(substr(value, -1)) FROM configuration") == [(6 << 20, "0E")]
+        cluster.observations.append(f"leader {leader + 1} stayed available, follower {follower + 1} caught up")
+
+
 def configuration_capacity(cluster: Cluster) -> None:
     limits = ("--max-configurations", "1", "--max-configuration-bytes", "12")
     cluster.start(0, *limits)
@@ -495,7 +526,8 @@ def snapshot_catchup(cluster: Cluster) -> None:
 def run_raft(server: Path, client: Path, work: Path, env: dict[str, str]) -> list[dict]:
     cases = []
     for name, run in (("raft_rpc_limits", rpc_limits), ("configuration_capacity", configuration_capacity),
-                      ("raft_failover", failover), ("raft_expired_retry", expired_retry),
+                      ("raft_follower_pressure", follower_pressure), ("raft_failover", failover),
+                      ("raft_expired_retry", expired_retry),
                       ("raft_checkpoint_restart", checkpoint_restart), ("raft_snapshot_catchup", snapshot_catchup)):
         cluster = Cluster(server, client, work / name, env)
         status, detail = "pass", "通过"

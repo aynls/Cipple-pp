@@ -148,6 +148,13 @@ namespace cipple::raft
         }
 
         nuraft::raft_params params;
+        if (!_standalone)
+        {
+          // A large durable append or prefix deletion can take longer than
+          // NuRaft's 250 ms default election minimum. Keep heartbeats at 125 ms.
+          params.election_timeout_lower_bound_ = 1000;
+          params.election_timeout_upper_bound_ = 1800;
+        }
         params.snapshot_distance_ = options.snapshot_distance;
         params.reserved_log_items_ = 1;
         params.client_req_timeout_ = kClientRequestTimeoutMs;
