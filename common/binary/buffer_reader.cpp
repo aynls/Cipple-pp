@@ -49,7 +49,12 @@ namespace cipple::tcp
 
   bool BufferReader::read_bool()
   {
-    return read_u8() == 1;
+    const auto value{read_u8()};
+    if (value > 1)
+    {
+      throw std::invalid_argument{"BufferReader: expected a boolean byte"};
+    }
+    return value == 1;
   }
 
   std::string BufferReader::read_string()

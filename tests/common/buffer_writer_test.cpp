@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -119,4 +120,6 @@ TEST(BufferWriterTest, PatchU32OutOfRangeThrows)
   writer.write_u8(0);
 
   EXPECT_THROW(writer.patch_u32(0, 0), std::out_of_range);
+  EXPECT_THROW(writer.patch_u32(std::numeric_limits<std::size_t>::max(), 0), std::out_of_range);
+  EXPECT_EQ(writer.bytes(), (std::vector<std::uint8_t>{0}));
 }

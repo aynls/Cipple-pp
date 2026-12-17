@@ -52,7 +52,7 @@ namespace cipple::tcp
 
   void BufferWriter::patch_u32(const std::size_t pos, const std::uint32_t value)
   {
-    if (pos + 4 > _buffer.size())
+    if (pos > _buffer.size() || _buffer.size() - pos < 4)
     {
       throw std::out_of_range{"BufferWriter::patch_u32: position out of range"};
     }

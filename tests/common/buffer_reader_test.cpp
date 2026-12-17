@@ -14,6 +14,16 @@ using cipple::Uuid;
 using cipple::tcp::BufferReader;
 using cipple::tcp::BufferWriter;
 
+TEST(BufferReaderTest, AcceptsOnlyCanonicalBooleans)
+{
+  const std::array<std::uint8_t, 4> raw{0, 1, 2, 255};
+  BufferReader reader{raw};
+  EXPECT_FALSE(reader.read_bool());
+  EXPECT_TRUE(reader.read_bool());
+  EXPECT_THROW(reader.read_bool(), std::invalid_argument);
+  EXPECT_THROW(reader.read_bool(), std::invalid_argument);
+}
+
 TEST(BufferReaderTest, ReadsU8)
 {
   const std::vector<std::uint8_t> raw{0xAB};

@@ -18,7 +18,7 @@ namespace cipple::tcp
     std::uint64_t read_u64();
     std::int32_t read_i32();
     std::int64_t read_i64();
-    bool read_bool(); // 单字节，1 为 true
+    bool read_bool(); // 单字节，只接受 0 和 1
     std::string read_string(); // u64 长度前缀 + 原始字节，不校验编码
     std::span<const std::uint8_t> read_bytes(std::size_t n); // 裸字节，零拷贝
 
