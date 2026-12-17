@@ -10,6 +10,7 @@ add_executable(cipple_tests
         common/wrong_shard_response_test.cpp
         server/raft_persistence_test.cpp
         server/sqlite_storage_test.cpp
+        client/subscription_test.cpp
         client/subscription_store_test.cpp
         integration/single_server_test.cpp
 )
