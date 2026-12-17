@@ -251,26 +251,15 @@ namespace cipple::raft
       return true;
     }
 
-    std::int32_t leader_id() const noexcept
-    {
-      const std::lock_guard lock{_server_mutex};
-      if (!_server)
-      {
-        return -1;
-      }
-      return _server->get_leader();
-    }
-
     void stop() noexcept
     {
       const std::lock_guard stop_lock{_stop_mutex};
-      if (_stop_started)
-      {
-        return;
-      }
-      _stop_started = true;
       {
         const std::lock_guard lock{_state->mutex};
+        if (_state->stopping)
+        {
+          return;
+        }
         _state->stopping = true;
       }
       _state->wakeup.notify_all();
@@ -395,7 +384,7 @@ namespace cipple::raft
           return _state->stopping || _server->is_leader();
         });
       }
-      if (!_server || !_server->is_leader())
+      if (!_server->is_leader())
       {
         complete(request);
         return;
@@ -492,10 +481,8 @@ namespace cipple::raft
       {
         close_nuraft_part([this] { _asio_service->stop(); });
       }
-      {
-        const std::lock_guard lock{_server_mutex};
-        _server.reset();
-      }
+      // Both workers have joined. No other thread accesses these handles.
+      _server.reset();
       _listener.reset();
       _asio_service.reset();
       _logger.reset();
@@ -509,12 +496,10 @@ namespace cipple::raft
     nuraft::ptr<nuraft::logger> _logger;
     nuraft::ptr<nuraft::asio_service> _asio_service;
     nuraft::ptr<nuraft::rpc_listener> _listener;
-    mutable std::mutex _server_mutex;
     nuraft::ptr<nuraft::raft_server> _server;
     std::jthread _snapshot_worker;
     std::thread _worker;
     std::mutex _stop_mutex;
-    bool _stop_started{false};
   };
 
   RaftNode::RaftNode(const RaftOptions& options, std::shared_ptr<ConfigurationMachine> state_machine)
@@ -527,11 +512,6 @@ namespace cipple::raft
   bool RaftNode::submit(std::vector<std::uint8_t> command, Completion completion)
   {
     return _impl->submit(std::move(command), std::move(completion));
-  }
-
-  std::int32_t RaftNode::leader_id() const noexcept
-  {
-    return _impl->leader_id();
   }
 
   void RaftNode::stop() noexcept

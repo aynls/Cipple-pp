@@ -30,7 +30,6 @@ namespace cipple::raft
     RaftNode& operator=(const RaftNode&) = delete;
 
     bool submit(std::vector<std::uint8_t> command, Completion completion);
-    std::int32_t leader_id() const noexcept;
     void stop() noexcept;
 
   private:

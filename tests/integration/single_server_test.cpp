@@ -252,6 +252,8 @@ namespace
     node.stop();
     ASSERT_EQ(cancelled.wait_for(0s), std::future_status::ready);
     EXPECT_FALSE(cancelled.get());
+    node.stop();
+    EXPECT_FALSE(node.submit({}, {}));
   }
 
   TEST_F(SingleServerTest, ReplacesAtCapacityAndRejectsOnlyTheNewWatch)
