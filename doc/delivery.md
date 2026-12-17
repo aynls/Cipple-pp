@@ -37,7 +37,11 @@ $client = './build/windows-release/client/cipple_client.exe'
 & $client --verbose --if-revision 12 7001 put demo feature 'mode=production'
 ```
 
-如果另一条写入已经成功，命令返回 `Version conflict`。重新读取后再决定是否覆盖。若写入超时且结果未知，沿用原来的参数、条件、分片和 `--request-id UUID` 重试。命令行会输出不确定写入的 UUID。
+如果另一条写入已经成功，命令返回 `Version conflict`。重新读取后再决定是否覆盖。
+
+PUT 和 DELETE 使用 UUIDv7。`--verbose` 会打印 `Write request ID`。若已发起的写入结果未知，命令行也会输出原 ID。默认等待时间为 10 秒。在原 ID 创建后的 60 秒内，可加上 `--request-id` 并填入该 ID，沿用相同参数、条件和分片重试。调整 `--timeout-ms` 或重新连接都不会续期。
+
+收到 `Write request expired` 时，先用 GET 核对当前值和版本。原操作可能已经提交，直接换新 ID 重发有覆盖其他写入的风险。收到 `Invalid write timestamp` 时，检查 UUIDv7 和各机器的时钟。客户端时间最多允许超前 5 秒，落后会缩短可用窗口。集群记录的时间只前进，若 Leader 时间大幅跳到未来，校正后可能仍需等待其他时钟追上。
 
 订阅默认每秒发送一次心跳，可通过 `--heartbeat-ms` 调整。`--unsubscribe-after N` 在成功处理 N 个状态后退订，首次收到的缺失状态也计数。N 为 0 时注册后立即退订。`--timeout-ms` 控制请求和首次注册的等待期限，已注册的订阅会持续运行。
 
@@ -104,7 +108,7 @@ $client = './build/windows-release/client/cipple_client.exe'
 
 ## 数据文件
 
-本次重构变更了通信格式、Raft 命令和应用表结构。各节点与客户端应使用同一版本，用新的服务端数据库启动实验。原有文件可另行保留。
+本次重构变更了写请求 ID 的要求、写入结果码、Raft 命令和应用表结构。各节点与客户端应使用同一版本，用新的服务端数据库启动实验。原有文件可另行保留。
 
 服务器以 `<database>` 为应用数据库，在同目录创建 `<database>.raft` 日志库、`<database>.snapshot.*` 快照和运行期独占的 `<database>.raft.lock`。同一数据库只能由一个节点打开。重启副本时保留本次部署的数据文件。备份时停机并完整保留应用库、Raft 库、快照和 SQLite WAL 等关联文件。
 

@@ -21,7 +21,7 @@ $bench = './build/windows-release/bench/cipple_bench.exe'
 py -3 -B bench/wire_driver.py --servers 127.0.0.1:7001 --app bench --key state --subs 8 --ops 30 --out out/wire.json
 ```
 
-每次运行独占测试键。订阅者收到并回执初始状态后才开始发布。两个驱动都用值的前 16 字节存放本次 PUT 的 UUID，用于关联写入响应和推送的修改版本。`--value-bytes` 包含这 16 字节。Python 的 `--t0` 仅作为报告标识。
+每次运行独占测试键。订阅者收到并回执初始状态后才开始发布。两个驱动都在每次 PUT 前生成 UUIDv7，写入值的前 16 字节以关联响应和推送的修改版本。`--value-bytes` 包含这 16 字节。Python 的 `--t0` 仅作为报告标识。跨机运行时应同步驱动和集群的时钟，遵守[写入有效期](../doc/behavior.md#配置与写入)。
 
 延迟从发送 PUT 前开始，到解析出推送状态后、发送回执前结束。成功要求所有写入获确认，且每个订阅者都看到最后一次写入。连续更新可能被合并，`--gap-ms 0` 可以检验这种负载下的收敛情况。
 
