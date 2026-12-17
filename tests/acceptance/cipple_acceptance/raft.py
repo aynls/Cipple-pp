@@ -7,7 +7,7 @@ import sqlite3
 import time
 import traceback
 import uuid
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 from cipple_acceptance.protocol import (
@@ -214,6 +214,52 @@ def follower_pressure(cluster: Cluster) -> None:
                    "follower did not catch up after the reader closed", timeout=25)
         assert rows(db, "SELECT length(value), hex(substr(value, -1)) FROM configuration") == [(6 << 20, "0E")]
         cluster.observations.append(f"leader {leader + 1} stayed available, follower {follower + 1} caught up")
+
+
+def quorum_pressure(cluster: Cluster) -> None:
+    cluster.start_all()
+    leader = cluster.leader()
+    followers = [node for node in cluster.nodes if node != leader]
+    with closing(cluster.connect(leader, timeout=12)) as conn, ExitStack() as pins:
+        seed = write_id()
+        assert decode_write(conn.request(put_request(seed, APP, b"hot", b"seed")), PUT_RESPONSE).status == 1
+        for follower in followers:
+            eventually(lambda: cluster.committed_index(follower, seed), "missing seed on follower")
+            uri = cluster.db(follower).resolve().as_uri() + "?mode=ro"
+            reader = pins.enter_context(closing(sqlite3.connect(uri, uri=True)))
+            reader.execute("BEGIN")
+            reader.execute("SELECT count(*) FROM configuration").fetchone()
+
+        for i in range(16):
+            mutation = write_id()
+            request = put_request(mutation, APP, b"hot", bytes([i]) * (6 << 20))
+            reply = conn.request(request)
+            if reply[0] != PUT_RESPONSE:
+                decode_retry(reply, mutation)
+                break
+            assert decode_write(reply, PUT_RESPONSE).status == 1
+            if i < 10:
+                for follower in followers:
+                    eventually(lambda: cluster.committed_index(follower, mutation), "follower fell behind")
+        else:
+            raise AssertionError("both blocked followers continued taking new mutations")
+        for follower in followers:
+            eventually(lambda: "Pausing new Raft entries" in cluster.nodes[follower].text("stderr"),
+                       "expected backpressure on both followers")
+        # The old leader may have persisted the first attempt. Further retries must
+        # not accumulate copies while the followers cannot replicate the command.
+        for _ in range(4):
+            decode_retry(conn.request(request), mutation)
+        log = Path(str(cluster.db(leader)) + ".raft")
+        copies = rows(log, "SELECT count(*) FROM raft_log WHERE instr(payload, ?) > 0", (mutation.bytes,))[0][0]
+        assert copies <= 1, f"old leader retained {copies} copies of one blocked request"
+
+    active = cluster.leader()
+    with closing(cluster.connect(active, timeout=12)) as conn:
+        result = decode_write(conn.request(request), PUT_RESPONSE)
+        assert result.status == 1 and decode_write(conn.request(request), PUT_RESPONSE) == result
+    eventually(lambda: all(cluster.committed_index(n, mutation) == result.revision for n in cluster.nodes),
+               "the retried request did not converge after both readers closed", timeout=25)
 
 
 def configuration_capacity(cluster: Cluster) -> None:
@@ -561,7 +607,8 @@ def snapshot_catchup(cluster: Cluster) -> None:
 def run_raft(server: Path, client: Path, work: Path, env: dict[str, str]) -> list[dict]:
     cases = []
     for name, run in (("raft_rpc_limits", rpc_limits), ("configuration_capacity", configuration_capacity),
-                      ("raft_follower_pressure", follower_pressure), ("raft_failover", failover),
+                      ("raft_follower_pressure", follower_pressure), ("raft_quorum_pressure", quorum_pressure),
+                      ("raft_failover", failover),
                       ("raft_expired_retry", expired_retry), ("raft_empty_log_election", empty_log_election),
                       ("raft_checkpoint_restart", checkpoint_restart), ("raft_snapshot_catchup", snapshot_catchup)):
         cluster = Cluster(server, client, work / name, env)
