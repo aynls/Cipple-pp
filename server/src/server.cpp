@@ -188,8 +188,10 @@ namespace cipple::server
 
   std::shared_ptr<Server> Server::start(asio::io_context& context, const asio::ip::tcp::endpoint& endpoint,
                                         const std::filesystem::path& database, raft::RaftOptions options,
-                                        std::optional<ShardOwnership> shard, const RelayRecoveryOptions recovery)
+                                        std::optional<ShardOwnership> shard, const RelayRecoveryOptions recovery,
+                                        const ServerLimits limits)
   {
+    limits.validate();
     recovery.validate();
     if (shard)
     {
@@ -260,7 +262,7 @@ namespace cipple::server
     {
       throw std::runtime_error{"Raft database missing beside a previously applied state machine"};
     }
-    server->_subscriptions = std::make_unique<Subscriptions>(server->_machine->reader(), recovery);
+    server->_subscriptions = std::make_unique<Subscriptions>(server->_machine->reader(), recovery, limits);
     server->_raft = std::make_unique<raft::RaftNode>(options, server->_machine);
     server->accept_next();
     server->check_deadlines();
@@ -329,6 +331,11 @@ namespace cipple::server
 
   void Server::attach(asio::ip::tcp::socket socket)
   {
+    if (!_subscriptions->can_attach())
+    {
+      // Dropping the new socket does not disturb any admitted session.
+      return;
+    }
     const auto id{++_next_connection_id};
     const auto weak{weak_from_this()};
     boost::system::error_code error;
@@ -524,8 +531,9 @@ namespace cipple::server
             break;
           }
           const ConfigKey key{request.application_name(), request.key()};
-          _subscriptions->subscribe(connection_id, key, request.known());
-          if (send(session, message::SubscribeResponse{request.uuid(), message::SubscribeStatus::kAccepted}))
+          const auto status{_subscriptions->subscribe(connection_id, key, request.known())};
+          if (send(session, message::SubscribeResponse{request.uuid(), status})
+              && status == message::SubscribeStatus::kAccepted)
           {
             _subscriptions->enable_relay(connection_id, key);
             schedule_dispatch();

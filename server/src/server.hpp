@@ -8,6 +8,8 @@
 #include <memory>
 #include <optional>
 
+#include "server_limits.hpp"
+
 namespace cipple::message
 {
   class Message;
@@ -57,7 +59,7 @@ namespace cipple::server
                                          const boost::asio::ip::tcp::endpoint& endpoint,
                                          const std::filesystem::path& database, raft::RaftOptions options,
                                          std::optional<ShardOwnership> shard = std::nullopt,
-                                         RelayRecoveryOptions recovery = {});
+                                         RelayRecoveryOptions recovery = {}, ServerLimits limits = {});
     ~Server() noexcept;
 
     const boost::asio::ip::tcp::endpoint& local_endpoint() const noexcept;

@@ -6,6 +6,7 @@
 
 #include "protocol/subscription/dispatch_request.hpp"
 #include "protocol/subscription/relay_messages.hpp"
+#include "protocol/subscription/subscribe_response.hpp"
 #include "server.hpp"
 #include "storage/sqlite_storage.hpp"
 #include "protocol/frame_codec.hpp"
@@ -38,13 +39,20 @@ namespace cipple::server
     }
   }
 
-  Subscriptions::Subscriptions(storage::SqliteStorage& reader, const RelayRecoveryOptions recovery) noexcept
+  Subscriptions::Subscriptions(storage::SqliteStorage& reader, const RelayRecoveryOptions recovery,
+                               const ServerLimits limits) noexcept
     : _reader{reader}
+      , _limits{limits}
       , _bytes_per_second{static_cast<double>(recovery.bytes_per_second)}
       , _burst_bytes{static_cast<double>(recovery.burst_bytes)}
       , _tokens{_burst_bytes}
       , _refill_at{Clock::now()}
   {
+  }
+
+  bool Subscriptions::can_attach() const noexcept
+  {
+    return _connections.size() < _limits.max_connections;
   }
 
   void Subscriptions::attach(const ConnectionId id, std::shared_ptr<tcp::Session> session, std::string address)
@@ -101,13 +109,36 @@ namespace cipple::server
     }
   }
 
-  void Subscriptions::subscribe(const ConnectionId id, ConfigKey key, const std::optional<entity::StateRevision> known)
+  message::SubscribeStatus Subscriptions::subscribe(const ConnectionId id, const ConfigKey& key,
+                                                   const std::optional<entity::StateRevision> known)
   {
-    unsubscribe(id, key);
+    using message::SubscribeStatus;
+    if (key.first.size() > _limits.max_subscription_key_bytes
+        || key.second.size() > _limits.max_subscription_key_bytes - key.first.size())
+    {
+      return SubscribeStatus::kKeyTooLong;
+    }
+
     auto& subscriptions{_connections.at(id).subscriptions};
+    if (subscriptions.contains(key))
+    {
+      // Replacing an existing watch consumes no additional capacity, even at the limit.
+      unsubscribe(id, key);
+    }
+    else if (subscriptions.size() >= _limits.max_subscriptions_per_connection)
+    {
+      return SubscribeStatus::kConnectionLimit;
+    }
+    else if (_subscription_count >= _limits.max_subscriptions)
+    {
+      return SubscribeStatus::kServerBusy;
+    }
+
     subscriptions.emplace(key, Subscription{known, {}, ++_next_subscription});
+    ++_subscription_count;
     _subscribers[key].insert(id);
-    _ready[std::move(key)].insert(id);
+    _ready[key].insert(id);
+    return SubscribeStatus::kAccepted;
   }
 
   void Subscriptions::enable_relay(const ConnectionId id, const ConfigKey& key)
@@ -155,6 +186,7 @@ namespace cipple::server
           std::cerr << "Relay branch update failed: " << error.what() << '\n';
         }
         subscriptions.erase(entry);
+        --_subscription_count;
       }
     }
   }

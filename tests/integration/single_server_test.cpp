@@ -27,12 +27,14 @@ namespace
   using boost::system::error_code;
   using cipple::Uuid;
   using cipple::client::Client;
+  using cipple::client::ClientError;
   using cipple::entity::ConfigurationState;
   using cipple::entity::WriteCondition;
   using cipple::entity::WriteResult;
   using cipple::entity::WriteStatus;
   using cipple::raft::RaftOptions;
   using cipple::server::Server;
+  using cipple::server::ServerLimits;
   using cipple::storage::SqliteStorage;
 
   class SingleServerTest : public testing::Test
@@ -43,18 +45,19 @@ namespace
       ASSERT_TRUE(std::filesystem::create_directory(_directory));
     }
 
-    std::shared_ptr<Server> open_server(const std::int32_t distance = RaftOptions{}.snapshot_distance)
+    std::shared_ptr<Server> open_server(const std::int32_t distance = RaftOptions{}.snapshot_distance,
+                                        const ServerLimits limits = {})
     {
       RaftOptions options;
       options.node_id = 1;
       options.members = {{1, "127.0.0.1:0"}};
       options.snapshot_distance = distance;
-      return Server::start(_io, {asio::ip::address_v4::loopback(), 0}, _db, std::move(options));
+      return Server::start(_io, {asio::ip::address_v4::loopback(), 0}, _db, std::move(options), {}, {}, limits);
     }
 
-    void start_server()
+    void start_server(const ServerLimits limits = {})
     {
-      _server = open_server();
+      _server = open_server(RaftOptions{}.snapshot_distance, limits);
     }
 
     void TearDown() override
@@ -150,6 +153,114 @@ namespace
   {
     EXPECT_THROW(open_server(0), std::invalid_argument);
     EXPECT_THROW(open_server(-1), std::invalid_argument);
+  }
+
+  TEST_F(SingleServerTest, RejectsInvalidLimitsBeforeOpeningTheDatabase)
+  {
+    EXPECT_THROW(start_server({.max_connections = 0}), std::invalid_argument);
+    EXPECT_THROW(start_server({.max_subscriptions_per_connection = 0}), std::invalid_argument);
+    EXPECT_THROW(start_server({.max_subscriptions = 0}), std::invalid_argument);
+    EXPECT_THROW(start_server({.max_subscription_key_bytes = 0}), std::invalid_argument);
+    EXPECT_FALSE(std::filesystem::exists(_db));
+  }
+
+  TEST_F(SingleServerTest, ReplacesAtCapacityAndRejectsOnlyTheNewWatch)
+  {
+    start_server({.max_subscriptions_per_connection = 1, .max_subscriptions = 1, .max_subscription_key_bytes = 6});
+    int connections{0};
+    int deliveries{0};
+    const auto client{Client::start(_io, _server->local_endpoint(), {.on_connected = [&] { ++connections; }})};
+    const auto subscribe{[&](const std::string& key)
+    {
+      return request<bool>([&](auto done)
+      {
+        client->subscribe("app", key, [&](const ConfigurationState&)
+        {
+          ++deliveries;
+          return true;
+        }, std::move(done));
+      });
+    }};
+    ASSERT_EQ(subscribe("one"), true);
+    ASSERT_TRUE(run_until([&] { return deliveries == 1; }));
+    ASSERT_EQ(subscribe("one"), true);
+    ASSERT_TRUE(run_until([&] { return deliveries == 2; }));
+    const auto refused{subscribe("two")};
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error(), ClientError::kSubscriptionLimit);
+    const auto oversized{subscribe("four")};
+    ASSERT_FALSE(oversized);
+    EXPECT_EQ(oversized.error(), ClientError::kSubscriptionKeyTooLong);
+    ASSERT_EQ(written([&](auto done) { client->put("app", "one", "new", std::move(done)); }), true);
+    ASSERT_TRUE(run_until([&] { return deliveries == 3; }));
+    ASSERT_EQ(request<bool>([&](auto done) { client->unsubscribe("app", "one", std::move(done)); }), true);
+    ASSERT_EQ(subscribe("two"), true);
+    ASSERT_TRUE(run_until([&] { return deliveries == 4; }));
+    EXPECT_EQ(connections, 1);
+  }
+
+  TEST_F(SingleServerTest, RetriesOnlyTheBusyWatchAndReleasesCapacityOnDisconnect)
+  {
+    start_server({.max_subscriptions = 2});
+    const auto holder{Client::start(_io, _server->local_endpoint())};
+    const auto accept{[](const ConfigurationState&) { return true; }};
+    ASSERT_EQ(request<bool>([&](auto done) { holder->subscribe("app", "shared", accept, std::move(done)); }), true);
+
+    int connections{0};
+    int existing{0};
+    int restored{0};
+    std::vector<error_code> results;
+    const auto client{Client::start(_io, _server->local_endpoint(), {.on_connected = [&] { ++connections; }})};
+    ASSERT_EQ(request<bool>([&](auto done)
+    {
+      client->subscribe("app", "shared", [&](const ConfigurationState&)
+      {
+        ++existing;
+        return true;
+      }, std::move(done));
+    }), true);
+    client->subscribe("app", "waiting", [&](const ConfigurationState&)
+    {
+      ++restored;
+      return true;
+    }, [&](const error_code error, const bool success)
+    {
+      EXPECT_EQ(success, !error);
+      results.push_back(error);
+    });
+    ASSERT_TRUE(run_until([&] { return !results.empty() && existing == 1; }));
+    ASSERT_EQ(results.front(), ClientError::kServerBusy);
+    ASSERT_EQ(written([&](auto done) { client->put("app", "shared", "new", std::move(done)); }), true);
+    ASSERT_TRUE(run_until([&] { return existing == 2; }));
+    EXPECT_EQ(restored, 0);
+    holder->stop();
+    ASSERT_TRUE(run_until([&] { return restored == 1; }));
+    EXPECT_FALSE(results.back());
+    EXPECT_EQ(existing, 2);
+    EXPECT_EQ(connections, 1);
+  }
+
+  TEST_F(SingleServerTest, UnsubscribingDuringBackoffCancelsTheRegistration)
+  {
+    start_server({.max_subscriptions = 1});
+    const auto client{Client::start(_io, _server->local_endpoint())};
+    const auto accept{[](const ConfigurationState&) { return true; }};
+    ASSERT_EQ(request<bool>([&](auto done) { client->subscribe("app", "one", accept, std::move(done)); }), true);
+    int registrations{0};
+    client->subscribe("app", "two", accept, [&](const error_code error, const bool success)
+    {
+      EXPECT_FALSE(success);
+      EXPECT_EQ(error, ClientError::kServerBusy);
+      ++registrations;
+    });
+    ASSERT_TRUE(run_until([&] { return registrations == 1; }));
+    for (const auto key : {"two", "one"})
+    {
+      ASSERT_EQ(request<bool>([&](auto done) { client->unsubscribe("app", key, std::move(done)); }), true);
+    }
+    _io.run_for(std::chrono::milliseconds{400});
+    EXPECT_EQ(registrations, 1);
+    ASSERT_EQ(request<bool>([&](auto done) { client->subscribe("app", "three", accept, std::move(done)); }), true);
   }
 
   TEST_F(SingleServerTest, WritesReadsAndPushesCommittedChanges)

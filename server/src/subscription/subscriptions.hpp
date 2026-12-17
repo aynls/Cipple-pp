@@ -13,11 +13,13 @@
 
 #include "entity/configuration_state.hpp"
 #include "protocol/frame_codec.hpp"
+#include "server_limits.hpp"
 #include "uuid.hpp"
 
 namespace cipple::message
 {
   class Message;
+  enum class SubscribeStatus : std::uint8_t;
 }
 
 namespace cipple::storage
@@ -39,14 +41,16 @@ namespace cipple::server
   class Subscriptions final
   {
   public:
-    Subscriptions(storage::SqliteStorage& reader, RelayRecoveryOptions recovery) noexcept;
+    Subscriptions(storage::SqliteStorage& reader, RelayRecoveryOptions recovery, ServerLimits limits) noexcept;
 
+    bool can_attach() const noexcept;
     void attach(std::uint64_t id, std::shared_ptr<tcp::Session> session, std::string address);
     void advertise(std::uint64_t id, std::uint16_t port, std::uint16_t slots);
     void relay_status(std::uint64_t id, const Uuid& token, bool ready);
     void detach(std::uint64_t id) noexcept;
     void stop() noexcept;
-    void subscribe(std::uint64_t id, ConfigKey key, std::optional<entity::StateRevision> known);
+    message::SubscribeStatus subscribe(std::uint64_t id, const ConfigKey& key,
+                                       std::optional<entity::StateRevision> known);
     void enable_relay(std::uint64_t id, const ConfigKey& key);
     void unsubscribe(std::uint64_t id, const ConfigKey& key) noexcept;
     void acknowledge(std::uint64_t id, const Uuid& reply_id, bool success);
@@ -159,6 +163,8 @@ namespace cipple::server
                      const Uuid& reply_id, tcp::EncodedFrame& direct, Recipients& sent);
 
     storage::SqliteStorage& _reader;
+    const ServerLimits _limits;
+    std::size_t _subscription_count{0};
     std::unordered_map<ConnectionId, Connection> _connections;
     std::map<ConfigKey, Recipients> _subscribers;
     std::map<ConfigKey, Recipients> _ready;

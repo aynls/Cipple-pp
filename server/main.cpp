@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <charconv>
 #include <csignal>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
@@ -116,7 +117,9 @@ int main(const int argc, char** argv)
               << "       [--snapshot-distance <entries>]\n"
               << "   or: cipple_server <port> <database> --shards <file> --shard-id <uint32> --id <id>\n"
               << "       [--bind <ip>] [--snapshot-distance <entries>]\n"
-              << "Either form accepts [--relay-bytes-per-second <bytes>] [--relay-burst-bytes <bytes>]\n";
+              << "Either form accepts [--relay-bytes-per-second <bytes>] [--relay-burst-bytes <bytes>]\n"
+              << "       [--max-connections <count>] [--max-subscriptions-per-connection <count>]\n"
+              << "       [--max-subscriptions <count>] [--max-subscription-key-bytes <bytes>]\n";
     return 2;
   }
 
@@ -132,6 +135,7 @@ int main(const int argc, char** argv)
     bool id_present{false};
     cipple::raft::RaftOptions options;
     cipple::server::RelayRecoveryOptions recovery;
+    cipple::server::ServerLimits limits;
     options.node_id = 1;
     for (int i{3}; i < argc; i += 2)
     {
@@ -170,6 +174,22 @@ int main(const int argc, char** argv)
       else if (flag == "--snapshot-distance")
       {
         options.snapshot_distance = parse_integer<std::int32_t>(value, "snapshot distance");
+      }
+      else if (flag == "--max-connections")
+      {
+        limits.max_connections = parse_integer<std::size_t>(value, "connection limit");
+      }
+      else if (flag == "--max-subscriptions-per-connection")
+      {
+        limits.max_subscriptions_per_connection = parse_integer<std::size_t>(value, "per-connection subscription limit");
+      }
+      else if (flag == "--max-subscriptions")
+      {
+        limits.max_subscriptions = parse_integer<std::size_t>(value, "subscription limit");
+      }
+      else if (flag == "--max-subscription-key-bytes")
+      {
+        limits.max_subscription_key_bytes = parse_integer<std::size_t>(value, "subscription key byte limit");
       }
       else if (flag == "--relay-bytes-per-second")
       {
@@ -265,7 +285,7 @@ int main(const int argc, char** argv)
 
     asio::io_context context;
     const auto server{
-      cipple::server::Server::start(context, {bind, port}, argv[2], std::move(options), std::move(ownership), recovery)
+      cipple::server::Server::start(context, {bind, port}, argv[2], std::move(options), std::move(ownership), recovery, limits)
     };
     asio::signal_set signals{context, SIGINT, SIGTERM};
     signals.async_wait([&](const boost::system::error_code error, int)
