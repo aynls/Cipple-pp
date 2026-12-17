@@ -10,12 +10,14 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
 #include "protocol/configuration/put_request.hpp"
 #include "tcp/buffer_budget.hpp"
 #include "tcp/connector.hpp"
+#include "tcp/listener.hpp"
 #include "tcp/session.hpp"
 
 namespace
@@ -66,6 +68,30 @@ namespace
     asio::io_context _io;
     asio::ip::tcp::acceptor _listener{_io, {asio::ip::address_v4::loopback(), 0}};
   };
+
+  TEST_F(TcpTransportTest, StopsAcceptingFromTheHandlerWithoutClosingAdmittedSockets)
+  {
+    cipple::tcp::Listener listener{_io, {asio::ip::address_v4::loopback(), 0}};
+    std::vector<Socket> admitted;
+    listener.listen([&](Socket socket)
+    {
+      admitted.push_back(std::move(socket));
+      if (admitted.size() == 2)
+      {
+        listener.close();
+      }
+    });
+    EXPECT_THROW(listener.listen([](Socket) {}), std::logic_error);
+    Socket first{_io}, second{_io};
+    first.connect(listener.local_endpoint());
+    second.connect(listener.local_endpoint());
+    ASSERT_TRUE(run_until([&] { return !listener.is_open(); }));
+    listener.close();
+    run_for(50ms);
+    ASSERT_EQ(admitted.size(), 2);
+    EXPECT_TRUE(admitted[0].is_open() && admitted[1].is_open());
+    EXPECT_THROW(listener.listen([](Socket) {}), std::logic_error);
+  }
 
   TEST_F(TcpTransportTest, EchoesSplitAndCoalescedFramesAndRejectsAnOversizedFrame)
   {

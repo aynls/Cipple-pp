@@ -9,6 +9,7 @@
 #include <optional>
 
 #include "server_limits.hpp"
+#include "tcp/listener.hpp"
 
 namespace cipple::message
 {
@@ -71,7 +72,6 @@ namespace cipple::server
 
     Server(boost::asio::io_context& context, const boost::asio::ip::tcp::endpoint& endpoint);
 
-    void accept_next();
     void attach(boost::asio::ip::tcp::socket socket);
     void on_message(std::uint64_t connection_id, tcp::Session& session, const message::Message& message);
     std::optional<std::uint32_t> wrong_shard(const message::Message& message) const noexcept;
@@ -87,10 +87,9 @@ namespace cipple::server
     std::shared_ptr<tcp::BufferBudget> _buffer_budget;
     std::unique_ptr<Subscriptions> _subscriptions;
     std::unique_ptr<raft::RaftNode> _raft;
-    boost::asio::ip::tcp::acceptor _acceptor;
+    tcp::Listener _listener;
     boost::asio::steady_timer _deadline_timer;
     boost::asio::steady_timer _recovery_timer;
-    boost::asio::ip::tcp::endpoint _local_endpoint;
     std::uint64_t _next_connection_id{0};
     std::size_t _pending_reads{0};
     bool _dispatch_scheduled{false};

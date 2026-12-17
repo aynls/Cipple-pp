@@ -252,7 +252,7 @@ namespace cipple::server
             keys.swap(changes->keys);
             all = std::exchange(changes->all, false);
           }
-          if (const auto self{weak.lock()}; self && self->_acceptor.is_open())
+          if (const auto self{weak.lock()}; self && self->_listener.is_open())
           {
             if (all)
             {
@@ -273,17 +273,22 @@ namespace cipple::server
     server->_buffer_budget = std::make_shared<tcp::BufferBudget>(limits.max_buffer_bytes);
     server->_subscriptions = std::make_unique<Subscriptions>(server->_machine->reader(), recovery, limits);
     server->_raft = std::make_unique<raft::RaftNode>(options, server->_machine);
-    server->accept_next();
+    server->_listener.listen([weak{server->weak_from_this()}](asio::ip::tcp::socket socket)
+    {
+      if (const auto self{weak.lock()})
+      {
+        self->attach(std::move(socket));
+      }
+    });
     server->check_deadlines();
     return server;
   }
 
   Server::Server(asio::io_context& context, const asio::ip::tcp::endpoint& endpoint)
     : _context{context}
-      , _acceptor{context, endpoint, false}
+      , _listener{context, endpoint}
       , _deadline_timer{context}
       , _recovery_timer{context}
-      , _local_endpoint{_acceptor.local_endpoint()}
   {
   }
 
@@ -294,13 +299,12 @@ namespace cipple::server
 
   const asio::ip::tcp::endpoint& Server::local_endpoint() const noexcept
   {
-    return _local_endpoint;
+    return _listener.local_endpoint();
   }
 
   void Server::stop() noexcept
   {
-    boost::system::error_code ignored;
-    _acceptor.close(ignored);
+    _listener.close();
     try
     {
       _deadline_timer.cancel();
@@ -308,7 +312,7 @@ namespace cipple::server
     }
     catch (const boost::system::system_error&)
     {
-      // A timer already ready to run also checks the closed acceptor.
+      // A timer already ready to run also checks the closed listener.
     }
     if (_raft)
     {
@@ -318,24 +322,6 @@ namespace cipple::server
     {
       _subscriptions->stop();
     }
-  }
-
-  void Server::accept_next()
-  {
-    _acceptor.async_accept([weak{weak_from_this()}](const boost::system::error_code error,
-                                                    asio::ip::tcp::socket socket)
-    {
-      if (const auto self{weak.lock()}; self && self->_acceptor.is_open())
-      {
-        if (error)
-        {
-          self->stop();
-          throw boost::system::system_error{error, "accept client"};
-        }
-        self->attach(std::move(socket));
-        self->accept_next();
-      }
-    });
   }
 
   void Server::attach(asio::ip::tcp::socket socket)
@@ -364,7 +350,7 @@ namespace cipple::server
                             if (const auto self{weak.lock()})
                             {
                               self->_subscriptions->detach(id);
-                              if (self->_acceptor.is_open())
+                              if (self->_listener.is_open())
                               {
                                 self->schedule_dispatch();
                               }
@@ -418,7 +404,7 @@ namespace cipple::server
       {
         asio::post(*context, [weak, recipient, id, reading, result{std::move(result)}]
         {
-          if (const auto self{weak.lock()}; self && self->_acceptor.is_open())
+          if (const auto self{weak.lock()}; self && self->_listener.is_open())
           {
             self->_pending_reads -= reading;
             if (const auto connection{recipient.lock()}; connection && connection->is_open())
@@ -457,7 +443,7 @@ namespace cipple::server
     {
       asio::post(_context, [weak{weak_from_this()}]
       {
-        if (const auto self{weak.lock()}; self && self->_acceptor.is_open())
+        if (const auto self{weak.lock()}; self && self->_listener.is_open())
         {
           self->_dispatch_scheduled = false;
           self->_subscriptions->dispatch_ready();
@@ -485,7 +471,7 @@ namespace cipple::server
       _recovery_timer.expires_at(*due);
       _recovery_timer.async_wait([weak{weak_from_this()}](const boost::system::error_code error)
       {
-        if (const auto self{weak.lock()}; self && !error && self->_acceptor.is_open())
+        if (const auto self{weak.lock()}; self && !error && self->_listener.is_open())
         {
           self->schedule_dispatch();
         }
@@ -502,7 +488,7 @@ namespace cipple::server
     _deadline_timer.expires_after(kDeadlineCheckInterval);
     _deadline_timer.async_wait([weak{weak_from_this()}](const boost::system::error_code error)
     {
-      if (const auto self{weak.lock()}; self && !error && self->_acceptor.is_open())
+      if (const auto self{weak.lock()}; self && !error && self->_listener.is_open())
       {
         self->_machine->expire_partial_snapshot(std::chrono::steady_clock::now());
         self->_subscriptions->expire();

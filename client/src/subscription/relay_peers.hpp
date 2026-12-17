@@ -11,6 +11,7 @@
 #include <string>
 #include <utility>
 
+#include "tcp/listener.hpp"
 #include "uuid.hpp"
 
 namespace cipple::tcp
@@ -57,7 +58,6 @@ namespace cipple::client
       std::shared_ptr<Peer> peer;
     };
 
-    void accept();
     void start_session(const std::shared_ptr<Peer>& peer, boost::asio::ip::tcp::socket socket);
     void start_deadline(const std::shared_ptr<Peer>& peer);
     void on_peer(const std::shared_ptr<Peer>& peer, tcp::Session& session, const message::Message& message);
@@ -68,7 +68,7 @@ namespace cipple::client
     std::weak_ptr<tcp::Session> _control;
     DeliveryHandler _deliver;
     const std::shared_ptr<tcp::BufferBudget> _budget;
-    std::optional<boost::asio::ip::tcp::acceptor> _acceptor;
+    std::optional<tcp::Listener> _listener;
     std::uint16_t _slots{0};
     std::uint64_t _next_peer{0};
     std::set<Topic> _topics;

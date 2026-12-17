@@ -57,15 +57,25 @@ namespace cipple::client
       try
       {
         const auto protocol{ipv6 ? asio::ip::tcp::v6() : asio::ip::tcp::v4()};
-        _acceptor.emplace(_context, asio::ip::tcp::endpoint{protocol, *port}, false);
-        advertised_port = _acceptor->local_endpoint().port();
+        _listener.emplace(_context, asio::ip::tcp::endpoint{protocol, *port});
+        advertised_port = _listener->local_endpoint().port();
         _slots = slots;
-        accept();
+        _listener->listen([weak{weak_from_this()}](asio::ip::tcp::socket socket)
+        {
+          if (const auto self{weak.lock()}; self && self->_incoming.size() < self->_slots)
+          {
+            auto peer{std::make_shared<Peer>()};
+            peer->inbound_id = ++self->_next_peer;
+            self->_incoming.emplace(peer->inbound_id, peer);
+            self->start_session(peer, std::move(socket));
+            self->start_deadline(peer);
+          }
+        });
       }
       catch (const boost::system::system_error& error)
       {
         std::cerr << "Relay listener unavailable: " << error.what() << '\n';
-        _acceptor.reset();
+        _listener.reset();
         advertised_port = 0;
         _slots = 0;
       }
@@ -82,7 +92,7 @@ namespace cipple::client
   void RelayPeers::stop() noexcept
   {
     _control.reset();
-    _acceptor.reset();
+    _listener.reset();
     while (!_incoming.empty())
     {
       const auto entry{_incoming.extract(_incoming.begin())};
@@ -111,25 +121,6 @@ namespace cipple::client
         revoke(token);
       }
     }
-  }
-
-  void RelayPeers::accept()
-  {
-    _acceptor->async_accept([weak{weak_from_this()}](const boost::system::error_code error, asio::ip::tcp::socket socket)
-    {
-      if (const auto self{weak.lock()}; self && self->_acceptor && !error)
-      {
-        if (self->_incoming.size() < self->_slots)
-        {
-          auto peer{std::make_shared<Peer>()};
-          peer->inbound_id = ++self->_next_peer;
-          self->_incoming.emplace(peer->inbound_id, peer);
-          self->start_session(peer, std::move(socket));
-          self->start_deadline(peer);
-        }
-        self->accept();
-      }
-    });
   }
 
   void RelayPeers::start_session(const std::shared_ptr<Peer>& peer, asio::ip::tcp::socket socket)

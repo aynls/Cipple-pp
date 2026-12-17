@@ -28,6 +28,7 @@ add_library(cipple_common STATIC
         sharding/shard_layout.cpp
         tcp/buffer_budget.cpp
         tcp/connector.cpp
+        tcp/listener.cpp
         tcp/session.cpp
 )
 
