@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import struct
 import time
 import traceback
@@ -14,12 +15,14 @@ from cipple_acceptance.protocol import (
     HEARTBEAT_REQUEST,
     HEARTBEAT_RESPONSE,
     PUT_RESPONSE,
+    RETRY_RESPONSE,
     SUBSCRIBED,
     SUBSCRIPTION_BUSY,
     SUBSCRIPTION_KEY_TOO_LONG,
     SUBSCRIPTION_LIMIT,
     UNSUBSCRIBE_RESPONSE,
     Conn,
+    ProtocolError,
     decode_bool_response,
     decode_subscribe,
     decode_dispatch,
@@ -94,8 +97,57 @@ def run_single_node(server_bin: Path, client_bin: Path, work: Path, env: dict[st
     finally:
         server.kill()
     cases.append(_connection_limits(server_bin, client_bin, env, work))
+    cases.append(_wal_pressure(server_bin, env, work))
     cases.append(_restart(server_bin, client_bin, work / "restart.db", env, work))
     return cases
+
+
+def _wal_pressure(server_bin: Path, env: dict[str, str], work: Path) -> dict:
+    port = reserve_ports(1)[0]
+    db = work / "pressure.db"
+    args = [str(server_bin), str(port), str(db), "--bind", "127.0.0.1", "--snapshot-distance", "8"]
+    commands, observations = [cmdline(args)], []
+    server = Child(args, work, env)
+    try:
+        assert server.wait_for("Listening on", 8), server.text()
+        with closing(Conn("127.0.0.1", port, timeout=10)) as conn:
+            for path in (db, Path(str(db) + ".raft")):
+                wal = Path(str(path) + "-wal")
+                with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as reader:
+                    reader.execute("BEGIN")
+                    reader.execute("SELECT count(*) FROM sqlite_master").fetchone()
+                    for i in range(80):
+                        pending = write_id()
+                        request = put_request(pending, APP, b"pressure", bytes([i]) * (1 << 20))
+                        reply = conn.request(request)
+                        if reply[0] == RETRY_RESPONSE:
+                            decode_retry(reply, pending)
+                            break
+                        assert decode_write(reply, PUT_RESPONSE).status == 1
+                    else:
+                        raise AssertionError("WAL continued to grow under a pinned reader")
+                    high = wal.stat().st_size
+                    assert 60 << 20 <= high < 85 << 20, high
+                    for _ in range(8):
+                        decode_retry(conn.request(request), pending)
+                    assert wal.stat().st_size == high, "rejected writes extended the WAL"
+                    observations.append(f"{path.name} paused at {high} bytes after {i} writes")
+
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    reply = conn.request(request)
+                    if reply[0] != RETRY_RESPONSE:
+                        assert decode_write(reply, PUT_RESPONSE).status == 1
+                        assert wal.stat().st_size < high
+                        break
+                    time.sleep(0.1)
+                else:
+                    raise AssertionError("writes did not resume after the reader exited")
+    except (AssertionError, EOFError, OSError, ProtocolError, ValueError, RuntimeError, sqlite3.Error):
+        return _case("wal_pressure", "fail", traceback.format_exc(), commands, observations + [server.text()])
+    finally:
+        server.kill()
+    return _case("wal_pressure", "pass", "两个数据库均能在长读期间暂停接收，读者退出后恢复。", commands, observations)
 
 
 def _connection_limits(server_bin: Path, client_bin: Path, env: dict[str, str], work: Path) -> dict:

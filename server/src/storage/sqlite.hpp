@@ -1,9 +1,12 @@
 #pragma once
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 
@@ -29,7 +32,22 @@ namespace cipple::sqlite
   using Database = std::unique_ptr<sqlite3, Close>;
 
   Database open(const std::filesystem::path& path, int flags, const char* operation);
-  void configure_live_database(sqlite3* db);
+
+  // One monitor per live connection. The owning database serializes writes
+  // and checkpoint retries with the same mutex and closes before this object.
+  class Wal final
+  {
+  public:
+    void configure(sqlite3* db);
+    bool ready(sqlite3* db, std::mutex& mutex);
+
+  private:
+    static int on_commit(void* context, sqlite3* db, const char* name, int pages) noexcept;
+
+    int _max_pages{0};
+    std::atomic<bool> _blocked{false};
+    std::chrono::steady_clock::time_point _retry_at{};
+  };
 
   class Statement final
   {

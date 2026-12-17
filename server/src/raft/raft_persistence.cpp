@@ -584,7 +584,7 @@ namespace cipple::raft
         std::filesystem::create_directories(parent);
       }
       _db = sqlite::open(path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, "open Raft database");
-      sqlite::configure_live_database(_db.get());
+      wal.configure(_db.get());
       execute_sql(_db.get(), kSchema, "initialize Raft schema");
     }
 
@@ -599,6 +599,7 @@ namespace cipple::raft
     }
 
     std::mutex mutex;
+    sqlite::Wal wal;
 
   private:
     sqlite::Database _db;
@@ -942,6 +943,11 @@ namespace cipple::raft
       _incoming_snapshot.reset();
     }
     return true;
+  }
+
+  bool RaftLogStore::ready_for_append() const
+  {
+    return _database->wal.ready(_database->db(), _database->mutex);
   }
 
   void RaftLogStore::expect_snapshot(const nuraft::ulong index, const nuraft::ulong term)

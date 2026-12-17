@@ -40,6 +40,7 @@ namespace cipple::raft
     ~ConfigurationMachine() noexcept override;
 
     storage::SqliteStorage& reader() const noexcept;
+    bool ready_for_append() const;
 
     // Run outside NuRaft callbacks. refresh asks Raft for the current applied
     // index, term and membership if the previous checkpoint is already stale.

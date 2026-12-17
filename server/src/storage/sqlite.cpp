@@ -2,12 +2,19 @@
 
 #include <sqlite3.h>
 
+#include <iostream>
 #include <stdexcept>
 
 #include "uuid.hpp"
 
 namespace cipple::sqlite
 {
+  namespace
+  {
+    constexpr int kBusyTimeoutMs{5000};
+    constexpr int kWalPressureBytes{64 << 20};
+  }
+
   [[noreturn]] void throw_sqlite(sqlite3* db, const int error, const char* operation)
   {
     const auto* detail{db ? sqlite3_errmsg(db) : sqlite3_errstr(error)};
@@ -40,11 +47,11 @@ namespace cipple::sqlite
                                      flags | SQLITE_OPEN_FULLMUTEX, nullptr)};
     Database db{handle};
     check(handle, result, operation);
-    check(handle, sqlite3_busy_timeout(handle, 5000), "set busy timeout");
+    check(handle, sqlite3_busy_timeout(handle, kBusyTimeoutMs), "set busy timeout");
     return db;
   }
 
-  void configure_live_database(sqlite3* db)
+  void Wal::configure(sqlite3* db)
   {
     // Enable pointer maps before the first table is created. Freed pages are
     // truncated at commit, and the next completed checkpoint shrinks the file.
@@ -74,6 +81,70 @@ namespace cipple::sqlite
     {
       throw std::runtime_error{"SQLite storage requires synchronous=FULL and foreign key support"};
     }
+    const Statement page_size{db, "PRAGMA page_size"};
+    if (!page_size.next() || page_size.integer(0) <= 0)
+    {
+      throw std::runtime_error{"SQLite storage requires a valid page size"};
+    }
+    _max_pages = static_cast<int>(kWalPressureBytes / (page_size.integer(0) + 24));
+    sqlite3_wal_hook(db, &Wal::on_commit, this);
+  }
+
+  int Wal::on_commit(void* context, sqlite3* db, const char* name, const int pages) noexcept
+  {
+    // Installing a hook replaces SQLite's automatic checkpoint. Preserve its
+    // passive behavior and never report an already committed write as failed.
+    auto& wal{*static_cast<Wal*>(context)};
+    if (pages >= 1000 && !wal._blocked.load())
+    {
+      sqlite3_wal_checkpoint_v2(db, name, SQLITE_CHECKPOINT_PASSIVE, nullptr, nullptr);
+    }
+    if (pages >= wal._max_pages)
+    {
+      wal._blocked.store(true);
+    }
+    return SQLITE_OK;
+  }
+
+  bool Wal::ready(sqlite3* db, std::mutex& mutex)
+  {
+    if (!_blocked.load())
+    {
+      return true;
+    }
+    const std::unique_lock lock{mutex, std::try_to_lock};
+    if (!lock)
+    {
+      return false;
+    }
+    if (!_blocked.load())
+    {
+      return true;
+    }
+    const auto now{std::chrono::steady_clock::now()};
+    if (now < _retry_at)
+    {
+      return false;
+    }
+
+    // Do not wait on a reader in a Raft callback. A successful TRUNCATE
+    // proves that no reader still depends on the old WAL generation.
+    sqlite3_busy_timeout(db, 0);
+    const auto result{sqlite3_wal_checkpoint_v2(db, "main", SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr)};
+    sqlite3_busy_timeout(db, kBusyTimeoutMs);
+    if (result != SQLITE_OK)
+    {
+      if (_retry_at == std::chrono::steady_clock::time_point{})
+      {
+        std::cerr << "Pausing new Raft entries until SQLite can reset the WAL ("
+                  << sqlite3_errstr(result) << ")\n";
+      }
+      _retry_at = now + std::chrono::milliseconds{250};
+      return false;
+    }
+    _retry_at = {};
+    _blocked.store(false);
+    return true;
   }
 
   Statement::Statement(sqlite3* db, const char* sql)

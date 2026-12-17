@@ -128,6 +128,10 @@ namespace cipple::raft
         _state_manager = std::make_shared<RaftStateManager>(options);
         const auto log_store{std::static_pointer_cast<RaftLogStore>(_state_manager->load_log_store())};
         reconcile_checkpoint(*state_machine, *log_store);
+        _ready_for_append = [state_machine, log_store]
+        {
+          return state_machine->ready_for_append() && log_store->ready_for_append();
+        };
 
         _logger = nuraft::cs_new<RaftEventLogger>();
         auto asio_options{make_rpc_options(options, *_state_manager)};
@@ -154,7 +158,8 @@ namespace cipple::raft
         params.use_bg_thread_for_urgent_commit_ = true;
 
         nuraft::raft_server::init_options init;
-        init.raft_callback_ = [state_mgr{_state_manager}, log_store, state{_state}, state_machine](
+        init.raft_callback_ = [state_mgr{_state_manager}, log_store, state{_state}, state_machine,
+                               ready{_ready_for_append}](
           const nuraft::cb_func::Type type, nuraft::cb_func::Param* event)
         {
           if (type == nuraft::cb_func::BecomeLeader)
@@ -162,11 +167,18 @@ namespace cipple::raft
             const std::lock_guard lock{state->mutex};
             state->wakeup.notify_all();
           }
+          else if (type == nuraft::cb_func::GotAppendEntryReqFromLeader && !ready())
+          {
+            // NuRaft keeps the election timer alive and asks the leader to
+            // back off without rewinding the log. Committed entries still apply.
+            return nuraft::cb_func::ReturnCode::ReturnNull;
+          }
           else if (type == nuraft::cb_func::SaveSnapshot)
           {
             const auto& request{*static_cast<const nuraft::snapshot_sync_req*>(event->ctx)};
             const auto& snapshot{request.get_snapshot()};
-            if (!snapshot.get_last_config() || !state_machine->begin_snapshot_object(snapshot, request.get_offset()))
+            if (!snapshot.get_last_config() || (request.get_offset() == 0 && !ready())
+                || !state_machine->begin_snapshot_object(snapshot, request.get_offset()))
             {
               return nuraft::cb_func::ReturnCode::ReturnNull;
             }
@@ -407,6 +419,11 @@ namespace cipple::raft
 
       try
       {
+        if (!_ready_for_append())
+        {
+          complete(request, std::nullopt);
+          return;
+        }
         // Stamp after the leader check and queue wait. Every replica, including
         // one replaying the log much later, must use this same admission time.
         const auto now{std::chrono::system_clock::now().time_since_epoch()};
@@ -498,6 +515,7 @@ namespace cipple::raft
 
     std::shared_ptr<SharedState> _state;
     const bool _standalone;
+    std::function<bool()> _ready_for_append;
     std::shared_ptr<RaftStateManager> _state_manager;
     nuraft::ptr<nuraft::logger> _logger;
     nuraft::ptr<nuraft::asio_service> _asio_service;

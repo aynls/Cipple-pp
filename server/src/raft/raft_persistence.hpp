@@ -48,6 +48,8 @@ namespace cipple::raft
     bool flush() override;
     nuraft::ulong last_durable_index() override;
 
+    bool ready_for_append() const;
+
     // The next compaction at this index installs an authoritative snapshot.
     void expect_snapshot(nuraft::ulong index, nuraft::ulong term);
 

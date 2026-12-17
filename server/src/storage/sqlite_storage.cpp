@@ -399,7 +399,7 @@ namespace cipple::storage
     {
       check_schema(db, _limits);
     }
-    sqlite::configure_live_database(db);
+    _wal.configure(db);
     if (initialize)
     {
       const Transaction transaction{db};
@@ -422,6 +422,11 @@ namespace cipple::storage
   const ConfigurationLimits& SqliteStorage::limits() const noexcept
   {
     return _limits;
+  }
+
+  bool SqliteStorage::ready_for_append()
+  {
+    return _wal.ready(_db.get(), _mutex);
   }
 
   SqliteStorage::RaftMutationResult SqliteStorage::apply_raft_mutation(

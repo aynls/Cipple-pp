@@ -337,6 +337,11 @@ namespace cipple::raft
     return *_reader;
   }
 
+  bool ConfigurationMachine::ready_for_append() const
+  {
+    return !_failed.load() && _writer->ready_for_append();
+  }
+
   void ConfigurationMachine::fail() noexcept
   {
     _failed.store(true);
