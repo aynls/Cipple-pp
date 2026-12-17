@@ -12,13 +12,13 @@
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <string>
 #include <system_error>
 #include <utility>
 
 #include "binary/buffer_reader.hpp"
 #include "binary/buffer_writer.hpp"
-#include "entity/entity_message.hpp"
 #include "protocol/configuration/delete_request.hpp"
 #include "protocol/configuration/delete_response.hpp"
 #include "protocol/configuration/get_request.hpp"
@@ -543,31 +543,23 @@ namespace cipple::raft
 
       std::vector<std::uint8_t> response;
       std::optional<entity::ConfigKey> changed;
-      if (const auto* request{dynamic_cast<const message::PutRequest*>(decoded.get())})
+      const auto apply{[&](const auto& request, const std::optional<std::string_view> value)
       {
-        const entity::EntityMessage version{
-          request->uuid(), request->application_name(), request->key(), sqlite_index,
-          entity::EntityMessage::Update{request->value()}
-        };
-        const auto applied{_writer->apply_raft_mutation(version, command_hash, sqlite_index)};
+        const storage::Mutation mutation{request.uuid(), request.application_name(), request.key(), value};
+        const auto applied{_writer->apply_raft_mutation(mutation, command_hash, sqlite_index)};
         if (applied.data_changed)
         {
-          changed.emplace(request->application_name(), request->key());
+          changed.emplace(request.application_name(), request.key());
         }
-        response = encode_message(message::PutResponse{request->uuid(), applied.success});
+        return applied.success;
+      }};
+      if (const auto* request{dynamic_cast<const message::PutRequest*>(decoded.get())})
+      {
+        response = encode_message(message::PutResponse{request->uuid(), apply(*request, request->value())});
       }
       else if (const auto* request{dynamic_cast<const message::DeleteRequest*>(decoded.get())})
       {
-        const entity::EntityMessage version{
-          request->uuid(), request->application_name(), request->key(), sqlite_index,
-          entity::EntityMessage::Delete{}
-        };
-        const auto applied{_writer->apply_raft_mutation(version, command_hash, sqlite_index)};
-        if (applied.data_changed)
-        {
-          changed.emplace(request->application_name(), request->key());
-        }
-        response = encode_message(message::DeleteResponse{request->uuid(), applied.success});
+        response = encode_message(message::DeleteResponse{request->uuid(), apply(*request, std::nullopt)});
       }
       else if (const auto* request{dynamic_cast<const message::GetRequest*>(decoded.get())})
       {

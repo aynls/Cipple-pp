@@ -3,8 +3,6 @@ add_library(cipple_common STATIC
         binary/buffer_reader.cpp
         binary/buffer_writer.cpp
         entity/configuration_state.cpp
-        entity/entity_message.cpp
-        entity/operation_type.cpp
         protocol/cluster/retry_response.cpp
         protocol/cluster/wrong_shard_response.cpp
         protocol/configuration/delete_request.cpp

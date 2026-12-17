@@ -82,8 +82,9 @@ class Deployment:
         self.observations.append(f"{command} {key} exit={status}\n{child.text()}")
         return status, child.text("stdout")
 
-    def event(self, node: int, event: uuid.UUID) -> list[tuple]:
-        return rows(self.db(node), "SELECT sequence FROM delivery_log WHERE message_uuid=?", (event.bytes,))
+    def writes(self, node: int, request_id: uuid.UUID) -> list[tuple]:
+        return rows(self.db(node), "SELECT log_index FROM request_result WHERE uuid=? AND accepted=1",
+                    (request_id.bytes,))
 
 
 def check_wrong_shard(deployment: Deployment) -> uuid.UUID:
@@ -112,7 +113,7 @@ def check_routing_and_failover(deployment: Deployment) -> None:
     for node in range(6):
         deployment.start(node)
 
-    rejected_event = check_wrong_shard(deployment)
+    rejected_write = check_wrong_shard(deployment)
     first, second = uuid.uuid4(), uuid.uuid4()
     assert deployment.cli("put", FIRST_KEY, "first-shard", request_id=first) == (0, "OK\n")
     assert deployment.cli("put", SECOND_KEY, "second-shard", request_id=second) == (0, "OK\n")
@@ -121,9 +122,12 @@ def check_routing_and_failover(deployment: Deployment) -> None:
 
     for node in range(6):
         expected, foreign = (first, second) if node < 3 else (second, first)
-        eventually(lambda: deployment.event(node, expected), f"node {node} did not apply its event")
-        assert deployment.event(node, foreign) == [], f"node {node} applied another shard's event"
-        assert deployment.event(node, rejected_event) == [], f"node {node} applied a rejected write"
+        [(index,)] = eventually(lambda: deployment.writes(node, expected), f"node {node} did not apply its write")
+        key, value = (FIRST_KEY, b"first-shard") if node < 3 else (SECOND_KEY, b"second-shard")
+        assert rows(deployment.db(node), "SELECT application_name, key, value, modification_revision "
+                                        "FROM configuration") == [(APP.encode(), key.encode(), value, index)]
+        assert deployment.writes(node, foreign) == [], f"node {node} applied another shard's write"
+        assert deployment.writes(node, rejected_write) == [], f"node {node} applied a rejected write"
 
     watcher = deployment.command(deployment.client_args(
         "subscribe", FIRST_KEY))

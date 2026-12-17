@@ -15,45 +15,17 @@ namespace cipple::storage
 {
   namespace
   {
-    using entity::EntityMessage;
-    using entity::OperationType;
-
     constexpr std::size_t kSha256Length{32};
 
     constexpr char kSchema[]{
       R"sql(
-      CREATE TABLE item (
+      CREATE TABLE configuration (
         application_name BLOB NOT NULL,
         key BLOB NOT NULL,
+        value BLOB NOT NULL CHECK (typeof(value) = 'blob'),
+        modification_revision INTEGER NOT NULL CHECK (modification_revision > 0),
         PRIMARY KEY (application_name, key)
       ) WITHOUT ROWID;
-
-      CREATE TABLE message (
-        uuid BLOB PRIMARY KEY CHECK (typeof(uuid) = 'blob' AND length(uuid) = 16),
-        application_name BLOB NOT NULL,
-        key BLOB NOT NULL,
-        log_index INTEGER NOT NULL,
-        operation_type TEXT NOT NULL CHECK (operation_type IN ('update', 'delete')),
-        retained INTEGER NOT NULL DEFAULT 1 CHECK (retained IN (0, 1)),
-        value BLOB,
-        FOREIGN KEY (application_name, key) REFERENCES item(application_name, key),
-        CHECK (
-          (retained = 1 AND operation_type <> 'delete' AND typeof(value) = 'blob')
-          OR ((retained = 0 OR operation_type = 'delete') AND value IS NULL)
-        )
-      ) WITHOUT ROWID;
-
-      CREATE INDEX message_history
-        ON message(application_name, key, log_index)
-        WHERE retained = 1;
-
-      CREATE TABLE delivery_log (
-        sequence INTEGER PRIMARY KEY,
-        message_uuid BLOB NOT NULL UNIQUE REFERENCES message(uuid),
-        application_name BLOB NOT NULL,
-        key BLOB NOT NULL
-      );
-      CREATE INDEX delivery_log_topic ON delivery_log(application_name, key, sequence);
 
       CREATE TABLE request_result (
         uuid BLOB PRIMARY KEY CHECK (typeof(uuid) = 'blob' AND length(uuid) = 16),
@@ -62,17 +34,9 @@ namespace cipple::storage
         log_index INTEGER NOT NULL
       ) WITHOUT ROWID;
 
-      CREATE TABLE journal_retention (
-        application_name BLOB NOT NULL,
-        key BLOB NOT NULL,
-        floor INTEGER NOT NULL,
-        PRIMARY KEY (application_name, key)
-      ) WITHOUT ROWID;
-
       CREATE TABLE raft_state (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         applied_index INTEGER NOT NULL,
-        journal_watermark INTEGER NOT NULL,
         snapshot_log_index INTEGER NOT NULL,
         snapshot_log_term INTEGER NOT NULL,
         snapshot_file_size INTEGER NOT NULL,
@@ -141,13 +105,6 @@ namespace cipple::storage
         check(db(), sqlite3_bind_blob64(_stmt, index, data, value.size(), SQLITE_TRANSIENT), "bind bytes");
       }
 
-      void bind_text(const int index, const std::string_view value) const
-      {
-        const auto* data{value.empty() ? "" : value.data()};
-        check(db(), sqlite3_bind_text64(_stmt, index, data, value.size(), SQLITE_TRANSIENT, SQLITE_UTF8),
-              "bind text");
-      }
-
       bool next() const
       {
         const auto result{sqlite3_step(_stmt)};
@@ -168,11 +125,6 @@ namespace cipple::storage
         {
           throw std::runtime_error{"SQLite write unexpectedly returned a row"};
         }
-      }
-
-      void reset() const
-      {
-        check(db(), sqlite3_reset(_stmt), "reset statement");
       }
 
       bool is_null(const int column) const noexcept
@@ -197,19 +149,6 @@ namespace cipple::storage
           return {};
         }
         return {data, static_cast<std::size_t>(sqlite3_column_bytes(_stmt, column))};
-      }
-
-      Uuid uuid(const int column) const
-      {
-        const auto value{bytes(column)};
-        if (value.size() != 16)
-        {
-          throw std::runtime_error{"Invalid UUID in SQLite message row"};
-        }
-        const std::span<const std::uint8_t, 16> uuid_bytes{
-          reinterpret_cast<const std::uint8_t*>(value.data()), value.size()
-        };
-        return Uuid::from_bytes(uuid_bytes);
       }
 
     private:
@@ -256,57 +195,6 @@ namespace cipple::storage
       statement.bind_bytes(2, key);
     }
 
-    void insert_item(sqlite3* db, const EntityMessage& message)
-    {
-      const Statement insert{
-        db, R"sql(
-        INSERT INTO item(application_name, key) VALUES (?1, ?2)
-        ON CONFLICT(application_name, key) DO NOTHING
-      )sql"
-      };
-      bind_key(insert, message.application_name(), message.key());
-      insert.execute();
-    }
-
-    std::string select_messages(const std::string_view suffix, const bool journal = false)
-    {
-      std::string sql{
-        R"sql(
-        SELECT m.uuid, m.application_name, m.key, m.log_index,
-               m.operation_type, m.value, m.retained
-      )sql"
-      };
-      if (journal)
-      {
-        sql.append(", d.sequence");
-      }
-      sql.append(" FROM message AS m ");
-      sql.append(suffix);
-      return sql;
-    }
-
-    EntityMessage read_message(const Statement& row)
-    {
-      EntityMessage::Payload payload;
-      const auto operation{entity::operation_type_parse(row.bytes(4))};
-      if (operation == OperationType::kUpdate)
-      {
-        payload = EntityMessage::Update{std::string{row.bytes(5)}};
-      }
-      else if (operation == OperationType::kDelete)
-      {
-        payload = EntityMessage::Delete{};
-      }
-      else
-      {
-        throw std::runtime_error{"Invalid operation type in SQLite message row"};
-      }
-      return {
-        row.uuid(0), std::string{row.bytes(1)}, std::string{row.bytes(2)},
-        row.integer(3), std::move(payload)
-      };
-    }
-
     bool is_empty_database(sqlite3* db)
     {
       return !Statement{db, "SELECT 1 FROM sqlite_master LIMIT 1"}.next();
@@ -315,15 +203,9 @@ namespace cipple::storage
     void check_schema(sqlite3* db)
     {
       execute_sql(db, R"sql(
-        SELECT application_name, key FROM item LIMIT 0;
-        SELECT uuid, application_name, key, log_index,
-               operation_type, retained, value
-          FROM message INDEXED BY message_history WHERE retained = 1 LIMIT 0;
-        SELECT sequence, message_uuid, application_name, key
-          FROM delivery_log INDEXED BY delivery_log_topic LIMIT 0;
+        SELECT application_name, key, value, modification_revision FROM configuration LIMIT 0;
         SELECT uuid, command_hash, accepted, log_index FROM request_result LIMIT 0;
-        SELECT application_name, key, floor FROM journal_retention LIMIT 0;
-        SELECT id, applied_index, journal_watermark,
+        SELECT id, applied_index,
                snapshot_log_index, snapshot_log_term, snapshot_file_size,
                snapshot_sha256, snapshot_metadata
           FROM raft_state LIMIT 0;
@@ -333,7 +215,6 @@ namespace cipple::storage
     struct RaftStateRow
     {
       std::int64_t applied_index{0};
-      std::int64_t journal_watermark{0};
       SqliteStorage::RaftSnapshotInfo snapshot;
     };
 
@@ -352,7 +233,7 @@ namespace cipple::storage
     {
       const Statement query{
         db, R"sql(
-        SELECT applied_index, journal_watermark,
+        SELECT applied_index,
                snapshot_log_index, snapshot_log_term, snapshot_file_size,
                snapshot_sha256, snapshot_metadata
         FROM raft_state WHERE id = 1
@@ -364,15 +245,14 @@ namespace cipple::storage
       }
       RaftStateRow state{
         .applied_index = query.integer(0),
-        .journal_watermark = query.integer(1),
       };
-      if (state.applied_index < 0 || state.journal_watermark < 0)
+      if (state.applied_index < 0)
       {
         throw std::runtime_error{"Raft storage state contains a negative counter"};
       }
-      const auto snapshot_index{query.integer(2)};
-      const auto snapshot_term{query.integer(3)};
-      const auto snapshot_size{query.integer(4)};
+      const auto snapshot_index{query.integer(1)};
+      const auto snapshot_term{query.integer(2)};
+      const auto snapshot_size{query.integer(3)};
       if (snapshot_index < 0 || snapshot_term < 0 || snapshot_size < 0)
       {
         throw std::runtime_error{"Raft snapshot state contains a negative value"};
@@ -382,8 +262,8 @@ namespace cipple::storage
       state.snapshot.file_size = static_cast<std::uint64_t>(snapshot_size);
       if (snapshot_index != 0)
       {
-        state.snapshot.sha256 = copy_sha256(query.bytes(5), "raft_state.snapshot_sha256");
-        const auto metadata{query.bytes(6)};
+        state.snapshot.sha256 = copy_sha256(query.bytes(4), "raft_state.snapshot_sha256");
+        const auto metadata{query.bytes(5)};
         state.snapshot.metadata.assign(metadata.begin(), metadata.end());
         if (state.snapshot.metadata.empty())
         {
@@ -397,10 +277,10 @@ namespace cipple::storage
     {
       const Statement insert{
         db, R"sql(
-        INSERT INTO raft_state(id, applied_index, journal_watermark,
+        INSERT INTO raft_state(id, applied_index,
                                snapshot_log_index, snapshot_log_term, snapshot_file_size,
                                snapshot_sha256, snapshot_metadata)
-        VALUES (1, 0, 0, 0, 0, 0, NULL, NULL)
+        VALUES (1, 0, 0, 0, 0, NULL, NULL)
       )sql"
       };
       insert.execute();
@@ -412,11 +292,10 @@ namespace cipple::storage
       // including when there is no row for this key.
       const Statement query{
         db, R"sql(
-        SELECT r.applied_index, m.log_index, m.value
+        SELECT r.applied_index, c.modification_revision, c.value
           FROM raft_state AS r
-          LEFT JOIN message AS m ON m.application_name = ?1 AND m.key = ?2 AND m.retained = 1
+          LEFT JOIN configuration AS c ON c.application_name = ?1 AND c.key = ?2
          WHERE r.id = 1
-         ORDER BY m.log_index DESC LIMIT 1
       )sql"
       };
       bind_key(query, application, key);
@@ -425,84 +304,35 @@ namespace cipple::storage
         throw std::runtime_error{"Raft storage state row is missing"};
       }
       const auto observed{query.integer(0)};
-      if (query.is_null(2))
+      if (query.is_null(1))
       {
         return {std::string{application}, std::string{key}, {observed, std::nullopt}, std::nullopt};
       }
       return {std::string{application}, std::string{key}, {observed, query.integer(1)}, std::string{query.bytes(2)}};
     }
 
-    bool fits_read_response(const EntityMessage& message) noexcept
+    bool write_configuration(sqlite3* db, const Mutation& mutation, const std::int64_t log_index)
     {
-      const auto* full{std::get_if<EntityMessage::Update>(&message.payload())};
-      return tcp::state_fits_frame(message.application_name().size(), message.key().size(),
-                                   full ? std::optional{full->value.size()} : std::nullopt);
-    }
-
-    void insert_raft_message(sqlite3* db, const EntityMessage& message, const std::int64_t sequence)
-    {
-      insert_item(db, message);
-      const Statement insert{
-        db, R"sql(
-        INSERT INTO message(application_name, key, uuid, log_index,
-                            operation_type, value)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-      )sql"
-      };
-      bind_key(insert, message.application_name(), message.key());
-      insert.bind(3, message.uuid());
-      insert.bind(4, message.log_index());
-      insert.bind_text(5, entity::operation_type_wire_name(message.operation_type()));
-      if (const auto* update{std::get_if<EntityMessage::Update>(&message.payload())})
+      if (!mutation.value)
       {
-        insert.bind_bytes(6, update->value);
+        const Statement erase{db, "DELETE FROM configuration WHERE application_name = ?1 AND key = ?2"};
+        bind_key(erase, mutation.application_name, mutation.key);
+        erase.execute();
+        return sqlite3_changes(db) != 0;
       }
-      insert.execute();
-
-      const Statement delivery{
+      const Statement put{
         db, R"sql(
-        INSERT INTO delivery_log(sequence, application_name, key, message_uuid)
+        INSERT INTO configuration(application_name, key, value, modification_revision)
         VALUES (?1, ?2, ?3, ?4)
-      )sql"
-      };
-      delivery.bind(1, sequence);
-      delivery.bind_bytes(2, message.application_name());
-      delivery.bind_bytes(3, message.key());
-      delivery.bind(4, message.uuid());
-      delivery.execute();
-    }
-
-    void trim_raft_topic(sqlite3* db, const std::string_view application_name, const std::string_view key)
-    {
-      const Statement query{
-        db, "SELECT sequence, message_uuid FROM delivery_log WHERE application_name=?1 AND key=?2 "
-            "ORDER BY sequence DESC LIMIT 1 OFFSET ?3"
-      };
-      bind_key(query, application_name, key);
-      query.bind(3, SqliteStorage::kRaftRetainedEvents);
-      if (!query.next())
-      {
-        return;
-      }
-      const auto sequence{query.integer(0)};
-      const auto uuid{query.uuid(1)};
-      const Statement drop{db, "DELETE FROM delivery_log WHERE sequence = ?1"};
-      drop.bind(1, sequence);
-      drop.execute();
-      const Statement reclaim{db, "UPDATE message SET retained = 0, value = NULL WHERE uuid = ?1"};
-      reclaim.bind(1, uuid);
-      reclaim.execute();
-
-      const Statement floor{
-        db, R"sql(
-        INSERT INTO journal_retention(application_name, key, floor) VALUES (?1, ?2, ?3)
         ON CONFLICT(application_name, key) DO UPDATE SET
-          floor = MAX(journal_retention.floor, excluded.floor)
+          value = excluded.value, modification_revision = excluded.modification_revision
       )sql"
       };
-      bind_key(floor, application_name, key);
-      floor.bind(3, sequence);
-      floor.execute();
+      bind_key(put, mutation.application_name, mutation.key);
+      put.bind_bytes(3, *mutation.value);
+      put.bind(4, log_index);
+      put.execute();
+      return true;
     }
 
     struct StoredRequestResult
@@ -525,10 +355,6 @@ namespace cipple::storage
     void insert_request_result(sqlite3* db, const Uuid& uuid, const std::span<const std::uint8_t> command_hash,
                                const bool accepted, const std::int64_t log_index)
     {
-      if (command_hash.size() != kSha256Length)
-      {
-        throw std::invalid_argument{"Raft command hash must be SHA-256"};
-      }
       const Statement insert{
         db, "INSERT INTO request_result(uuid, command_hash, accepted, log_index) VALUES (?1, ?2, ?3, ?4)"
       };
@@ -539,28 +365,14 @@ namespace cipple::storage
       insert.execute();
     }
 
-    void complete_raft_apply(sqlite3* db, const RaftStateRow& state, const std::int64_t log_index,
-                             const std::optional<std::int64_t> generated_event = std::nullopt)
+    void advance_applied_index(sqlite3* db, const std::int64_t log_index)
     {
-      if (log_index <= state.applied_index)
-      {
-        throw std::runtime_error{"Raft log application order regressed"};
-      }
-      const char* sql{
-        generated_event
-          ? "UPDATE raft_state SET applied_index = ?1, journal_watermark = MAX(journal_watermark, ?2) WHERE id = 1"
-          : "UPDATE raft_state SET applied_index = ?1 WHERE id = 1"
-      };
-      const Statement update{db, sql};
+      const Statement update{db, "UPDATE raft_state SET applied_index = ?1 WHERE id = 1 AND applied_index < ?1"};
       update.bind(1, log_index);
-      if (generated_event)
-      {
-        update.bind(2, *generated_event);
-      }
       update.execute();
       if (sqlite3_changes(db) != 1)
       {
-        throw std::runtime_error{"Raft applied index update did not affect exactly one row"};
+        throw std::runtime_error{"Raft applied index must advance on the existing state row"};
       }
     }
 
@@ -631,50 +443,8 @@ namespace cipple::storage
     sqlite3_close(db);
   }
 
-  std::expected<EntityMessage, MessageUnavailable> SqliteStorage::find_message(const Uuid& uuid) const
-  {
-    const std::lock_guard lock{_mutex};
-    const auto sql{select_messages("WHERE m.uuid = ?1")};
-    const Statement query{_db.get(), sql.c_str()};
-    query.bind(1, uuid);
-    if (!query.next())
-    {
-      return std::unexpected{MessageUnavailable::kMissing};
-    }
-    if (query.integer(6) == 0)
-    {
-      return std::unexpected{MessageUnavailable::kRecycled};
-    }
-    return read_message(query);
-  }
-
-  std::vector<JournalEntry> SqliteStorage::journal_after(const std::string_view application_name,
-                                                         const std::string_view key, const std::int64_t after,
-                                                         const std::int64_t limit) const
-  {
-    const std::lock_guard lock{_mutex};
-    const auto sql{
-      select_messages(R"sql(
-      JOIN delivery_log AS d ON d.message_uuid = m.uuid
-      WHERE d.application_name = ?1 AND d.key = ?2 AND d.sequence > ?3 AND m.retained = 1
-      ORDER BY d.sequence
-      LIMIT ?4
-    )sql", true)
-    };
-    const Statement query{_db.get(), sql.c_str()};
-    bind_key(query, application_name, key);
-    query.bind(3, after);
-    query.bind(4, limit);
-    std::vector<JournalEntry> result;
-    while (query.next())
-    {
-      result.push_back({query.integer(7), read_message(query)});
-    }
-    return result;
-  }
-
   SqliteStorage::RaftMutationResult SqliteStorage::apply_raft_mutation(
-    const EntityMessage& message, const std::span<const std::uint8_t> command_hash, const std::int64_t log_index)
+    const Mutation& mutation, const std::span<const std::uint8_t> command_hash, const std::int64_t log_index)
   {
     if (command_hash.size() != kSha256Length)
     {
@@ -683,19 +453,10 @@ namespace cipple::storage
     const std::lock_guard lock{_mutex};
     auto* db{_db.get()};
     const Transaction transaction{db};
-    const auto state{read_raft_state(db)};
-    if (log_index <= state.applied_index)
-    {
-      throw std::runtime_error{"Raft log application order regressed"};
-    }
-    if (message.log_index() != log_index)
-    {
-      throw std::logic_error{"Raft entity revision does not match its log index"};
-    }
-
+    advance_applied_index(db, log_index);
     bool success{false};
     bool data_changed{false};
-    const auto previous{find_request_result(db, message.uuid())};
+    const auto previous{find_request_result(db, mutation.uuid)};
     if (previous)
     {
       success = std::equal(command_hash.begin(), command_hash.end(), previous->command_hash.begin())
@@ -703,17 +464,15 @@ namespace cipple::storage
     }
     else
     {
-      success = fits_read_response(message);
+      success = tcp::state_fits_frame(mutation.application_name.size(), mutation.key.size(),
+                                      mutation.value ? std::optional{mutation.value->size()} : std::nullopt);
       if (success)
       {
-        insert_raft_message(db, message, log_index);
-        trim_raft_topic(db, message.application_name(), message.key());
-        data_changed = true;
+        data_changed = write_configuration(db, mutation, log_index);
       }
-      insert_request_result(db, message.uuid(), command_hash, success, log_index);
+      insert_request_result(db, mutation.uuid, command_hash, success, log_index);
     }
 
-    complete_raft_apply(db, state, log_index, data_changed ? std::optional{log_index} : std::nullopt);
     transaction.commit();
     return {success, data_changed};
   }
@@ -732,7 +491,7 @@ namespace cipple::storage
     const std::lock_guard lock{_mutex};
     auto* db{_db.get()};
     const Transaction transaction{db};
-    complete_raft_apply(db, read_raft_state(db), log_index);
+    advance_applied_index(db, log_index);
     auto result{load_state(db, application_name, key)};
     transaction.commit();
     return result;
@@ -743,8 +502,7 @@ namespace cipple::storage
     const std::lock_guard lock{_mutex};
     auto* db{_db.get()};
     const Transaction transaction{db};
-    const auto state{read_raft_state(db)};
-    complete_raft_apply(db, state, log_index);
+    advance_applied_index(db, log_index);
     transaction.commit();
   }
 
@@ -895,22 +653,5 @@ namespace cipple::storage
       }
     }
     record_raft_snapshot(snapshot);
-  }
-
-  std::int64_t SqliteStorage::journal_floor(const std::string_view application_name,
-                                            const std::string_view key) const
-  {
-    const std::lock_guard lock{_mutex};
-    const Statement query{
-      _db.get(), "SELECT floor FROM journal_retention WHERE application_name = ?1 AND key = ?2"
-    };
-    bind_key(query, application_name, key);
-    return query.next() ? query.integer(0) : 0;
-  }
-
-  std::int64_t SqliteStorage::journal_watermark() const
-  {
-    const std::lock_guard lock{_mutex};
-    return read_raft_state(_db.get()).journal_watermark;
   }
 }

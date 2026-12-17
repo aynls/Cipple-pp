@@ -154,7 +154,7 @@ namespace
     const auto uuid{Uuid::generate()};
     const std::string value{"a\0b", 3};
     ASSERT_EQ(request<bool>([&](auto done) { writer->put("app", "key", value, std::move(done), uuid); }), true);
-    ASSERT_TRUE(SqliteStorage{_db}.find_message(uuid));
+    EXPECT_EQ(SqliteStorage{_db}.read_state("app", "key").value(), value);
     ASSERT_TRUE(reads(*reader, value));
     ASSERT_TRUE(run_until([&] { return events.size() == 2; }));
     EXPECT_TRUE(events.back().revision().modified());
@@ -282,6 +282,7 @@ namespace
       return request<bool>([&](auto done) { client->put("app", "key", value, std::move(done), uuid); });
     }};
     ASSERT_EQ(put("original"), true);
+    const auto original{SqliteStorage{_db}.read_state("app", "key").revision()};
     client->stop();
     _server.reset();
     start_server();
@@ -291,9 +292,9 @@ namespace
     EXPECT_EQ(put("original"), true);
     EXPECT_EQ(put("different"), false);
     EXPECT_TRUE(reads(*client, "original"));
-    const auto events{SqliteStorage{_db}.journal_after("app", "key", 0, 2)};
-    ASSERT_EQ(events.size(), 1);
-    EXPECT_EQ(events.front().message.uuid(), uuid);
+    const auto current{SqliteStorage{_db}.read_state("app", "key").revision()};
+    EXPECT_EQ(current.modified(), original.modified());
+    EXPECT_GT(current.observed(), original.observed());
   }
 
   TEST_F(SingleServerTest, RejectsAnotherServerOpeningTheSameDatabase)

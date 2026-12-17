@@ -11,7 +11,6 @@
 #include <stdexcept>
 #include <vector>
 
-#include "entity/entity_message.hpp"
 #include "storage/sqlite_storage.hpp"
 #include "uuid.hpp"
 
@@ -35,11 +34,12 @@ namespace
     return std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
   }
 
-  void apply(cipple::storage::SqliteStorage& storage, const cipple::entity::EntityMessage& message)
+  void apply(cipple::storage::SqliteStorage& storage, const cipple::storage::Mutation& mutation,
+             const std::size_t i)
   {
     // Each synthetic command has a fresh UUID, so its digest is never compared with a retry.
     constexpr std::array<std::uint8_t, 32> command_hash{};
-    if (!storage.apply_raft_mutation(message, command_hash, message.log_index()).data_changed)
+    if (!storage.apply_raft_mutation(mutation, command_hash, static_cast<std::int64_t>(i) + 1).data_changed)
     {
       throw std::runtime_error{"commit benchmark write was not applied"};
     }
@@ -61,13 +61,11 @@ namespace cipple::bench
         ("cipple-commit-bench-" + Uuid::generate().to_string() + ".db")
       };
       asio::io_context io;
-      std::vector<entity::EntityMessage> messages;
-      messages.reserve(ops);
+      std::vector<storage::Mutation> mutations;
+      mutations.reserve(ops);
       for (std::size_t i{0}; i < ops; ++i)
       {
-        messages.emplace_back(Uuid::generate(), "bench-app", "bench-key",
-                              static_cast<std::int64_t>(i) + 1,
-                              entity::EntityMessage::Update{"v"});
+        mutations.push_back({Uuid::generate(), "bench-app", "bench-key", "v"});
       }
       std::vector<double> probes, commits;
       probes.reserve(ops);
@@ -87,7 +85,7 @@ namespace cipple::bench
           const auto posted{Clock::now()};
           asio::post(io, [&, posted] { probes.push_back(us_since(posted)); });
           const auto t0{Clock::now()};
-          apply(storage, messages[op]);
+          apply(storage, mutations[op], op);
           commits.push_back(us_since(t0));
           ++op;
           asio::post(io, step);
@@ -117,7 +115,7 @@ namespace cipple::bench
             std::exception_ptr error;
             try
             {
-              apply(storage, messages[i]);
+              apply(storage, mutations[i], i);
             }
             catch (...)
             {

@@ -122,9 +122,10 @@ class Cluster:
         self.observations.append(f"{command} exit={code}\n{child.text()}")
         return code, child.text("stdout"), child.text("stderr")
 
-    def event(self, node: int, request_id: uuid.UUID) -> int | None:
-        events = rows(self.db(node), "SELECT sequence FROM delivery_log WHERE message_uuid=?", (request_id.bytes,))
-        return events[0][0] if events else None
+    def committed_index(self, node: int, request_id: uuid.UUID) -> int | None:
+        result = rows(self.db(node), "SELECT log_index FROM request_result WHERE uuid=? AND accepted=1",
+                      (request_id.bytes,))
+        return result[0][0] if result else None
 
 
 def failover(cluster: Cluster) -> None:
@@ -141,7 +142,7 @@ def failover(cluster: Cluster) -> None:
         previous = uuid.uuid4()
         assert cluster.cli(first, "put", "before-failover", request_id=previous)[:2] == (0, "OK\n")
         assert watcher.wait_for("before-failover", 10, "stdout"), watcher.text()
-        sequences = [eventually(lambda: cluster.event(node, previous), f"node {node + 1} did not apply")
+        sequences = [eventually(lambda: cluster.committed_index(node, previous), f"node {node + 1} did not apply")
                      for node in cluster.nodes]
         assert len(set(sequences)) == 1, sequences
 
@@ -174,7 +175,7 @@ def failover(cluster: Cluster) -> None:
         decode_retry(cluster.request(second, put_request(isolated, APP, b"unconfirmed", b"minority")), isolated)
         probe = uuid.uuid4()
         decode_retry(cluster.request(second, get_request(probe, APP, b"switch")), probe)
-        assert cluster.event(second, isolated) is None, "minority entry reached the state machine"
+        assert cluster.committed_index(second, isolated) is None, "minority entry reached the state machine"
 
         cluster.start(first)
         cluster.start(last_follower)
@@ -196,7 +197,7 @@ def snapshot_catchup(cluster: Cluster) -> None:
     follower = next(node for node in cluster.nodes if node != leader)
     seed = uuid.uuid4()
     assert decode_bool_response(cluster.request(leader, put_request(seed, APP, b"batch", b"seed")), PUT_RESPONSE)
-    seed_index = eventually(lambda: cluster.event(follower, seed), "follower did not apply the seed")
+    seed_index = eventually(lambda: cluster.committed_index(follower, seed), "follower did not apply the seed")
     cluster.stop(follower)
     stopped_index = log_range(Path(str(cluster.db(follower)) + ".raft"))[1]
     assert stopped_index >= seed_index
@@ -210,7 +211,7 @@ def snapshot_catchup(cluster: Cluster) -> None:
     finally:
         publisher.close()
 
-    expected = cluster.event(leader, final)
+    expected = cluster.committed_index(leader, final)
     assert expected is not None
     old_suffix = Path(str(cluster.db(leader)) + ".raft")
 
@@ -221,10 +222,11 @@ def snapshot_catchup(cluster: Cluster) -> None:
     remaining = eventually(compacted, f"leader retained all logs from offline follower index {stopped_index}")
     cluster.observations.append(f"follower stopped at index {stopped_index}, leader retained {remaining}")
     cluster.start(follower)
-    applied = eventually(lambda: cluster.event(follower, final), "follower did not install snapshot and apply tail")
+    applied = eventually(lambda: cluster.committed_index(follower, final), "follower did not install snapshot and apply tail")
     assert applied == expected, (applied, expected)
     assert rows(cluster.db(follower),
-                "SELECT COUNT(*) FROM delivery_log WHERE application_name=? AND key=?", (APP, b"batch")) == [(128,)]
+                "SELECT modification_revision, value FROM configuration WHERE application_name=? AND key=?",
+                (APP, b"batch")) == [(expected, b"159")]
 
     consumer = cluster.connect(follower)
     try:
@@ -247,10 +249,11 @@ def snapshot_catchup(cluster: Cluster) -> None:
     elected = cluster.leader()
     reply = cluster.request(elected, get_request(uuid.uuid4(), APP, b"batch"))
     assert decode_get(reply).value == b"159"
-    # Replaying the seed after its payload is recycled gives the original result without a new event.
+    # Deduplication survives snapshot installation even after the seed has been overwritten.
     assert decode_bool_response(cluster.request(elected, put_request(seed, APP, b"batch", b"seed")), PUT_RESPONSE)
-    assert cluster.event(elected, seed) is None
-    assert decode_get(cluster.request(elected, get_request(uuid.uuid4(), APP, b"batch"))).value == b"159"
+    assert cluster.committed_index(elected, seed) == seed_index
+    current = decode_get(cluster.request(elected, get_request(uuid.uuid4(), APP, b"batch")))
+    assert current.modified == expected and current.value == b"159", current
 
 
 def run_raft(server: Path, client: Path, work: Path, env: dict[str, str]) -> list[dict]:

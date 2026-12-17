@@ -1,7 +1,6 @@
 #pragma once
 #include <array>
 #include <cstdint>
-#include <expected>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -12,22 +11,20 @@
 #include <vector>
 
 #include "entity/configuration_state.hpp"
-#include "entity/entity_message.hpp"
+#include "uuid.hpp"
 
 struct sqlite3;
 
 namespace cipple::storage
 {
-  struct JournalEntry
+  // Borrowed for one synchronous application of a committed command.
+  // nullopt deletes the row. An empty string is an ordinary value.
+  struct Mutation
   {
-    std::int64_t sequence;
-    entity::EntityMessage message;
-  };
-
-  enum class MessageUnavailable
-  {
-    kMissing,
-    kRecycled,
+    Uuid uuid;
+    std::string_view application_name;
+    std::string_view key;
+    std::optional<std::string_view> value;
   };
 
   class SqliteStorage final
@@ -49,20 +46,14 @@ namespace cipple::storage
       std::vector<std::uint8_t> metadata;
     };
 
-    static constexpr std::size_t kRaftRetainedEvents{128};
-
     // Opens a file-backed Raft state machine and requires WAL mode.
     explicit SqliteStorage(const std::filesystem::path& path);
     ~SqliteStorage() noexcept;
 
-    std::expected<entity::EntityMessage, MessageUnavailable> find_message(const Uuid& uuid) const;
-    std::vector<JournalEntry> journal_after(std::string_view application_name, std::string_view key,
-                                            std::int64_t after, std::int64_t limit) const;
-
     // Raft state-machine operations. Each apply variant persists the applied log
     // index in the same FULL synchronous transaction as its state-machine effect.
     // command_hash is the SHA-256 digest of the original encoded request.
-    RaftMutationResult apply_raft_mutation(const entity::EntityMessage& message,
+    RaftMutationResult apply_raft_mutation(const Mutation& mutation,
                                            std::span<const std::uint8_t> command_hash,
                                            std::int64_t log_index);
     entity::ConfigurationState apply_raft_get(std::string_view application_name, std::string_view key,
@@ -79,11 +70,6 @@ namespace cipple::storage
     void restore_raft_snapshot(const std::filesystem::path& image, const RaftSnapshotInfo& snapshot);
     // Consistently copies this database using SQLite's online backup API.
     void backup_database(const std::filesystem::path& destination) const;
-
-    // Raft replay boundaries. The floor is the newest sequence trimmed from a
-    // topic; the watermark never regresses when old delivery rows are removed.
-    std::int64_t journal_floor(std::string_view application_name, std::string_view key) const;
-    std::int64_t journal_watermark() const;
 
   private:
     struct CloseDatabase
