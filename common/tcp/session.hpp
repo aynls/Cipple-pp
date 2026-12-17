@@ -3,6 +3,7 @@
 #include <boost/system/error_code.hpp>
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -46,6 +47,8 @@ namespace cipple::tcp
                                                        WriteHandler on_written = {});
     void close();
     bool is_open() const noexcept;
+    std::chrono::steady_clock::time_point last_received() const noexcept;
+    std::chrono::steady_clock::time_point last_enqueued() const noexcept;
 
   private:
     struct PendingWrite
@@ -73,6 +76,8 @@ namespace cipple::tcp
     std::deque<PendingWrite> _pending_writes;
     std::optional<PendingWrite> _active_write;
     std::size_t _queued_bytes{0};
+    std::chrono::steady_clock::time_point _last_received{std::chrono::steady_clock::now()};
+    std::chrono::steady_clock::time_point _last_enqueued{_last_received};
     bool _closed{false};
   };
 }

@@ -62,7 +62,8 @@ namespace cipple::client
   {
     std::chrono::steady_clock::duration request_timeout{std::chrono::seconds{10}};
     std::chrono::steady_clock::duration connect_timeout{std::chrono::seconds{5}};
-    // When set, send a heartbeat after this interval and allow one interval for its reply.
+    // Default to 5 s of outbound inactivity. Close after three intervals
+    // without any complete inbound frame, even if requests are still sent.
     std::optional<std::chrono::steady_clock::duration> heartbeat_interval{std::nullopt};
     bool relay_member{false};
     std::optional<std::uint16_t> relay_port;
@@ -137,12 +138,11 @@ namespace cipple::client
 
     Client(boost::asio::io_context& context, ClientHandlers handlers, ClientOptions options);
 
-    void send(const message::Message& request, message::MessageType response_type, ResponseHandler on_done,
-              std::optional<std::chrono::steady_clock::duration> timeout = std::nullopt);
+    void send(const message::Message& request, message::MessageType response_type, ResponseHandler on_done);
     boost::system::error_code transmit(PendingResponse& pending) const;
     void transmit_pending();
     void schedule_heartbeat();
-    void send_heartbeat();
+    void check_heartbeat(tcp::Session& session);
     void on_message(tcp::Session& session, const message::Message& message);
     void register_watch(const entity::ConfigKey& topic, const std::shared_ptr<Watch>& watch);
     void retry_watch(const entity::ConfigKey& topic, const std::shared_ptr<Watch>& watch);
@@ -156,7 +156,8 @@ namespace cipple::client
     boost::asio::io_context& _context;
     ClientHandlers _handlers;
     std::chrono::steady_clock::duration _request_timeout;
-    std::optional<std::chrono::steady_clock::duration> _heartbeat_interval;
+    std::chrono::steady_clock::duration _heartbeat_interval;
+    std::optional<Uuid> _heartbeat_id;
     bool _relay_member;
     std::optional<std::uint16_t> _relay_port;
     std::uint16_t _relay_slots;

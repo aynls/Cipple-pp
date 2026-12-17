@@ -114,9 +114,10 @@ namespace cipple::client
     {
       throw std::invalid_argument{"client: request timeout must be positive"};
     }
-    if (options.heartbeat_interval && *options.heartbeat_interval <= std::chrono::steady_clock::duration::zero())
+    if (options.heartbeat_interval && (*options.heartbeat_interval <= std::chrono::steady_clock::duration::zero()
+        || *options.heartbeat_interval > std::chrono::steady_clock::duration::max() / 4))
     {
-      throw std::invalid_argument{"client: heartbeat interval must be positive"};
+      throw std::invalid_argument{"client: invalid heartbeat interval"};
     }
     if (options.relay_port && (!options.relay_slots || options.relay_slots > message::kMaxRelaySlots))
     {
@@ -161,6 +162,7 @@ namespace cipple::client
                                                        if (const auto self{weak.lock()})
                                                        {
                                                          self->_heartbeat_timer.reset();
+                                                         self->_heartbeat_id.reset();
                                                          if (auto relay{std::exchange(self->_relay, {})})
                                                          {
                                                            relay->stop();
@@ -187,7 +189,7 @@ namespace cipple::client
     : _context{context}
       , _handlers{std::move(handlers)}
       , _request_timeout{options.request_timeout}
-      , _heartbeat_interval{options.heartbeat_interval}
+      , _heartbeat_interval{options.heartbeat_interval.value_or(std::chrono::seconds{5})}
       , _relay_member{options.relay_member}
       , _relay_port{options.relay_port}
       , _relay_slots{options.relay_slots}
@@ -398,8 +400,7 @@ namespace cipple::client
          });
   }
 
-  void Client::send(const message::Message& request, const MessageType response_type, ResponseHandler on_done,
-                    const std::optional<std::chrono::steady_clock::duration> timeout)
+  void Client::send(const message::Message& request, const MessageType response_type, ResponseHandler on_done)
   {
     if (!is_connected())
     {
@@ -426,7 +427,7 @@ namespace cipple::client
       _pending.emplace(request.uuid(),
                        PendingResponse{
                          response_type, std::move(on_done), generation,
-                         asio::steady_timer{_context, timeout.value_or(_request_timeout)},
+                         asio::steady_timer{_context, _request_timeout},
                          std::move(frame), uses_cluster_retry(response_type), false
                        }).first
     };
@@ -494,11 +495,10 @@ namespace cipple::client
 
   void Client::schedule_heartbeat()
   {
-    if (!_heartbeat_interval)
-    {
-      return;
-    }
-    _heartbeat_timer.emplace(_context, *_heartbeat_interval);
+    // A single timer covers all watches. Normal traffic only moves timestamps.
+    const auto due{std::min(_session->last_enqueued() + _heartbeat_interval,
+                            _session->last_received() + 3 * _heartbeat_interval)};
+    _heartbeat_timer.emplace(_context, due);
     _heartbeat_timer->async_wait(
       [weak{weak_from_this()}, session{std::weak_ptr<tcp::Session>{_session}}](const error_code error)
       {
@@ -506,30 +506,29 @@ namespace cipple::client
         const auto connection{session.lock()};
         if (!error && self && connection && connection == self->_session)
         {
-          self->send_heartbeat();
+          self->check_heartbeat(*connection);
         }
       });
   }
 
-  void Client::send_heartbeat()
+  void Client::check_heartbeat(tcp::Session& session)
   {
-    send(message::HeartbeatRequest{Uuid::generate()}, MessageType::kHeartbeatResponse,
-         [weak{weak_from_this()}, session{std::weak_ptr<tcp::Session>{_session}}](
-           const error_code error, const message::Message* response)
-         {
-           const auto self{weak.lock()};
-           const auto connection{session.lock()};
-           if (!self || !connection || connection != self->_session)
-           {
-             return;
-           }
-           if (error || !static_cast<const message::HeartbeatResponse&>(*response).success())
-           {
-             connection->close();
-             return;
-           }
-           self->schedule_heartbeat();
-         }, _heartbeat_interval);
+    const auto now{std::chrono::steady_clock::now()};
+    if (now - session.last_received() >= 3 * _heartbeat_interval)
+    {
+      session.close();
+      return;
+    }
+    if (now - session.last_enqueued() >= _heartbeat_interval)
+    {
+      _heartbeat_id = Uuid::generate();
+      if (session.async_send(message::HeartbeatRequest{*_heartbeat_id}))
+      {
+        session.close();
+        return;
+      }
+    }
+    schedule_heartbeat();
   }
 
   void Client::start_relay(const std::shared_ptr<tcp::Session>& session)
@@ -579,6 +578,18 @@ namespace cipple::client
   {
     if (_session.get() != &session)
     {
+      return;
+    }
+    if (message.type() == MessageType::kHeartbeatResponse)
+    {
+      if (_heartbeat_id == message.uuid())
+      {
+        _heartbeat_id.reset();
+        if (!static_cast<const message::HeartbeatResponse&>(message).success())
+        {
+          session.close();
+        }
+      }
       return;
     }
     if (message.type() == MessageType::kDispatchRequest)

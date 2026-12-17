@@ -85,6 +85,7 @@ namespace cipple::tcp
     const auto size{frame->size()};
     _pending_writes.push_back({std::move(frame), std::move(on_written)});
     _queued_bytes += size;
+    _last_enqueued = std::chrono::steady_clock::now();
     write_next();
     return {};
   }
@@ -98,6 +99,16 @@ namespace cipple::tcp
   bool Session::is_open() const noexcept
   {
     return !_closed;
+  }
+
+  std::chrono::steady_clock::time_point Session::last_received() const noexcept
+  {
+    return _last_received;
+  }
+
+  std::chrono::steady_clock::time_point Session::last_enqueued() const noexcept
+  {
+    return _last_enqueued;
   }
 
   void Session::read_prefix()
@@ -168,6 +179,8 @@ namespace cipple::tcp
       return;
     }
 
+    // A length prefix or an incomplete body cannot keep a connection alive.
+    _last_received = std::chrono::steady_clock::now();
     // The message handler may close the session while it is executing.
     auto handler{std::move(_on_message)};
     handler(*this, std::move(message));
