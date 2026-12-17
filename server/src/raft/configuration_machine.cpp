@@ -551,7 +551,7 @@ namespace cipple::raft
         {
           changed.emplace(request.application_name(), request.key());
         }
-        return applied.success;
+        return applied.result.success();
       }};
       if (const auto* request{dynamic_cast<const message::PutRequest*>(decoded.get())})
       {

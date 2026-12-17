@@ -123,7 +123,7 @@ class Cluster:
         return code, child.text("stdout"), child.text("stderr")
 
     def committed_index(self, node: int, request_id: uuid.UUID) -> int | None:
-        result = rows(self.db(node), "SELECT log_index FROM request_result WHERE uuid=? AND accepted=1",
+        result = rows(self.db(node), "SELECT log_index FROM request_result WHERE uuid=? AND status=1",
                       (request_id.bytes,))
         return result[0][0] if result else None
 

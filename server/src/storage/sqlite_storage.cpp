@@ -15,6 +15,9 @@ namespace cipple::storage
 {
   namespace
   {
+    using entity::WriteResult;
+    using entity::WriteStatus;
+
     constexpr std::size_t kSha256Length{32};
 
     constexpr char kSchema[]{
@@ -30,8 +33,8 @@ namespace cipple::storage
       CREATE TABLE request_result (
         uuid BLOB PRIMARY KEY CHECK (typeof(uuid) = 'blob' AND length(uuid) = 16),
         command_hash BLOB NOT NULL CHECK (typeof(command_hash) = 'blob' AND length(command_hash) = 32),
-        accepted INTEGER NOT NULL CHECK (accepted IN (0, 1)),
-        log_index INTEGER NOT NULL
+        status INTEGER NOT NULL CHECK (status IN (0, 1, 2)),
+        log_index INTEGER NOT NULL CHECK (log_index > 0)
       ) WITHOUT ROWID;
 
       CREATE TABLE raft_state (
@@ -204,7 +207,7 @@ namespace cipple::storage
     {
       execute_sql(db, R"sql(
         SELECT application_name, key, value, modification_revision FROM configuration LIMIT 0;
-        SELECT uuid, command_hash, accepted, log_index FROM request_result LIMIT 0;
+        SELECT uuid, command_hash, status, log_index FROM request_result LIMIT 0;
         SELECT id, applied_index,
                snapshot_log_index, snapshot_log_term, snapshot_file_size,
                snapshot_sha256, snapshot_metadata
@@ -311,6 +314,17 @@ namespace cipple::storage
       return {std::string{application}, std::string{key}, {observed, query.integer(1)}, std::string{query.bytes(2)}};
     }
 
+    bool condition_matches(sqlite3* db, const Mutation& mutation)
+    {
+      if (mutation.condition.unconditional())
+      {
+        return true;
+      }
+      const Statement query{db, "SELECT modification_revision FROM configuration WHERE application_name = ?1 AND key = ?2"};
+      bind_key(query, mutation.application_name, mutation.key);
+      return mutation.condition.matches(query.next() ? std::optional{query.integer(0)} : std::nullopt);
+    }
+
     bool write_configuration(sqlite3* db, const Mutation& mutation, const std::int64_t log_index)
     {
       if (!mutation.value)
@@ -338,29 +352,32 @@ namespace cipple::storage
     struct StoredRequestResult
     {
       std::array<std::uint8_t, kSha256Length> command_hash{};
-      bool accepted{false};
+      WriteResult result;
     };
 
     std::optional<StoredRequestResult> find_request_result(sqlite3* db, const Uuid& uuid)
     {
-      const Statement query{db, "SELECT command_hash, accepted FROM request_result WHERE uuid = ?1"};
+      const Statement query{db, "SELECT command_hash, status, log_index FROM request_result WHERE uuid = ?1"};
       query.bind(1, uuid);
       if (!query.next())
       {
         return std::nullopt;
       }
-      return StoredRequestResult{copy_sha256(query.bytes(0), "request_result.command_hash"), query.integer(1) != 0};
+      const auto status{static_cast<WriteStatus>(query.integer(1))};
+      const auto revision{status == WriteStatus::kApplied ? std::optional{query.integer(2)} : std::nullopt};
+      return StoredRequestResult{copy_sha256(query.bytes(0), "request_result.command_hash"),
+                                 WriteResult{status, revision}};
     }
 
     void insert_request_result(sqlite3* db, const Uuid& uuid, const std::span<const std::uint8_t> command_hash,
-                               const bool accepted, const std::int64_t log_index)
+                               const WriteStatus status, const std::int64_t log_index)
     {
       const Statement insert{
-        db, "INSERT INTO request_result(uuid, command_hash, accepted, log_index) VALUES (?1, ?2, ?3, ?4)"
+        db, "INSERT INTO request_result(uuid, command_hash, status, log_index) VALUES (?1, ?2, ?3, ?4)"
       };
       insert.bind(1, uuid);
       insert.bind_bytes(2, {reinterpret_cast<const char*>(command_hash.data()), command_hash.size()});
-      insert.bind(3, accepted ? 1 : 0);
+      insert.bind(3, static_cast<std::int64_t>(status));
       insert.bind(4, log_index);
       insert.execute();
     }
@@ -454,27 +471,30 @@ namespace cipple::storage
     auto* db{_db.get()};
     const Transaction transaction{db};
     advance_applied_index(db, log_index);
-    bool success{false};
-    bool data_changed{false};
-    const auto previous{find_request_result(db, mutation.uuid)};
-    if (previous)
+    RaftMutationResult applied;
+    // Replay the first result before inspecting the current version. A retry may
+    // arrive after this request or another writer has invalidated the condition.
+    if (const auto previous{find_request_result(db, mutation.uuid)})
     {
-      success = std::equal(command_hash.begin(), command_hash.end(), previous->command_hash.begin())
-        && previous->accepted;
+      applied.result = std::ranges::equal(command_hash, previous->command_hash)
+        ? previous->result : WriteResult{WriteStatus::kRequestConflict};
     }
     else
     {
-      success = tcp::state_fits_frame(mutation.application_name.size(), mutation.key.size(),
-                                      mutation.value ? std::optional{mutation.value->size()} : std::nullopt);
-      if (success)
+      const auto size{mutation.value ? std::optional{mutation.value->size()} : std::nullopt};
+      if (!condition_matches(db, mutation))
       {
-        data_changed = write_configuration(db, mutation, log_index);
+        applied.result = WriteResult{WriteStatus::kVersionConflict};
       }
-      insert_request_result(db, mutation.uuid, command_hash, success, log_index);
+      else if (tcp::state_fits_frame(mutation.application_name.size(), mutation.key.size(), size))
+      {
+        applied.data_changed = write_configuration(db, mutation, log_index);
+        applied.result = WriteResult{WriteStatus::kApplied, log_index};
+      }
+      insert_request_result(db, mutation.uuid, command_hash, applied.result.status(), log_index);
     }
-
     transaction.commit();
-    return {success, data_changed};
+    return applied;
   }
 
   entity::ConfigurationState SqliteStorage::read_state(const std::string_view application_name,

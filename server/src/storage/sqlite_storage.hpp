@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "entity/configuration_state.hpp"
+#include "entity/configuration_write.hpp"
 #include "uuid.hpp"
 
 struct sqlite3;
@@ -25,6 +26,7 @@ namespace cipple::storage
     std::string_view application_name;
     std::string_view key;
     std::optional<std::string_view> value;
+    entity::WriteCondition condition{};
   };
 
   class SqliteStorage final
@@ -32,7 +34,7 @@ namespace cipple::storage
   public:
     struct RaftMutationResult
     {
-      bool success{false};
+      entity::WriteResult result;
       bool data_changed{false};
     };
 

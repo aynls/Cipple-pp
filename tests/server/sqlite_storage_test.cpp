@@ -16,6 +16,9 @@ namespace
 {
   using cipple::Uuid;
   using cipple::entity::StateRevision;
+  using cipple::entity::WriteCondition;
+  using cipple::entity::WriteResult;
+  using cipple::entity::WriteStatus;
   using cipple::storage::Mutation;
   using cipple::storage::SqliteStorage;
 
@@ -96,7 +99,7 @@ namespace
 
     ASSERT_NO_FATAL_FAILURE(execute_sql("DROP TRIGGER reject_at_commit"));
     const auto accepted{writer.apply_raft_mutation(mutation, kCommandHash, 1)};
-    EXPECT_TRUE(accepted.success);
+    EXPECT_TRUE(accepted.result.success());
     EXPECT_TRUE(accepted.data_changed);
     EXPECT_EQ(reader.read_state("app", "key").value(), "base");
     EXPECT_EQ(reader.raft_applied_index(), 1);
@@ -108,7 +111,7 @@ namespace
     SqliteStorage writer{_path};
     SqliteStorage reader{_path};
     EXPECT_EQ(reader.read_state("app", "key").revision(), StateRevision(0, std::nullopt));
-    ASSERT_TRUE(writer.apply_raft_mutation(update(), kCommandHash, 4).success);
+    ASSERT_TRUE(writer.apply_raft_mutation(update(), kCommandHash, 4).result.success());
     const auto read{writer.apply_raft_get("app", "key", 9)};
     EXPECT_EQ(read.revision(), StateRevision(9, 4));
     EXPECT_EQ(read.value(), "base");
@@ -138,10 +141,10 @@ namespace
     EXPECT_EQ(last.revision(), StateRevision(150, 150));
     ASSERT_TRUE(storage.apply_raft_mutation(erase(), kCommandHash, 151).data_changed);
     const auto repeated{storage.apply_raft_mutation(erase(), kCommandHash, 152)};
-    EXPECT_TRUE(repeated.success);
+    EXPECT_TRUE(repeated.result.success());
     EXPECT_FALSE(repeated.data_changed);
     const auto retry{storage.apply_raft_mutation(first, kCommandHash, 153)};
-    EXPECT_TRUE(retry.success);
+    EXPECT_TRUE(retry.result.success());
     EXPECT_FALSE(retry.data_changed);
     EXPECT_EQ(storage.read_state("app", "key").revision(), StateRevision(153, std::nullopt));
     EXPECT_EQ(count("SELECT COUNT(*) FROM configuration"), 0);
@@ -155,8 +158,8 @@ namespace
     SqliteStorage storage{_path};
     const Mutation a{Uuid::generate(), "a\0b"sv, "k\0x"sv, "v\0z"sv};
     const Mutation b{Uuid::generate(), "a\0b"sv, "k"sv, ""sv};
-    ASSERT_TRUE(storage.apply_raft_mutation(a, kCommandHash, 1).success);
-    ASSERT_TRUE(storage.apply_raft_mutation(b, kCommandHash, 2).success);
+    ASSERT_TRUE(storage.apply_raft_mutation(a, kCommandHash, 1).result.success());
+    ASSERT_TRUE(storage.apply_raft_mutation(b, kCommandHash, 2).result.success());
     EXPECT_EQ(storage.read_state(a.application_name, a.key).value(), "v\0z"sv);
     EXPECT_EQ(storage.read_state(b.application_name, b.key).value(), ""sv);
     EXPECT_FALSE(storage.read_state("a", "k").value());
@@ -165,14 +168,45 @@ namespace
   TEST_F(SqliteStorageTest, RejectsValuesThatCouldNotBeReadBack)
   {
     SqliteStorage storage{_path};
-    ASSERT_TRUE(storage.apply_raft_mutation(update(), kCommandHash, 1).success);
+    ASSERT_TRUE(storage.apply_raft_mutation(update(), kCommandHash, 1).result.success());
     const std::string too_large(cipple::tcp::kDefaultMaxFrameLength, 'x');
     const auto oversize{update(too_large)};
-    EXPECT_FALSE(storage.apply_raft_mutation(oversize, kCommandHash, 2).success);
-    EXPECT_FALSE(storage.apply_raft_mutation(oversize, kCommandHash, 3).success);
+    EXPECT_FALSE(storage.apply_raft_mutation(oversize, kCommandHash, 2).result.success());
+    EXPECT_FALSE(storage.apply_raft_mutation(oversize, kCommandHash, 3).result.success());
     const auto current{storage.read_state("app", "key")};
     EXPECT_EQ(current.revision(), StateRevision(3, 1));
     EXPECT_EQ(current.value(), "base");
+  }
+
+  TEST_F(SqliteStorageTest, ChecksTheCurrentModificationAndReplaysBothOutcomes)
+  {
+    const Mutation create{Uuid::generate(), "app", "key", "v1", WriteCondition::if_absent()};
+    const Mutation competing{Uuid::generate(), "app", "key", "v2", WriteCondition::if_absent()};
+    const Mutation remove{Uuid::generate(), "app", "key", std::nullopt, WriteCondition::if_revision(2)};
+    const WriteResult conflict{WriteStatus::kVersionConflict};
+    {
+      SqliteStorage storage{_path};
+      EXPECT_EQ(storage.apply_raft_mutation(create, kCommandHash, 2).result, WriteResult(WriteStatus::kApplied, 2));
+      EXPECT_EQ(storage.apply_raft_mutation(competing, kCommandHash, 3).result, conflict);
+      const auto read{storage.apply_raft_get("app", "key", 4)};
+      EXPECT_EQ(read.revision(), StateRevision(4, 2));
+      const Mutation wrong{Uuid::generate(), "app", "key", "bad", WriteCondition::if_revision(4)};
+      EXPECT_EQ(storage.apply_raft_mutation(wrong, kCommandHash, 5).result, conflict);
+      EXPECT_EQ(storage.apply_raft_mutation(remove, kCommandHash, 6).result, WriteResult(WriteStatus::kApplied, 6));
+    }
+    SqliteStorage storage{_path};
+    EXPECT_EQ(storage.apply_raft_mutation(create, kCommandHash, 7).result, WriteResult(WriteStatus::kApplied, 2));
+    EXPECT_EQ(storage.apply_raft_mutation(competing, kCommandHash, 8).result, conflict);
+    EXPECT_FALSE(storage.read_state("app", "key").value());
+    const Mutation recreate{Uuid::generate(), "app", "key", "v1", WriteCondition::if_absent()};
+    EXPECT_EQ(storage.apply_raft_mutation(recreate, kCommandHash, 9).result, WriteResult(WriteStatus::kApplied, 9));
+    const Mutation stale{Uuid::generate(), "app", "key", std::nullopt, WriteCondition::if_revision(2)};
+    EXPECT_EQ(storage.apply_raft_mutation(stale, kCommandHash, 10).result, conflict);
+    EXPECT_EQ(storage.apply_raft_mutation(remove, kCommandHash, 11).result, WriteResult(WriteStatus::kApplied, 6));
+    auto another_hash{kCommandHash};
+    another_hash[0] = 1;
+    EXPECT_EQ(storage.apply_raft_mutation(remove, another_hash, 12).result.status(), WriteStatus::kRequestConflict);
+    EXPECT_EQ(storage.read_state("app", "key").revision(), StateRevision(12, 9));
   }
 
   TEST_F(SqliteStorageTest, RejectsDatabaseWithMissingModificationRevision)

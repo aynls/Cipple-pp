@@ -83,7 +83,7 @@ class Deployment:
         return status, child.text("stdout")
 
     def writes(self, node: int, request_id: uuid.UUID) -> list[tuple]:
-        return rows(self.db(node), "SELECT log_index FROM request_result WHERE uuid=? AND accepted=1",
+        return rows(self.db(node), "SELECT log_index FROM request_result WHERE uuid=? AND status=1",
                     (request_id.bytes,))
 
 
