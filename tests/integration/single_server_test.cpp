@@ -106,7 +106,10 @@ namespace
       const auto reply{
         request<std::optional<std::string>>([&](auto done)
         {
-          client.get("app", "key", std::move(done));
+          client.get("app", "key", [done](const error_code error, const cipple::entity::ConfigurationState* state)
+          {
+            done(error, state ? state->value() : std::nullopt);
+          });
         })
       };
       if (!reply)

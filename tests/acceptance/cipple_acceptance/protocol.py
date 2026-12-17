@@ -172,31 +172,30 @@ def decode_dispatch(body: bytes) -> Dispatch:
 
 
 @dataclass
-class GetReply:
-    value: bytes
-    items: list[Entity]
-
-    @property
-    def visible(self) -> bytes | None:
-        if not self.items or self.items[-1].op == OP_DELETE:
-            return None
-        return self.value
+class State:
+    application: bytes
+    key: bytes
+    observed: int
+    modified: int
+    value: bytes | None
 
 
-def decode_get(body: bytes) -> GetReply:
+def decode_state(reader: Reader) -> State:
+    application, key = reader.blob(), reader.blob()
+    observed, modified = reader.i64(), reader.i64()
+    if not 0 <= modified <= observed:
+        raise ProtocolError("invalid configuration revision")
+    return State(application, key, observed, modified, reader.blob() if modified else None)
+
+
+def decode_get(body: bytes) -> State:
     msg_type, _msg_id, reader = decode_body(body)
     if msg_type != GET_RESPONSE:
         raise ProtocolError(f"expected get response, got type {msg_type}")
-    reader.blob()
-    reader.blob()
-    value = reader.blob()
-    count = reader.i32()
-    if count < 0:
-        raise ProtocolError("negative get item count")
-    items = [decode_entity(reader) for _ in range(count)]
+    state = decode_state(reader)
     if reader.remaining():
         raise ProtocolError("trailing bytes in get response")
-    return GetReply(value, items)
+    return state
 
 
 def decode_bool_response(body: bytes, expected: int) -> bool:

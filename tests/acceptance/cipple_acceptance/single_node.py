@@ -149,8 +149,8 @@ def _protocol_bytes_and_subscription(port: int) -> dict:
         if not decode_bool_response(body, PUT_RESPONSE):
             return _case("protocol_subscription", "fail", "含 NUL 的写入被拒绝。", [], observations)
         reply = decode_get(writer.request(get_request(uuid.uuid4(), APP, b"nul")))
-        observations.append(f"nul visible={reply.visible!r}")
-        if reply.visible != b"a\x00b":
+        observations.append(f"nul visible={reply.value!r}")
+        if reply.value != b"a\x00b":
             return _case("protocol_subscription", "fail", "含 NUL 的值没有按长度前缀原样读回。", [], observations)
 
         subscribed = decode_bool_response(

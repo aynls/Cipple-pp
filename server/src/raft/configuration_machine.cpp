@@ -571,10 +571,8 @@ namespace cipple::raft
       }
       else if (const auto* request{dynamic_cast<const message::GetRequest*>(decoded.get())})
       {
-        const auto result{_writer->apply_raft_get(request->application_name(), request->key(), sqlite_index)};
-        response = encode_message(message::GetResponse{
-          request->uuid(), request->application_name(), request->key(), result.value, std::move(result.versions)
-        });
+        auto state{_writer->apply_raft_get(request->application_name(), request->key(), sqlite_index)};
+        response = encode_message(message::GetResponse{request->uuid(), std::move(state)});
         if (response.size() > tcp::kDefaultMaxFrameLength)
         {
           throw std::runtime_error{"linearized GET response exceeds the application frame limit"};

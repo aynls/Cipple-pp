@@ -11,6 +11,7 @@
 #include <string_view>
 #include <vector>
 
+#include "entity/configuration_state.hpp"
 #include "entity/entity_message.hpp"
 
 struct sqlite3;
@@ -36,12 +37,6 @@ namespace cipple::storage
     {
       bool success{false};
       bool data_changed{false};
-    };
-
-    struct RaftGetResult
-    {
-      std::string value;
-      std::vector<entity::EntityMessage> versions;
     };
 
     struct RaftSnapshotInfo
@@ -70,8 +65,9 @@ namespace cipple::storage
     RaftMutationResult apply_raft_mutation(const entity::EntityMessage& message,
                                            std::span<const std::uint8_t> command_hash,
                                            std::int64_t log_index);
-    RaftGetResult apply_raft_get(std::string_view application_name, std::string_view key,
-                                 std::int64_t log_index);
+    entity::ConfigurationState apply_raft_get(std::string_view application_name, std::string_view key,
+                                               std::int64_t log_index);
+    entity::ConfigurationState read_state(std::string_view application_name, std::string_view key) const;
     void apply_raft_progress(std::int64_t log_index);
 
     std::int64_t raft_applied_index() const;

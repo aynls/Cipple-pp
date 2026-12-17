@@ -22,13 +22,13 @@ namespace boost::asio
 
 namespace cipple::entity
 {
+  class ConfigurationState;
   class EntityMessage;
 }
 
 namespace cipple::message
 {
   class DispatchRequest;
-  class GetResponse;
   class Message;
   enum class MessageType : std::uint8_t;
 }
@@ -78,8 +78,8 @@ namespace cipple::client
   public:
     // An empty error code means the server replied. The bool is the server's result.
     using StatusHandler = std::function<void(boost::system::error_code, bool)>;
-    // A successful GET reports std::nullopt for an absent or deleted key.
-    using GetHandler = std::function<void(boost::system::error_code, std::optional<std::string>)>;
+    // The state is borrowed during the callback, null only on transport errors.
+    using GetHandler = std::function<void(boost::system::error_code, const entity::ConfigurationState*)>;
     using HistoryLostHandler = std::function<void(std::int64_t minimum_cursor)>;
 
     static std::shared_ptr<Client> start(boost::asio::io_context& context,
@@ -123,8 +123,6 @@ namespace cipple::client
 
     Client(boost::asio::io_context& context, ClientHandlers handlers, ClientOptions options);
 
-    void get_response(std::string application_name, std::string key,
-                      std::function<void(boost::system::error_code, const message::GetResponse *)> on_done);
     void send(const message::Message& request, message::MessageType response_type, ResponseHandler on_done,
               std::optional<std::chrono::steady_clock::duration> timeout = std::nullopt);
     boost::system::error_code transmit(PendingResponse& pending) const;

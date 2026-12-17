@@ -210,33 +210,24 @@ namespace cipple::client
          status_handler<message::DeleteResponse>(std::move(on_done)));
   }
 
-  void Client::get_response(std::string application_name, std::string key,
-                            std::function<void(error_code, const message::GetResponse *)> on_done)
+  void Client::get(std::string application_name, std::string key, GetHandler on_done)
   {
+    if (!tcp::state_fits_frame(application_name.size(), key.size()))
+    {
+      if (on_done)
+      {
+        on_done(asio::error::message_size, nullptr);
+      }
+      return;
+    }
     send(message::GetRequest{Uuid::generate(), std::move(application_name), std::move(key)}, MessageType::kGetResponse,
          [on_done{std::move(on_done)}](const error_code error, const message::Message* response)
          {
-           on_done(error, static_cast<const message::GetResponse*>(response));
+           if (on_done)
+           {
+             on_done(error, error ? nullptr : &static_cast<const message::GetResponse&>(*response).state());
+           }
          });
-  }
-
-  void Client::get(std::string application_name, std::string key, GetHandler on_done)
-  {
-    get_response(std::move(application_name), std::move(key),
-                 [on_done{std::move(on_done)}](const error_code error, const message::GetResponse* reply)
-                 {
-                   if (!on_done)
-                   {
-                     return;
-                   }
-                   std::optional<std::string> value;
-                   if (!error && !reply->items().empty() && reply->items().back().operation_type() !=
-                     entity::OperationType::kDelete)
-                   {
-                     value = reply->value();
-                   }
-                   on_done(error, std::move(value));
-                 });
   }
 
   void Client::subscribe(std::string application_name, std::string key, StatusHandler on_done,

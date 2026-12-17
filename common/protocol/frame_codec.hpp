@@ -23,6 +23,10 @@ namespace cipple::tcp
     std::size_t bytes_consumed;
   };
 
+  // GET and direct dispatch carry the same state after the type and RPC UUID.
+  bool state_fits_frame(std::size_t application_size, std::size_t key_size,
+                        std::optional<std::size_t> value_size = std::nullopt) noexcept;
+
   void validate_frame_limit(std::size_t max_frame_length);
 
   // Read and validate the body length before allocating a receive buffer.

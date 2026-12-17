@@ -26,7 +26,7 @@
 |-------------------------------|------------------------------------------------|------------------------------|-----------------------------------------------|
 | 0 `HeartbeatRequest` | 无 | 1 `HeartbeatResponse` | 成功标志 |
 | 4 `DeleteRequest` | 应用、键 | 5 `DeleteResponse` | 成功标志 |
-| 6 `GetRequest` | 应用、键 | 7 `GetResponse` | 应用、键、解析出的值、实体数量（i32）及其实体 |
+| 6 `GetRequest` | 应用、键 | 7 `GetResponse` | 应用、键、观察版本（i64）、修改版本（i64），修改版本非零时附值 |
 | 8 `PutRequest` | 应用、键、值 | 9 `PutResponse` | 成功标志 |
 | 10 `SubscribeRequest` | 应用、键、游标（i64） | 11 `SubscribeResponse` | 成功标志 |
 | 12 `UnsubscribeRequest` | 应用、键 | 13 `UnsubscribeResponse` | 成功标志 |

@@ -406,26 +406,40 @@ namespace cipple::storage
       insert.execute();
     }
 
-    std::size_t entity_size(const EntityMessage& message) noexcept
+    entity::ConfigurationState load_state(sqlite3* db, const std::string_view application, const std::string_view key)
     {
-      auto size{
-        16 + 3 * 8 + 8 + entity::operation_type_wire_name(message.operation_type()).size()
-        + message.application_name().size() + message.key().size()
+      // One SQLite statement gives the value and applied index the same snapshot,
+      // including when there is no row for this key.
+      const Statement query{
+        db, R"sql(
+        SELECT r.applied_index, m.log_index, m.value
+          FROM raft_state AS r
+          LEFT JOIN message AS m ON m.application_name = ?1 AND m.key = ?2 AND m.retained = 1
+         WHERE r.id = 1
+         ORDER BY m.log_index DESC LIMIT 1
+      )sql"
       };
+      bind_key(query, application, key);
+      if (!query.next())
+      {
+        throw std::runtime_error{"Raft storage state row is missing"};
+      }
+      const auto observed{query.integer(0)};
+      if (query.is_null(2))
+      {
+        return {std::string{application}, std::string{key}, {observed, std::nullopt}, std::nullopt};
+      }
+      return {std::string{application}, std::string{key}, {observed, query.integer(1)}, std::string{query.bytes(2)}};
+    }
+
+    bool fits_read_response(const EntityMessage& message) noexcept
+    {
+      // Until subscriptions use the same encoding, the dispatch frame is the larger one.
+      constexpr std::size_t overhead{1 + 16 + 16 + 3 * 8 + 6 + 8 + 8};
+      auto size{overhead + message.application_name().size() + message.key().size()};
       if (const auto* full{std::get_if<EntityMessage::Update>(&message.payload())})
       {
         size += 8 + full->value.size();
-      }
-      return size;
-    }
-
-    bool fits_read_response(const EntityMessage& message)
-    {
-      constexpr std::size_t get_fields{1 + 16 + 3 * 8 + 4};
-      auto size{get_fields + message.application_name().size() + message.key().size() + entity_size(message)};
-      if (const auto* full{std::get_if<EntityMessage::Update>(&message.payload())})
-      {
-        size += full->value.size();
       }
       return size <= tcp::kDefaultMaxFrameLength;
     }
@@ -709,40 +723,22 @@ namespace cipple::storage
     return {success, data_changed};
   }
 
-  SqliteStorage::RaftGetResult SqliteStorage::apply_raft_get(const std::string_view application_name,
-                                                             const std::string_view key,
-                                                             const std::int64_t log_index)
+  entity::ConfigurationState SqliteStorage::read_state(const std::string_view application_name,
+                                                        const std::string_view key) const
+  {
+    const std::lock_guard lock{_mutex};
+    return load_state(_db.get(), application_name, key);
+  }
+
+  entity::ConfigurationState SqliteStorage::apply_raft_get(const std::string_view application_name,
+                                                           const std::string_view key,
+                                                           const std::int64_t log_index)
   {
     const std::lock_guard lock{_mutex};
     auto* db{_db.get()};
     const Transaction transaction{db};
-    const auto state{read_raft_state(db)};
-    if (log_index <= state.applied_index)
-    {
-      throw std::runtime_error{"Raft log application order regressed"};
-    }
-
-    RaftGetResult result;
-    const auto sql{
-      select_messages(R"sql(
-      WHERE m.application_name = ?1 AND m.key = ?2 AND m.retained = 1
-      ORDER BY m.log_index DESC
-      LIMIT 1
-    )sql")
-    };
-    const Statement query{db, sql.c_str()};
-    bind_key(query, application_name, key);
-    if (query.next())
-    {
-      auto latest{read_message(query)};
-      if (const auto* update{std::get_if<EntityMessage::Update>(&latest.payload())})
-      {
-        result.value = update->value;
-      }
-      result.versions.push_back(std::move(latest));
-    }
-
-    complete_raft_apply(db, state, log_index);
+    complete_raft_apply(db, read_raft_state(db), log_index);
+    auto result{load_state(db, application_name, key)};
     transaction.commit();
     return result;
   }

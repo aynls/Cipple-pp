@@ -382,6 +382,15 @@ namespace cipple::server
   {
     const auto id{command.uuid()};
     const bool reading{command.type() == MessageType::kGetRequest};
+    if (reading)
+    {
+      const auto& request{static_cast<const message::GetRequest&>(command)};
+      if (!tcp::state_fits_frame(request.application_name().size(), request.key().size()))
+      {
+        session.close();
+        return;
+      }
+    }
     if (reading && _pending_reads >= kMaxPendingReads)
     {
       send(session, message::RetryResponse{id});

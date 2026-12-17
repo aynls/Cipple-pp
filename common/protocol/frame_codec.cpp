@@ -9,6 +9,19 @@
 
 namespace cipple::tcp
 {
+  bool state_fits_frame(const std::size_t application_size, const std::size_t key_size,
+                        const std::optional<std::size_t> value_size) noexcept
+  {
+    // Type, UUID, two string lengths and two revision fields.
+    constexpr auto available{kDefaultMaxFrameLength - (1 + 16 + 2 * 8 + 2 * 8)};
+    if (application_size > available || key_size > available - application_size)
+    {
+      return false;
+    }
+    const auto remaining{available - application_size - key_size};
+    return !value_size || (remaining >= 8 && *value_size <= remaining - 8);
+  }
+
   void validate_frame_limit(const std::size_t max_frame_length)
   {
     if (max_frame_length == 0

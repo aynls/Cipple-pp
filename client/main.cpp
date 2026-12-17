@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "client.hpp"
+#include "entity/configuration_state.hpp"
 #include "protocol/subscription/dispatch_request.hpp"
 #include "protocol/subscription/relay_messages.hpp"
 #include "sharding/shard_layout.hpp"
@@ -481,7 +482,7 @@ namespace
     });
 
     const auto display{
-      [&](const error_code error, const std::optional<std::string>& value)
+      [&](const error_code error, const cipple::entity::ConfigurationState* result)
       {
         if (finished)
         {
@@ -491,14 +492,24 @@ namespace
         {
           report_error(error);
         }
-        else if (!value)
-        {
-          std::cerr << "Configuration not found\n";
-          finish(1);
-        }
         else
         {
-          std::cout << *value << '\n';
+          if (options.verbose)
+          {
+            std::cerr << "Observed revision " << result->revision().observed();
+            if (const auto modified{result->revision().modified()})
+            {
+              std::cerr << ", modification revision " << *modified;
+            }
+            std::cerr << '\n';
+          }
+          if (!result->value())
+          {
+            std::cerr << "Configuration not found\n";
+            finish(1);
+            return;
+          }
+          std::cout << *result->value() << '\n';
           finish(0);
         }
       }

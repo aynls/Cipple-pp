@@ -5,6 +5,9 @@
 #include "binary/buffer_reader.hpp"
 #include "binary/buffer_writer.hpp"
 #include "entity/configuration_state.hpp"
+#include "protocol/configuration/get_response.hpp"
+#include "protocol/frame_codec.hpp"
+#include "protocol/message_decoder.hpp"
 
 namespace
 {
@@ -42,5 +45,23 @@ namespace
     invalid.write_i64(-1);
     BufferReader reader{invalid.bytes()};
     EXPECT_THROW(StateRevision::decode(reader), std::invalid_argument);
+  }
+
+  TEST(ConfigurationStateTest, GetEncodesTheValueOnceAndAgreesWithTheFrameLimit)
+  {
+    const ConfigurationState state{"app", "key", {19, 4}, std::string{"a\0b", 3}};
+    BufferWriter body;
+    cipple::message::GetResponse{cipple::Uuid::generate(), state}.encode(body);
+    EXPECT_EQ(body.size(), 1 + 16 + 8 + 3 + 8 + 3 + 16 + 8 + 3);
+    const auto message{cipple::tcp::decode_message(body.bytes())};
+    const auto* response{dynamic_cast<const cipple::message::GetResponse*>(message.get())};
+    ASSERT_NE(response, nullptr);
+    EXPECT_EQ(response->state(), state);
+
+    const auto limit{cipple::tcp::kDefaultMaxFrameLength - body.size() + 3};
+    EXPECT_TRUE(cipple::tcp::state_fits_frame(3, 3, limit));
+    EXPECT_FALSE(cipple::tcp::state_fits_frame(3, 3, limit + 1));
+    EXPECT_TRUE(cipple::tcp::state_fits_frame(3, limit + 11));
+    EXPECT_FALSE(cipple::tcp::state_fits_frame(3, limit + 12));
   }
 }

@@ -256,11 +256,11 @@ def snapshot_catchup(cluster: Cluster) -> None:
     cluster.start_all()
     elected = cluster.leader()
     reply = cluster.request(elected, get_request(uuid.uuid4(), APP, b"batch"))
-    assert decode_get(reply).visible == b"159"
+    assert decode_get(reply).value == b"159"
     # Replaying the seed after its payload is recycled gives the original result without a new event.
     assert decode_bool_response(cluster.request(elected, put_request(seed, APP, b"batch", b"seed")), PUT_RESPONSE)
     assert cluster.event(elected, seed) is None
-    assert decode_get(cluster.request(elected, get_request(uuid.uuid4(), APP, b"batch"))).visible == b"159"
+    assert decode_get(cluster.request(elected, get_request(uuid.uuid4(), APP, b"batch"))).value == b"159"
 
 
 def run_raft(server: Path, client: Path, work: Path, env: dict[str, str]) -> list[dict]:

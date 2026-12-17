@@ -85,6 +85,24 @@ namespace
     EXPECT_EQ(reader.journal_watermark(), 1);
   }
 
+  TEST_F(SqliteStorageTest, ObservesPresenceAndAbsenceAtTheAppliedPrefix)
+  {
+    SqliteStorage writer{_path};
+    SqliteStorage reader{_path};
+    EXPECT_EQ(reader.read_state("app", "key").revision(), cipple::entity::StateRevision(0, std::nullopt));
+    ASSERT_TRUE(writer.apply_raft_mutation(update(4), kCommandHash, 4).success);
+    const auto read{writer.apply_raft_get("app", "key", 9)};
+    EXPECT_EQ(read.revision(), cipple::entity::StateRevision(9, 4));
+    EXPECT_EQ(read.value(), "base");
+    EXPECT_EQ(reader.read_state("app", "key"), read);
+    const EntityMessage deletion{Uuid::generate(), "app", "key", 10, EntityMessage::Delete{}};
+    ASSERT_TRUE(writer.apply_raft_mutation(deletion, kCommandHash, 10).success);
+    writer.apply_raft_progress(15);
+    const auto missing{reader.read_state("app", "key")};
+    EXPECT_FALSE(missing.value());
+    EXPECT_EQ(missing.revision(), cipple::entity::StateRevision(15, std::nullopt));
+  }
+
   TEST_F(SqliteStorageTest, TrimsOverwrittenValues)
   {
     SqliteStorage storage{_path};
