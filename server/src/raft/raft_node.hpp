@@ -15,7 +15,10 @@ namespace cipple::raft
 {
   class ConfigurationMachine;
 
-  using Completion = std::function<void(std::optional<std::vector<std::uint8_t>>)>;
+  // Retaining a response keeps its bytes charged against this node's reply
+  // window until the I/O thread consumes it.
+  using Response = std::shared_ptr<const std::vector<std::uint8_t>>;
+  using Completion = std::function<void(Response)>;
 
   struct RaftMember
   {
@@ -47,7 +50,7 @@ namespace cipple::raft
   // Owns one NuRaft server and the single worker that submits client commands
   // to it. submit() never runs replication or durable log I/O on the caller's
   // thread. An accepted completion is invoked exactly once before stop()
-  // returns; std::nullopt means rejected, not committed, timed out, uncertain,
+  // returns. A null response means rejected, not committed, timed out, uncertain,
   // or stopped. Calling stop() from inside a completion is not supported.
   class RaftNode final
   {

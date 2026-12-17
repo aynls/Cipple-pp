@@ -91,7 +91,6 @@ namespace cipple::server
     boost::asio::steady_timer _deadline_timer;
     boost::asio::steady_timer _recovery_timer;
     std::uint64_t _next_connection_id{0};
-    std::size_t _pending_reads{0};
     bool _dispatch_scheduled{false};
   };
 }

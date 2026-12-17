@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -17,6 +18,10 @@
 
 #include "client.hpp"
 #include "entity/configuration_state.hpp"
+#include "protocol/configuration/get_request.hpp"
+#include "protocol/configuration/put_request.hpp"
+#include "protocol/frame_codec.hpp"
+#include "raft/configuration_machine.hpp"
 #include "raft/raft_node.hpp"
 #include "server.hpp"
 #include "storage/sqlite_storage.hpp"
@@ -164,6 +169,83 @@ namespace
     EXPECT_THROW(start_server({.max_buffer_bytes = 0}), std::invalid_argument);
     EXPECT_THROW(start_server({.idle_timeout = std::chrono::milliseconds{0}}), std::invalid_argument);
     EXPECT_FALSE(std::filesystem::exists(_db));
+  }
+
+  TEST_F(SingleServerTest, ConcurrentReadsDoNotForceAReconnectOrLoseTheSubscription)
+  {
+    start_server();
+    int connections{0};
+    int deliveries{0};
+    const auto client{Client::start(_io, _server->local_endpoint(), {.on_connected = [&] { ++connections; }})};
+    client->subscribe("app", "key", [&](const ConfigurationState&)
+    {
+      ++deliveries;
+      return true;
+    });
+    ASSERT_TRUE(run_until([&] { return deliveries == 1; }));
+    constexpr int count{32};
+    int completed{0};
+    for (int i{0}; i < count; ++i)
+    {
+      client->get("app", "key", [&](const error_code error, const ConfigurationState* state)
+      {
+        EXPECT_FALSE(error);
+        EXPECT_TRUE(state && !state->value());
+        ++completed;
+      });
+    }
+    ASSERT_TRUE(run_until([&] { return completed == count || connections > 1; }));
+    EXPECT_EQ(completed, count);
+    EXPECT_EQ(connections, 1);
+    EXPECT_EQ(deliveries, 1);
+    client->stop();
+  }
+
+  TEST_F(SingleServerTest, HeldRepliesPauseTheWorkerUntilReleasedOrStopped)
+  {
+    using namespace std::chrono_literals;
+    using cipple::raft::ConfigurationMachine;
+    using cipple::raft::Response;
+    const RaftOptions options{1, {{1, "127.0.0.1:0"}}, _directory / "log.db"};
+    const auto machine{std::make_shared<ConfigurationMachine>(_db, ConfigurationMachine::AppliedHandler{})};
+    cipple::raft::RaftNode node{options, machine};
+    const auto submit{[&](const auto& command)
+    {
+      const auto done{std::make_shared<std::promise<Response>>()};
+      auto reply{done->get_future()};
+      EXPECT_TRUE(node.submit(cipple::tcp::encode_body(command), [done](Response result)
+      {
+        done->set_value(std::move(result));
+      }));
+      return reply;
+    }};
+    const auto get{[&] { return submit(cipple::message::GetRequest{Uuid::generate(), "app", "key"}); }};
+    constexpr std::size_t size{13u << 20};
+    auto put{submit(cipple::message::PutRequest{Uuid::generate_v7(), "app", "key", std::string(size, 'x')})};
+    ASSERT_EQ(put.wait_for(4s), std::future_status::ready);
+    ASSERT_TRUE(put.get());
+
+    // Four replies leave less room than one maximum frame in the 64 MiB window.
+    std::vector<Response> held;
+    for (int i{0}; i < 4; ++i)
+    {
+      auto reply{get()};
+      ASSERT_EQ(reply.wait_for(4s), std::future_status::ready);
+      held.push_back(reply.get());
+      ASSERT_TRUE(held.back());
+      ASSERT_GT(held.back()->size(), size);
+    }
+    auto queued{get()};
+    EXPECT_EQ(queued.wait_for(150ms), std::future_status::timeout);
+    held.pop_back();
+    ASSERT_EQ(queued.wait_for(4s), std::future_status::ready);
+    held.push_back(queued.get());
+    ASSERT_TRUE(held.back());
+
+    auto cancelled{get()};
+    node.stop();
+    ASSERT_EQ(cancelled.wait_for(0s), std::future_status::ready);
+    EXPECT_FALSE(cancelled.get());
   }
 
   TEST_F(SingleServerTest, ReplacesAtCapacityAndRejectsOnlyTheNewWatch)

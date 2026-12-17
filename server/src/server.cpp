@@ -52,9 +52,6 @@ namespace cipple::server
     using message::MessageType;
 
     constexpr auto kDeadlineCheckInterval{std::chrono::milliseconds{250}};
-    // A GET reply can be as large as a frame. Limit results pending I/O after commit.
-    constexpr std::size_t kMaxPendingReads{4};
-
     // Raft threads only publish keys. The I/O thread owns the subscription index.
     struct PendingChanges
     {
@@ -74,7 +71,7 @@ namespace cipple::server
     }
 
     void send_result(tcp::Session& session, const Uuid& request_id,
-                     const std::optional<std::vector<std::uint8_t>>& result)
+                     const raft::Response& result)
     {
       if (!result)
       {
@@ -382,8 +379,7 @@ namespace cipple::server
   void Server::submit(tcp::Session& session, const message::Message& command)
   {
     const auto id{command.uuid()};
-    const bool reading{command.type() == MessageType::kGetRequest};
-    if (reading)
+    if (command.type() == MessageType::kGetRequest)
     {
       const auto& request{static_cast<const message::GetRequest&>(command)};
       if (!tcp::state_fits_frame(request.application_name().size(), request.key().size()))
@@ -392,21 +388,14 @@ namespace cipple::server
         return;
       }
     }
-    if (reading && _pending_reads >= kMaxPendingReads)
-    {
-      send(session, message::RetryResponse{id});
-      return;
-    }
 
-    const bool accepted{
-      _raft->submit(tcp::encode_body(command), [context{&_context}, weak{weak_from_this()}, recipient{session.weak_from_this()},
-                                  id, reading](auto result)
+    const bool accepted{_raft->submit(tcp::encode_body(command),
+      [context{&_context}, weak{weak_from_this()}, recipient{session.weak_from_this()}, id](raft::Response result)
       {
-        asio::post(*context, [weak, recipient, id, reading, result{std::move(result)}]
+        asio::post(*context, [weak, recipient, id, result{std::move(result)}]
         {
           if (const auto self{weak.lock()}; self && self->_listener.is_open())
           {
-            self->_pending_reads -= reading;
             if (const auto connection{recipient.lock()}; connection && connection->is_open())
             {
               try
@@ -421,13 +410,8 @@ namespace cipple::server
             }
           }
         });
-      })
-    };
-    if (accepted)
-    {
-      _pending_reads += reading;
-    }
-    else
+      })};
+    if (!accepted)
     {
       send(session, message::RetryResponse{id});
     }

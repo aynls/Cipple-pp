@@ -1,6 +1,7 @@
 #include "raft/raft_node.hpp"
 
 #include "binary/buffer_writer.hpp"
+#include "protocol/frame_codec.hpp"
 #include "raft/configuration_machine.hpp"
 #include "raft/raft_persistence.hpp"
 #include "raft/rpc_options.hpp"
@@ -37,6 +38,7 @@ namespace cipple::raft
   {
     constexpr std::size_t kMaxPendingCommands{1024};
     constexpr std::size_t kMaxPendingBytes{64u << 20};
+    constexpr std::size_t kMaxReplyBytes{64u << 20};
     constexpr std::int32_t kClientRequestTimeoutMs{3000};
     using Clock = std::chrono::steady_clock;
 
@@ -252,36 +254,21 @@ namespace cipple::raft
     bool submit(std::vector<std::uint8_t> command, Completion completion)
     {
       auto request{std::make_shared<Request>()};
-      request->charge_bytes = command.size();
       request->expires_at = Clock::now() + std::chrono::milliseconds{kClientRequestTimeoutMs};
       request->command = std::move(command);
       request->completion = std::move(completion);
-      request->state = _state;
 
       {
         const std::lock_guard lock{_state->mutex};
-        if (_state->stopping)
+        if (_state->stopping || _state->pending_commands >= kMaxPendingCommands
+            || request->command.size() > kMaxPendingBytes - _state->pending_bytes)
         {
           return false;
         }
-        if (_state->pending_commands >= kMaxPendingCommands
-              || request->charge_bytes > kMaxPendingBytes - _state->pending_bytes)
-        {
-          return false;
-        }
+        _state->queue.push_back(request);
+        request->state = _state;
         ++_state->pending_commands;
-        _state->pending_bytes += request->charge_bytes;
-        try
-        {
-          _state->queue.push_back(request);
-        }
-        catch (...)
-        {
-          --_state->pending_commands;
-          _state->pending_bytes -= request->charge_bytes;
-          throw;
-        }
-        request->charge_armed = true;
+        _state->pending_bytes += request->command.size();
       }
       _state->wakeup.notify_one();
       return true;
@@ -356,21 +343,24 @@ namespace cipple::raft
     {
       ~Request() noexcept
       {
-        if (!charge_armed)
+        if (!state)
         {
           return;
         }
-        const std::lock_guard lock{state->mutex};
-        --state->pending_commands;
-        state->pending_bytes -= charge_bytes;
+        {
+          const std::lock_guard lock{state->mutex};
+          --state->pending_commands;
+          state->pending_bytes -= command.size();
+          state->reply_bytes -= reply.size();
+        }
+        state->wakeup.notify_one();
       }
 
       std::vector<std::uint8_t> command;
+      std::vector<std::uint8_t> reply;
       Completion completion;
       std::shared_ptr<SharedState> state;
       Clock::time_point expires_at;
-      std::size_t charge_bytes{0};
-      bool charge_armed{false};
     };
 
     struct SharedState
@@ -380,6 +370,7 @@ namespace cipple::raft
       std::deque<std::shared_ptr<Request>> queue;
       std::size_t pending_commands{0};
       std::size_t pending_bytes{0};
+      std::size_t reply_bytes{0};
       bool stopping{false};
     };
 
@@ -388,47 +379,48 @@ namespace cipple::raft
       for (;;)
       {
         std::shared_ptr<Request> request;
+        bool stopping;
         {
           std::unique_lock lock{_state->mutex};
-          _state->wakeup.wait(lock, [this] { return _state->stopping || !_state->queue.empty(); });
+          _state->wakeup.wait(lock, [this]
+          {
+            // Only this worker produces replies. Keep room for its next
+            // maximum-size result without limiting the number of small GETs.
+            return _state->stopping || (!_state->queue.empty()
+              && _state->reply_bytes <= kMaxReplyBytes - tcp::kDefaultMaxFrameLength);
+          });
           if (_state->queue.empty())
           {
             return;
           }
+          stopping = _state->stopping;
           request = std::move(_state->queue.front());
           _state->queue.pop_front();
         }
-
-        bool stopping{false};
-        {
-          const std::lock_guard lock{_state->mutex};
-          stopping = _state->stopping;
-        }
         if (stopping || Clock::now() >= request->expires_at)
         {
-          complete(*request, std::nullopt);
+          complete(request);
           continue;
         }
-        process(*request);
+        process(request);
       }
     }
 
-    void process(Request& request) noexcept
+    void process(const std::shared_ptr<Request>& request) const noexcept
     {
       if (_standalone)
       {
         // Allow the first single-node election to finish without closing the
         // client connection and dropping subscriptions on that connection.
         std::unique_lock lock{_state->mutex};
-        _state->wakeup.wait_until(lock, request.expires_at, [this]
+        _state->wakeup.wait_until(lock, request->expires_at, [this]
         {
           return _state->stopping || _server->is_leader();
         });
       }
-      std::optional<std::vector<std::uint8_t>> response;
       if (!_server || !_server->is_leader())
       {
-        complete(request, std::nullopt);
+        complete(request);
         return;
       }
 
@@ -436,7 +428,7 @@ namespace cipple::raft
       {
         if (!_ready_for_append())
         {
-          complete(request, std::nullopt);
+          complete(request);
           return;
         }
         // Stamp after the leader check and queue wait. Every replica, including
@@ -445,11 +437,11 @@ namespace cipple::raft
         tcp::BufferWriter header;
         header.reserve(sizeof(std::int64_t));
         header.write_i64(std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
-        auto command_buffer{nuraft::buffer::alloc(header.size() + request.command.size())};
+        auto command_buffer{nuraft::buffer::alloc(header.size() + request->command.size())};
         command_buffer->put_raw(header.bytes().data(), header.size());
-        if (!request.command.empty())
+        if (!request->command.empty())
         {
-          command_buffer->put_raw(request.command.data(), request.command.size());
+          command_buffer->put_raw(request->command.data(), request->command.size());
         }
         command_buffer->pos(0);
         const std::vector<nuraft::ptr<nuraft::buffer>> logs{command_buffer};
@@ -457,13 +449,11 @@ namespace cipple::raft
         if (result && result->get_accepted() && result->get_result_code() == nuraft::cmd_result_code::OK)
         {
           auto output{result->get()};
-          std::vector<std::uint8_t> bytes;
-          if (output && output->size() != 0)
+          if (output && output->size() && output->size() <= tcp::kDefaultMaxFrameLength)
           {
             const auto* first{output->data_begin()};
-            bytes.assign(first, first + output->size());
+            request->reply.assign(first, first + output->size());
           }
-          response = std::move(bytes);
         }
       }
       catch (const std::exception& error)
@@ -473,18 +463,25 @@ namespace cipple::raft
       catch (...)
       {
       }
-      complete(request, std::move(response));
+      complete(request);
     }
 
-    void complete(Request& request, std::optional<std::vector<std::uint8_t>> response) noexcept
+    void complete(const std::shared_ptr<Request>& request) const noexcept
     {
-      if (!request.completion)
+      {
+        const std::lock_guard lock{_state->mutex};
+        _state->reply_bytes += request->reply.size();
+      }
+      auto callback{std::move(request->completion)};
+      if (!callback)
       {
         return;
       }
       try
       {
-        request.completion(std::move(response));
+        // The alias transfers the request's accounting lifetime through
+        // asio::post, even when shutdown cancels the queued callback.
+        callback(Response{request, request->reply.empty() ? nullptr : &request->reply});
       }
       catch (const std::exception& error)
       {
