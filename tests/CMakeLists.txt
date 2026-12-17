@@ -9,6 +9,7 @@ add_executable(cipple_tests
         common/tcp_transport_test.cpp
         common/uuid_test.cpp
         common/wrong_shard_response_test.cpp
+        server/configuration_machine_test.cpp
         server/raft_persistence_test.cpp
         server/snapshot_exporter_test.cpp
         server/sqlite_storage_test.cpp
