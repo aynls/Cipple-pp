@@ -13,6 +13,15 @@ namespace cipple::sqlite
   {
     constexpr int kBusyTimeoutMs{5000};
     constexpr int kWalPressureBytes{64 << 20};
+
+    int try_reset(sqlite3* db) noexcept
+    {
+      // An active reader must not stall NuRaft with the ordinary busy timeout.
+      sqlite3_busy_timeout(db, 0);
+      const auto result{sqlite3_wal_checkpoint_v2(db, "main", SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr)};
+      sqlite3_busy_timeout(db, kBusyTimeoutMs);
+      return result;
+    }
   }
 
   [[noreturn]] void throw_sqlite(sqlite3* db, const int error, const char* operation)
@@ -95,13 +104,15 @@ namespace cipple::sqlite
     // Installing a hook replaces SQLite's automatic checkpoint. Preserve its
     // passive behavior and never report an already committed write as failed.
     auto& wal{*static_cast<Wal*>(context)};
-    if (pages >= 1000 && !wal._blocked.load())
-    {
-      sqlite3_wal_checkpoint_v2(db, name, SQLITE_CHECKPOINT_PASSIVE, nullptr, nullptr);
-    }
     if (pages >= wal._max_pages)
     {
-      wal._blocked.store(true);
+      // A large prefix deletion can cross the threshold in a single commit.
+      // Only throttle if SQLite actually fails to reset the WAL.
+      wal._blocked.store(try_reset(db) != SQLITE_OK);
+    }
+    else if (pages >= 1000)
+    {
+      sqlite3_wal_checkpoint_v2(db, name, SQLITE_CHECKPOINT_PASSIVE, nullptr, nullptr);
     }
     return SQLITE_OK;
   }
@@ -127,11 +138,7 @@ namespace cipple::sqlite
       return false;
     }
 
-    // Do not wait on a reader in a Raft callback. A successful TRUNCATE
-    // proves that no reader still depends on the old WAL generation.
-    sqlite3_busy_timeout(db, 0);
-    const auto result{sqlite3_wal_checkpoint_v2(db, "main", SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr)};
-    sqlite3_busy_timeout(db, kBusyTimeoutMs);
+    const auto result{try_reset(db)};
     if (result != SQLITE_OK)
     {
       if (_retry_at == std::chrono::steady_clock::time_point{})
