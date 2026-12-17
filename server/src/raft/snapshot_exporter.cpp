@@ -82,11 +82,12 @@ namespace cipple::raft
     return {};
   }
 
-  bool SnapshotExporter::can_checkpoint(const std::uint64_t applied_index) const noexcept
+  bool SnapshotExporter::can_checkpoint(const std::uint64_t applied_index, const bool byte_limit_reached) const noexcept
   {
     const std::lock_guard lock{_mutex};
     // Keep the advertised index stable until NuRaft can open object zero.
-    return !_requested && !_ready && applied_index >= _resume_compaction_at;
+    // A short catch-up tail must not retain hundreds of large values.
+    return !_requested && !_ready && (byte_limit_reached || applied_index >= _resume_compaction_at);
   }
 
   void SnapshotExporter::pin_if_requested(const std::int64_t index) noexcept

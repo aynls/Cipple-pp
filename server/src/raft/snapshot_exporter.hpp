@@ -35,7 +35,7 @@ namespace cipple::raft
     // Called by NuRaft with the peer lock held. A miss requests background
     // work and lets NuRaft retry with the most recent checkpoint.
     std::shared_ptr<const Image> acquire(std::uint64_t index);
-    bool can_checkpoint(std::uint64_t applied_index) const noexcept;
+    bool can_checkpoint(std::uint64_t applied_index, bool byte_limit_reached = false) const noexcept;
 
     // Called while applying is serialized, either on a matching checkpoint
     // or just after a fresh checkpoint has been committed.

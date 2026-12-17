@@ -206,6 +206,10 @@ def follower_pressure(cluster: Cluster) -> None:
             assert not cluster.committed_index(follower, last)
             assert wal.stat().st_size < 85 << 20
             assert cluster.leader() == leader, "large writes caused an unnecessary election"
+            for node in (n for n in cluster.nodes if n != follower):
+                log = Path(str(cluster.db(node)) + ".raft")
+                retained = rows(log, "SELECT COALESCE(sum(length(payload)),0) FROM raft_log")[0][0]
+                assert retained < 48 << 20, f"uncompacted log on node {node + 1}: {retained}"
         eventually(lambda: cluster.committed_index(follower, last) == result.revision,
                    "follower did not catch up after the reader closed", timeout=25)
         assert rows(db, "SELECT length(value), hex(substr(value, -1)) FROM configuration") == [(6 << 20, "0E")]

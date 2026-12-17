@@ -76,10 +76,12 @@ namespace
 
     ASSERT_FALSE(sender.acquire(9));
     EXPECT_FALSE(sender.can_checkpoint(10));
+    EXPECT_FALSE(sender.can_checkpoint(10, true));
     auto first{acquire(sender, 10)};
     ASSERT_TRUE(first);
     EXPECT_FALSE(sender.can_checkpoint(26));
     EXPECT_FALSE(sender.can_checkpoint(109));
+    EXPECT_TRUE(sender.can_checkpoint(26, true));
     EXPECT_TRUE(sender.can_checkpoint(110));
     EXPECT_EQ(first->index, 10);
     EXPECT_EQ(writer.raft_applied_index(), 11);

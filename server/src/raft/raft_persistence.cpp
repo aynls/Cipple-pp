@@ -945,6 +945,23 @@ namespace cipple::raft
     return true;
   }
 
+  std::uint64_t RaftLogStore::payload_bytes_after(const nuraft::ulong checkpoint, const nuraft::ulong applied) const
+  {
+    // Rebuild the byte counter once at restart. A retained boundary entry
+    // belongs to the previous checkpoint, and the suffix may not be committed.
+    const std::lock_guard lock{_database->mutex};
+    const Statement query{_database->db(), R"sql(
+      SELECT COALESCE(SUM(length(payload)), 0) FROM raft_log WHERE idx > ?1 AND idx <= ?2
+    )sql"};
+    query.bind(1, checked_i64(checkpoint, "checkpoint index"));
+    query.bind(2, checked_i64(applied, "applied index"));
+    if (!query.next())
+    {
+      throw std::runtime_error{"Cannot measure applied Raft log bytes"};
+    }
+    return checked_ulong(query.integer(0), "applied log bytes");
+  }
+
   bool RaftLogStore::ready_for_append() const
   {
     return _database->wal.ready(_database->db(), _database->mutex);

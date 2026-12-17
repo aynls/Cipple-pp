@@ -165,6 +165,23 @@ namespace
     std::vector<nuraft::ptr<nuraft::buffer>> _objects;
   };
 
+  TEST_F(ConfigurationMachineTest, CheckpointsOnEitherAppliedByteVolumeOrIndexDistance)
+  {
+    ConfigurationMachine machine{_directory / "app.db", {}};
+    put(machine, 1, "base");
+    machine.configure_checkpoints(3, (32u << 20) - 1);
+    EXPECT_FALSE(machine.chk_create_snapshot());
+    put(machine, 2, "new");
+    EXPECT_TRUE(machine.chk_create_snapshot());
+    checkpoint(machine);
+    EXPECT_FALSE(machine.chk_create_snapshot());
+    put(machine, 3, "a");
+    put(machine, 4, "b");
+    EXPECT_FALSE(machine.chk_create_snapshot());
+    put(machine, 5, "c");
+    EXPECT_TRUE(machine.chk_create_snapshot());
+  }
+
   TEST_F(ConfigurationMachineTest, SendsOneExactPrefixWhileTheLeaderAdvances)
   {
     ASSERT_NO_FATAL_FAILURE(export_image());

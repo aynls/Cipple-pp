@@ -38,6 +38,7 @@ namespace cipple::raft
   {
     // Allow more time than NuRaft's 2.5 s default sender context timeout.
     constexpr auto kReceiveIdleTimeout{std::chrono::seconds{5}};
+    constexpr std::uint64_t kCheckpointBytes{32u << 20};
     constexpr std::size_t kSnapshotChunkSize{256u << 10};
     constexpr std::size_t kMaximumSnapshotMetadata{1u << 20};
     constexpr std::array<std::uint8_t, 8> kSnapshotMagic{'C', 'I', 'P', 'P', 'S', 'N', 'P', '1'};
@@ -337,6 +338,17 @@ namespace cipple::raft
     return *_reader;
   }
 
+  void ConfigurationMachine::configure_checkpoints(const std::int32_t distance, const std::uint64_t applied_bytes)
+  {
+    if (distance <= 0)
+    {
+      throw std::invalid_argument{"Raft checkpoint distance must be positive"};
+    }
+    const std::lock_guard lock{_apply_mutex};
+    _checkpoint_distance = static_cast<std::uint64_t>(distance);
+    _bytes_since_checkpoint = applied_bytes;
+  }
+
   bool ConfigurationMachine::ready_for_append() const
   {
     return !_failed.load() && _writer->ready_for_append();
@@ -422,6 +434,7 @@ namespace cipple::raft
         throw std::invalid_argument{"unsupported Raft application command"};
       }
 
+      _bytes_since_checkpoint += data.size();
       _last_commit_index.store(log_idx);
       if (changed)
       {
@@ -597,6 +610,7 @@ namespace cipple::raft
       }
       install_received_snapshot(*incoming);
       remove_pending_files(_database);
+      _bytes_since_checkpoint = 0;
       _last_commit_index.store(s.get_last_log_idx());
       notify_applied(std::nullopt);
       return true;
@@ -720,6 +734,7 @@ namespace cipple::raft
         // The durable state machine already contains this prefix. The metadata
         // alone authorizes prefix compaction, even if no peer needs a copy.
         _writer->record_raft_checkpoint(info);
+        _bytes_since_checkpoint = 0;
         {
           const std::lock_guard snapshot_lock{_snapshot_mutex};
           _checkpoint = std::move(checkpoint);
@@ -738,7 +753,13 @@ namespace cipple::raft
 
   bool ConfigurationMachine::chk_create_snapshot()
   {
-    return !_failed.load() && _exporter->can_checkpoint(_last_commit_index.load());
+    const std::lock_guard lock{_apply_mutex};
+    const auto applied{_last_commit_index.load()};
+    const auto checkpoint{last_snapshot()};
+    const auto prefix{checkpoint ? checkpoint->get_last_log_idx() : 0};
+    const bool large{_bytes_since_checkpoint >= kCheckpointBytes};
+    return !_failed.load() && applied > prefix && (large || applied - prefix >= _checkpoint_distance)
+      && _exporter->can_checkpoint(applied, large);
   }
 
   bool ConfigurationMachine::allow_leadership_transfer()

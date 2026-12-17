@@ -64,6 +64,11 @@ namespace
     EXPECT_EQ(store->log_entries_ext(1, 4, 1)->size(), 1);
     EXPECT_TRUE(store->log_entries_ext(1, 4, -1)->empty());
     EXPECT_EQ(store->log_entries(1, 4)->size(), 3);
+    const auto log{std::static_pointer_cast<cipple::raft::RaftLogStore>(store)};
+    EXPECT_EQ(log->payload_bytes_after(0, 2), 10 << 20);
+    EXPECT_EQ(log->payload_bytes_after(1, 2), 5 << 20);
+    EXPECT_EQ(log->payload_bytes_after(2, 3), 1);
+    EXPECT_EQ(log->payload_bytes_after(3, 3), 0);
   }
 
   TEST_F(RaftPersistenceTest, InstalledSnapshotDiscardsConflictingSuffixAndKeepsTermAfterReopen)

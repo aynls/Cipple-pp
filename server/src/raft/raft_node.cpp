@@ -128,6 +128,10 @@ namespace cipple::raft
         _state_manager = std::make_shared<RaftStateManager>(options);
         const auto log_store{std::static_pointer_cast<RaftLogStore>(_state_manager->load_log_store())};
         reconcile_checkpoint(*state_machine, *log_store);
+        const auto checkpoint{state_machine->last_snapshot()};
+        const auto prefix{checkpoint ? checkpoint->get_last_log_idx() : 0};
+        state_machine->configure_checkpoints(options.snapshot_distance,
+          log_store->payload_bytes_after(prefix, state_machine->last_commit_index()));
         _ready_for_append = [state_machine, log_store]
         {
           return state_machine->ready_for_append() && log_store->ready_for_append();
@@ -155,7 +159,9 @@ namespace cipple::raft
           params.election_timeout_lower_bound_ = 1000;
           params.election_timeout_upper_bound_ = 1800;
         }
-        params.snapshot_distance_ = options.snapshot_distance;
+        // Ask the state machine after every commit. It checks both distance
+        // and payload bytes, including the applied prefix recovered at startup.
+        params.snapshot_distance_ = 1;
         params.reserved_log_items_ = 1;
         params.client_req_timeout_ = kClientRequestTimeoutMs;
         params.auto_forwarding_ = false;

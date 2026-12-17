@@ -49,6 +49,7 @@ namespace cipple::raft
     nuraft::ulong last_durable_index() override;
 
     bool ready_for_append() const;
+    std::uint64_t payload_bytes_after(nuraft::ulong checkpoint, nuraft::ulong applied) const;
 
     // The next compaction at this index installs an authoritative snapshot.
     void expect_snapshot(nuraft::ulong index, nuraft::ulong term);
