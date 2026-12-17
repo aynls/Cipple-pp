@@ -74,11 +74,6 @@ namespace cipple::storage
       statement.bind_bytes(2, key);
     }
 
-    bool is_empty_database(sqlite3* db)
-    {
-      return !Statement{db, "SELECT 1 FROM sqlite_master LIMIT 1"}.next();
-    }
-
     void check_schema(sqlite3* db, const ConfigurationLimits limits)
     {
       execute_sql(db, R"sql(
@@ -424,7 +419,7 @@ namespace cipple::storage
     _limits.validate();
     _db = sqlite::open(path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, "open database");
     auto* db{_db.get()};
-    const bool initialize{is_empty_database(db)};
+    const bool initialize{sqlite::is_empty_database(db)};
     if (!initialize)
     {
       check_schema(db, _limits);
@@ -434,7 +429,7 @@ namespace cipple::storage
     {
       const Transaction transaction{db};
       // A concurrent opener may already have initialized this file.
-      if (is_empty_database(db))
+      if (sqlite::is_empty_database(db))
       {
         execute_sql(db, kSchema, "initialize storage schema");
         insert_initial_raft_state(db, _limits);

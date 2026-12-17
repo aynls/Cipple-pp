@@ -155,6 +155,17 @@ def _cli_unicode(server_bin: Path, client_bin: Path, env: dict[str, str], work: 
 def _database_pair(server_bin: Path, env: dict[str, str], work: Path) -> dict:
     commands, observations = [], []
     try:
+        foreign = work / "foreign.db.raft"
+        with closing(sqlite3.connect(foreign)) as db:
+            db.executescript("PRAGMA auto_vacuum=FULL; CREATE TABLE unrelated(id INTEGER);")
+        code, out, error, command = _cli(server_bin, ["0", "foreign.db"], env, work, timeout=3)
+        commands.append(command)
+        assert code == 1 and error and "Listening on" not in out, (code, out, error)
+        assert not (work / "foreign.db").exists()
+        with closing(sqlite3.connect(foreign)) as db:
+            assert db.execute("SELECT name FROM sqlite_schema").fetchall() == [("unrelated",)]
+        observations.append("同名的其他 SQLite 数据库保持原样，未创建应用库。")
+
         first, second, mixed = (work / name for name in ("first.db", "second.db", "mixed.db"))
         revisions = []
         for db in (first, second):

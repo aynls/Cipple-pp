@@ -24,6 +24,8 @@ namespace cipple::sqlite
   void check(sqlite3* db, int result, const char* operation);
   void execute_sql(sqlite3* db, const char* sql, const char* operation);
 
+  bool is_empty_database(sqlite3* db);
+
   struct Close
   {
     void operator()(sqlite3* db) const noexcept;

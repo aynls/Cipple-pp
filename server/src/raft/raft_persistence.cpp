@@ -31,18 +31,18 @@ namespace cipple::raft
   {
     constexpr char kSchema[]{
       R"sql(
-      CREATE TABLE IF NOT EXISTS raft_meta (
+      CREATE TABLE raft_meta (
         key TEXT PRIMARY KEY,
         value BLOB NOT NULL
       ) WITHOUT ROWID;
 
-      CREATE TABLE IF NOT EXISTS raft_member (
+      CREATE TABLE raft_member (
         ordinal INTEGER PRIMARY KEY,
         node_id INTEGER NOT NULL UNIQUE,
         endpoint TEXT NOT NULL
       );
 
-      CREATE TABLE IF NOT EXISTS raft_log (
+      CREATE TABLE raft_log (
         idx INTEGER PRIMARY KEY,
         term INTEGER NOT NULL,
         value_type INTEGER NOT NULL,
@@ -326,6 +326,29 @@ namespace cipple::raft
       }
     }
 
+    std::optional<std::int64_t> inspect_identity(sqlite3* db, const RaftOptions& options)
+    {
+      if (sqlite::is_empty_database(db))
+      {
+        return std::nullopt;
+      }
+      if (read_meta_integer(db, kFormatVersionKey) != kFormatVersion)
+      {
+        throw std::runtime_error{"Missing or unsupported Raft SQLite format version"};
+      }
+      validate_persisted_shard_binding(db, options.shard_binding);
+      if (read_meta_integer(db, kNodeIdKey) != options.node_id)
+      {
+        throw std::runtime_error{"Raft database was initialized with a different node id"};
+      }
+      const auto id{read_meta_integer(db, kDatabaseIdKey)};
+      if (!id)
+      {
+        throw std::runtime_error{"Raft database has no application database identity"};
+      }
+      return id;
+    }
+
     void write_shard_binding(sqlite3* db, const ShardBinding& binding)
     {
       put_meta_integer(db, kShardIdMetaKey, binding.shard_id);
@@ -567,18 +590,7 @@ namespace cipple::raft
     }
 
     const auto db{sqlite::open(options.database, SQLITE_OPEN_READONLY, "open Raft database for startup inspection")};
-    const Statement schema{db.get(), "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='raft_meta'"};
-    if (!schema.next() || !read_meta_integer(db.get(), kFormatVersionKey))
-    {
-      return std::nullopt;
-    }
-    validate_persisted_shard_binding(db.get(), options.shard_binding);
-    const auto id{read_meta_integer(db.get(), kDatabaseIdKey)};
-    if (!id)
-    {
-      throw std::runtime_error{"Raft database has no application database identity"};
-    }
-    return id;
+    return inspect_identity(db.get(), options);
   }
 
   class RaftDatabase
@@ -597,7 +609,6 @@ namespace cipple::raft
       }
       _db = sqlite::open(path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, "open Raft database");
       wal.configure(_db.get());
-      execute_sql(_db.get(), kSchema, "initialize Raft schema");
     }
 
     ~RaftDatabase() noexcept = default;
@@ -1012,9 +1023,12 @@ namespace cipple::raft
       const std::lock_guard lock{_database->mutex};
       auto* db{_database->db()};
       const Transaction transaction{db};
-      const auto version{read_meta_integer(db, kFormatVersionKey)};
-      if (!version)
+      const auto identity{inspect_identity(db, options)};
+      if (!identity)
       {
+        // Create the schema and its identity together. A partial or foreign
+        // schema must never be mistaken for a fresh node after a restart.
+        execute_sql(db, kSchema, "initialize Raft schema");
         put_meta_integer(db, kFormatVersionKey, kFormatVersion);
         put_meta_integer(db, kDatabaseIdKey, database_id);
         put_meta_integer(db, kNodeIdKey, _node_id);
@@ -1035,18 +1049,9 @@ namespace cipple::raft
       }
       else
       {
-        if (*version != kFormatVersion)
-        {
-          throw std::runtime_error{"Unsupported Raft SQLite format version " + std::to_string(*version)};
-        }
-        validate_persisted_shard_binding(db, options.shard_binding);
-        if (read_meta_integer(db, kDatabaseIdKey) != database_id)
+        if (*identity != database_id)
         {
           throw std::runtime_error{"Application and Raft databases do not belong to the same replica"};
-        }
-        if (read_meta_integer(db, kNodeIdKey) != _node_id)
-        {
-          throw std::runtime_error{"Raft database was initialized with a different node id"};
         }
         const auto start{read_start_index(db)};
         if (next_slot_unlocked(db, start) > 1 && !read_meta_blob(db, kServerStateKey))

@@ -43,6 +43,11 @@ namespace cipple::sqlite
     check(db, sqlite3_exec(db, sql, nullptr, nullptr, nullptr), operation);
   }
 
+  bool is_empty_database(sqlite3* db)
+  {
+    return !Statement{db, "SELECT 1 FROM sqlite_schema LIMIT 1"}.next();
+  }
+
   void Close::operator()(sqlite3* db) const noexcept
   {
     sqlite3_close(db);

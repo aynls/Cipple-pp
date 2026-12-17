@@ -67,6 +67,31 @@ namespace
     EXPECT_NO_THROW((RaftStateManager{_options, kDatabaseId}));
   }
 
+  TEST_F(RaftPersistenceTest, RejectsUnrelatedFilesAndDoesNotRecreateMissingIdentityOrLogTables)
+  {
+    using cipple::raft::bound_database_id;
+    using cipple::sqlite::execute_sql;
+    const auto db{cipple::sqlite::open(_options.database, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, "test")};
+    execute_sql(db.get(), "PRAGMA auto_vacuum=FULL; CREATE TABLE unrelated(id INTEGER)", "create unrelated table");
+    EXPECT_THROW(bound_database_id(_options), std::runtime_error);
+    EXPECT_THROW((RaftStateManager{_options, kDatabaseId}), std::runtime_error);
+    execute_sql(db.get(), "DROP TABLE unrelated", "return to an empty database");
+    EXPECT_TRUE(cipple::sqlite::is_empty_database(db.get()));
+    {
+      RaftStateManager state{_options, kDatabaseId};
+    }
+    EXPECT_EQ(bound_database_id(_options), kDatabaseId);
+    execute_sql(db.get(), "DROP TABLE raft_log", "simulate lost log table");
+    EXPECT_THROW((RaftStateManager{_options, kDatabaseId}), std::runtime_error);
+    EXPECT_FALSE(cipple::sqlite::Statement(db.get(), "SELECT 1 FROM sqlite_schema WHERE name='raft_log'").next());
+    execute_sql(db.get(), "DELETE FROM raft_meta WHERE key='format_version'", "lose version");
+    EXPECT_THROW(bound_database_id(_options), std::runtime_error);
+    EXPECT_THROW((RaftStateManager{_options, 9}), std::runtime_error);
+    const cipple::sqlite::Statement identity{db.get(), "SELECT value FROM raft_meta WHERE key='database_id'"};
+    ASSERT_TRUE(identity.next());
+    EXPECT_EQ(identity.integer(0), kDatabaseId);
+  }
+
   TEST_F(RaftPersistenceTest, ReplicationBoundsLargeBatchesWithoutTruncatingExplicitRangeReads)
   {
     RaftStateManager state{_options, kDatabaseId};
