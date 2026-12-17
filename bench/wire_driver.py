@@ -15,6 +15,8 @@ import threading
 import time
 import uuid
 
+HEARTBEAT_INTERVAL = 5.0
+T_HEARTBEAT_REQ, T_HEARTBEAT_RESP = 0, 1
 T_PUT_REQ, T_PUT_RESP = 8, 9
 T_SUB_REQ, T_SUB_RESP = 10, 11
 T_DISPATCH_REQ, T_DISPATCH_RESP = 16, 17
@@ -42,6 +44,13 @@ def dec_bytes(buf: bytes, pos: int):
 
 def send_frame(sock: socket.socket, body: bytes):
     sock.sendall(struct.pack(">i", len(body)) + body)
+
+
+def heartbeat_if_idle(sock: socket.socket, last_sent: float) -> float:
+    if time.monotonic() - last_sent >= HEARTBEAT_INTERVAL:
+        send_frame(sock, bytes([T_HEARTBEAT_REQ]) + uuid.uuid4().bytes)
+        return time.monotonic()
+    return last_sent
 
 
 def recv_exact(sock: socket.socket, n: int):
@@ -151,6 +160,7 @@ def main():
             sk.settimeout(a.timeout)
             rid = uuid.uuid4().bytes
             send_frame(sk, sub_encode(rid, a.app, a.key))
+            last_sent = time.monotonic()
             body = recv_frame(sk)
             if not (body[0] == T_SUB_RESP and body[1:17] == rid and body[17] == 1):
                 with lock:
@@ -160,13 +170,18 @@ def main():
                 # Only poll between frames. A timeout partway through a state would
                 # otherwise discard a partial prefix or value and desynchronize TCP.
                 if not select.select([sk], [], [], 0.2)[0]:
+                    last_sent = heartbeat_if_idle(sk, last_sent)
                     continue
-                reply_uuid, ent, modified = parse_dispatch(recv_frame(sk))
+                body = recv_frame(sk)
+                if body[0] == T_HEARTBEAT_RESP:
+                    continue
+                reply_uuid, ent, modified = parse_dispatch(body)
                 t_recv = int(time.time() * 1000)
                 t_recv_ns = time.perf_counter_ns()
                 if ent["app"] != a.app.encode() or ent["key"] != a.key.encode():
                     raise ValueError("unexpected topic")
                 send_frame(sk, dispatch_resp_encode(reply_uuid))
+                last_sent = time.monotonic()
                 with lock:
                     if idx not in ready:
                         # A new subscription always sends its current state, including absence.
@@ -207,11 +222,21 @@ def main():
     request_ids = []
     publisher = socket.create_connection(pub_home, timeout=a.timeout)
     publisher.settimeout(None)
+    publisher_sent = time.monotonic()
+
+    def wait_until(due: float):
+        nonlocal publisher_sent
+        while (remaining := due - time.monotonic()) > 0:
+            time.sleep(min(HEARTBEAT_INTERVAL, remaining))
+            if time.monotonic() < due:
+                publisher_sent = heartbeat_if_idle(publisher, publisher_sent)
 
     def read_put_replies():
         try:
             while not stop.is_set():
                 response = recv_frame(publisher)
+                if response[0] == T_HEARTBEAT_RESP:
+                    continue
                 with lock:
                     if len(response) != 26 or response[0] != T_PUT_RESP:
                         errors.append("invalid PUT response")
@@ -227,6 +252,7 @@ def main():
                     errors.append(f"publisher: {error}")
 
     def publish(sequence, request_id, measured=False):
+        nonlocal publisher_sent
         # Use the same binary request tag and exact payload length as the C++ driver.
         value = request_id + b"x" * (a.value_bytes - len(request_id))
         frame = put_encode(request_id, a.app, a.key, value)
@@ -236,6 +262,7 @@ def main():
             t_pub[sequence] = int(time.time() * 1000)
             t_pub_ns[sequence] = time.perf_counter_ns()
         send_frame(publisher, frame)
+        publisher_sent = time.monotonic()
 
     reply_reader = threading.Thread(target=read_put_replies, daemon=True)
     reply_reader.start()
@@ -247,7 +274,7 @@ def main():
             warmup_ids.append(rid)
             publish(seq, rid)
             if a.gap_ms > 0:
-                time.sleep(a.gap_ms / 1000.0)
+                wait_until(time.monotonic() + a.gap_ms / 1000.0)
             # best-effort drain for warmup
             end = time.monotonic() + min(a.deadline_ms / 1000, 5.0)
             while time.monotonic() < end:
@@ -260,9 +287,7 @@ def main():
         wall_start = int(time.time() * 1000)
         schedule = time.monotonic()
         for seq in range(a.ops):
-            remaining = schedule + seq * a.gap_ms / 1000 - time.monotonic()
-            if remaining > 0:
-                time.sleep(remaining)
+            wait_until(schedule + seq * a.gap_ms / 1000)
             rid = write_id()
             request_ids.append(rid)
             publish(seq, rid, measured=True)
@@ -277,6 +302,7 @@ def main():
             if ok:
                 drained = True
                 break
+            publisher_sent = heartbeat_if_idle(publisher, publisher_sent)
             time.sleep(0.01)
         wall_end = int(time.time() * 1000)
         if not drained:

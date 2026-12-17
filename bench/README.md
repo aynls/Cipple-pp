@@ -16,6 +16,8 @@ $bench = './build/windows-release/bench/cipple_bench.exe'
 
 两个驱动都要求发布者连接当前 Leader。C++ 的 `--server` 同时接收所有订阅。Python 的 `--servers` 接受逗号分隔的端点，第一项用于发布，订阅者按下标轮流分配到各副本。以下示例假设本机 7001 是 Leader。
 
+每个订阅者占用一条应用连接，发布者还要占用 Leader 的一条连接。并发数应留在[副本限额](../doc/delivery.md#连接和订阅限额)内。两个驱动在长时间没有业务流量时发送心跳，心跳响应不计入写入或推送统计。使用较长的 `--gap-ms` 时，C++ 驱动的 `--deadline-ms` 还需覆盖整个发布过程。
+
 ```powershell
 & $bench drive --server 127.0.0.1:7001 --app bench --key state --subs 8 --ops 30
 py -3 -B bench/wire_driver.py --servers 127.0.0.1:7001 --app bench --key state --subs 8 --ops 30 --out out/wire.json

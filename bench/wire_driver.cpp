@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "entity/configuration_state.hpp"
+#include "protocol/heartbeat/heartbeat_request.hpp"
 #include "protocol/subscription/dispatch_request.hpp"
 #include "protocol/subscription/dispatch_response.hpp"
 #include "protocol/message.hpp"
@@ -30,6 +31,7 @@ namespace
   using Clock = std::chrono::steady_clock;
   using cipple::Uuid;
   using cipple::tcp::Session;
+  constexpr auto kHeartbeatInterval{std::chrono::seconds{5}};
 
   double pct(std::vector<double>& sorted, double q)
   {
@@ -48,6 +50,7 @@ namespace
     asio::io_context io;
     asio::steady_timer pace{io};
     asio::steady_timer deadline{io};
+    asio::steady_timer heartbeat{io};
     std::string app{"bench"}, key{"k"};
     std::size_t subs{1}, ops{20}, warmup{5}, value_bytes{256};
     std::chrono::milliseconds gap{50}, deadline_ms{15000};
@@ -86,9 +89,36 @@ namespace
       });
     }
 
+    void schedule_heartbeats()
+    {
+      heartbeat.expires_after(kHeartbeatInterval);
+      heartbeat.async_wait([this](const boost::system::error_code error)
+      {
+        if (error || finished)
+        {
+          return;
+        }
+        const auto ping{[this, now{Clock::now()}](const std::shared_ptr<Session>& session)
+        {
+          if (session && session->is_open() && now - session->last_enqueued() >= kHeartbeatInterval
+              && session->async_send(cipple::message::HeartbeatRequest{Uuid::generate()}))
+          {
+            ++errors;
+          }
+        }};
+        ping(pub_session);
+        for (const auto& session : sub_sessions)
+        {
+          ping(session);
+        }
+        schedule_heartbeats();
+      });
+    }
+
     void connect_all(const asio::ip::tcp::endpoint& endpoint)
     {
       arm_deadline();
+      schedule_heartbeats();
       for (std::size_t i{0}; i < subs; ++i)
       {
         connect(endpoint, [this](std::shared_ptr<Session> s)
@@ -288,6 +318,7 @@ namespace
                   drain, wall, responses, errors);
       pace.cancel();
       deadline.cancel();
+      heartbeat.cancel();
       if (pub_session)
       {
         pub_session->close();
