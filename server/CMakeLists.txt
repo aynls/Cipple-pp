@@ -8,6 +8,7 @@ add_library(cipple_server_lib STATIC
         src/raft/sha256.cpp
         src/raft/snapshot_exporter.cpp
         src/storage/configuration_limits.cpp
+        src/storage/sqlite.cpp
         src/storage/sqlite_storage.cpp
         src/subscription/subscriptions.cpp
 )

@@ -12,9 +12,8 @@
 #include "entity/configuration_state.hpp"
 #include "entity/configuration_write.hpp"
 #include "storage/configuration_limits.hpp"
+#include "storage/sqlite.hpp"
 #include "uuid.hpp"
-
-struct sqlite3;
 
 namespace cipple::storage
 {
@@ -79,13 +78,8 @@ namespace cipple::storage
     class ReadSnapshot;
 
   private:
-    struct CloseDatabase
-    {
-      void operator()(sqlite3* db) const noexcept;
-    };
-
     const ConfigurationLimits _limits;
-    std::unique_ptr<sqlite3, CloseDatabase> _db;
+    sqlite::Database _db;
     mutable std::mutex _mutex;
   };
 
@@ -96,6 +90,6 @@ namespace cipple::storage
     void backup_to(const std::filesystem::path& destination) const;
 
   private:
-    std::unique_ptr<sqlite3, CloseDatabase> _db;
+    sqlite::Database _db;
   };
 }

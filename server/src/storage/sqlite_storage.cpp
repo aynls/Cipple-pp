@@ -60,140 +60,11 @@ namespace cipple::storage
     )sql"
     };
 
-    [[noreturn]] void throw_sqlite(sqlite3* db, const int error, const char* operation)
-    {
-      const auto* detail{db ? sqlite3_errmsg(db) : sqlite3_errstr(error)};
-      throw std::runtime_error{std::string{"SQLite "} + operation + " (" + std::to_string(error) + "): " + detail};
-    }
-
-    void check(sqlite3* db, const int result, const char* operation)
-    {
-      if (result != SQLITE_OK)
-      {
-        throw_sqlite(db, result, operation);
-      }
-    }
-
-    void execute_sql(sqlite3* db, const char* sql, const char* operation)
-    {
-      check(db, sqlite3_exec(db, sql, nullptr, nullptr, nullptr), operation);
-    }
-
-    class Statement
-    {
-    public:
-      Statement(sqlite3* db, const char* sql)
-      {
-        check(db, sqlite3_prepare_v2(db, sql, -1, &_stmt, nullptr), "prepare statement");
-      }
-
-      ~Statement() noexcept
-      {
-        sqlite3_finalize(_stmt);
-      }
-
-      Statement(const Statement&) = delete;
-      Statement& operator=(const Statement&) = delete;
-
-      void bind(const int index, const std::int64_t value) const
-      {
-        check(db(), sqlite3_bind_int64(_stmt, index, value), "bind integer");
-      }
-
-      void bind(const int index, const Uuid& uuid) const
-      {
-        const auto& bytes{uuid.bytes()};
-        bind_bytes(index, {reinterpret_cast<const char*>(bytes.data()), bytes.size()});
-      }
-
-      void bind_bytes(const int index, const std::string_view value) const
-      {
-        const auto* data{value.empty() ? "" : value.data()};
-        check(db(), sqlite3_bind_blob64(_stmt, index, data, value.size(), SQLITE_TRANSIENT), "bind bytes");
-      }
-
-      bool next() const
-      {
-        const auto result{sqlite3_step(_stmt)};
-        if (result == SQLITE_ROW)
-        {
-          return true;
-        }
-        if (result != SQLITE_DONE)
-        {
-          throw_sqlite(db(), result, "step statement");
-        }
-        return false;
-      }
-
-      void execute() const
-      {
-        if (next())
-        {
-          throw std::runtime_error{"SQLite write unexpectedly returned a row"};
-        }
-      }
-
-      bool is_null(const int column) const noexcept
-      {
-        return sqlite3_column_type(_stmt, column) == SQLITE_NULL;
-      }
-
-      std::int64_t integer(const int column) const noexcept
-      {
-        return sqlite3_column_int64(_stmt, column);
-      }
-
-      std::string_view bytes(const int column) const
-      {
-        const auto* data{static_cast<const char*>(sqlite3_column_blob(_stmt, column))};
-        if (data == nullptr)
-        {
-          if (sqlite3_errcode(db()) == SQLITE_NOMEM)
-          {
-            throw_sqlite(db(), SQLITE_NOMEM, "read column");
-          }
-          return {};
-        }
-        return {data, static_cast<std::size_t>(sqlite3_column_bytes(_stmt, column))};
-      }
-
-    private:
-      sqlite3* db() const noexcept
-      {
-        return sqlite3_db_handle(_stmt);
-      }
-
-      sqlite3_stmt* _stmt{nullptr};
-    };
-
-    class Transaction
-    {
-    public:
-      explicit Transaction(sqlite3* db) : _db{db}
-      {
-        execute_sql(_db, "BEGIN IMMEDIATE", "begin transaction");
-      }
-
-      ~Transaction() noexcept
-      {
-        if (!sqlite3_get_autocommit(_db))
-        {
-          sqlite3_exec(_db, "ROLLBACK", nullptr, nullptr, nullptr);
-        }
-      }
-
-      Transaction(const Transaction&) = delete;
-      Transaction& operator=(const Transaction&) = delete;
-
-      void commit() const
-      {
-        execute_sql(_db, "COMMIT", "commit transaction");
-      }
-
-    private:
-      sqlite3* _db;
-    };
+    using sqlite::check;
+    using sqlite::execute_sql;
+    using sqlite::Statement;
+    using sqlite::throw_sqlite;
+    using sqlite::Transaction;
 
     void bind_key(const Statement& statement, const std::string_view application_name, const std::string_view key)
     {
@@ -521,36 +392,14 @@ namespace cipple::storage
     : _limits{limits}
   {
     _limits.validate();
-    const auto utf8_path{path.u8string()};
-    sqlite3* db{nullptr};
-    const auto result{
-      sqlite3_open_v2(reinterpret_cast<const char*>(utf8_path.c_str()), &db,
-                      SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr)
-    };
-    _db.reset(db);
-    check(db, result, "open database");
-    check(db, sqlite3_busy_timeout(db, 5000), "set busy timeout");
+    _db = sqlite::open(path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, "open database");
+    auto* db{_db.get()};
     const bool initialize{is_empty_database(db)};
     if (!initialize)
     {
       check_schema(db, _limits);
     }
-    {
-      const Statement journal_mode{db, "PRAGMA journal_mode = WAL"};
-      if (!journal_mode.next() || journal_mode.bytes(0) != "wal")
-      {
-        throw std::runtime_error{"SQLite storage requires WAL mode"};
-      }
-    }
-    execute_sql(db, "PRAGMA synchronous = FULL", "set synchronous mode");
-    execute_sql(db, "PRAGMA foreign_keys = ON", "enable foreign keys");
-    {
-      const Statement foreign_keys{db, "PRAGMA foreign_keys"};
-      if (!foreign_keys.next() || foreign_keys.integer(0) != 1)
-      {
-        throw std::runtime_error{"SQLite storage requires foreign key support"};
-      }
-    }
+    sqlite::configure_live_database(db);
     if (initialize)
     {
       const Transaction transaction{db};
@@ -573,11 +422,6 @@ namespace cipple::storage
   const ConfigurationLimits& SqliteStorage::limits() const noexcept
   {
     return _limits;
-  }
-
-  void SqliteStorage::CloseDatabase::operator()(sqlite3* db) const noexcept
-  {
-    sqlite3_close(db);
   }
 
   SqliteStorage::RaftMutationResult SqliteStorage::apply_raft_mutation(
@@ -709,12 +553,8 @@ namespace cipple::storage
 
   SqliteStorage::ReadSnapshot::ReadSnapshot(const std::filesystem::path& database, const std::int64_t expected_index)
   {
-    const auto path{database.u8string()};
-    sqlite3* db{nullptr};
-    const auto result{sqlite3_open_v2(reinterpret_cast<const char*>(path.c_str()), &db, SQLITE_OPEN_READONLY, nullptr)};
-    _db.reset(db);
-    check(db, result, "open snapshot reader");
-    check(db, sqlite3_busy_timeout(db, 5000), "set snapshot reader timeout");
+    _db = sqlite::open(database, SQLITE_OPEN_READONLY, "open snapshot reader");
+    auto* db{_db.get()};
     execute_sql(db, "BEGIN", "start snapshot read");
     // BEGIN alone does not fix a WAL read view. The first SELECT does.
     if (read_raft_state(db).applied_index != expected_index)
@@ -725,14 +565,8 @@ namespace cipple::storage
 
   void SqliteStorage::ReadSnapshot::backup_to(const std::filesystem::path& destination) const
   {
-    const auto utf8_path{destination.u8string()};
-    sqlite3* raw_destination{nullptr};
-    const auto open_result{
-      sqlite3_open_v2(reinterpret_cast<const char*>(utf8_path.c_str()), &raw_destination,
-                      SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr)
-    };
-    const std::unique_ptr<sqlite3, decltype(&sqlite3_close)> destination_db{raw_destination, sqlite3_close};
-    check(raw_destination, open_result, "open backup destination");
+    const auto output{sqlite::open(destination, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, "open backup destination")};
+    auto* raw_destination{output.get()};
     execute_sql(raw_destination, "PRAGMA synchronous = FULL", "set backup synchronous mode");
 
     copy_database(_db.get(), raw_destination);
@@ -749,13 +583,8 @@ namespace cipple::storage
   {
     validate_checkpoint(checkpoint);
     const std::lock_guard lock{_mutex};
-    const auto utf8_path{image.u8string()};
-    sqlite3* raw_source{nullptr};
-    const auto open_result{
-      sqlite3_open_v2(reinterpret_cast<const char*>(utf8_path.c_str()), &raw_source, SQLITE_OPEN_READONLY, nullptr)
-    };
-    const std::unique_ptr<sqlite3, CloseDatabase> source_db{raw_source};
-    check(raw_source, open_result, "open Raft snapshot image");
+    const auto input{sqlite::open(image, SQLITE_OPEN_READONLY, "open Raft snapshot image")};
+    auto* raw_source{input.get()};
     execute_sql(raw_source, "BEGIN", "pin incoming snapshot");
     check_schema(raw_source, _limits);
     const auto source{read_raft_state(raw_source)};

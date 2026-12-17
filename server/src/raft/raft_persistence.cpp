@@ -1,5 +1,7 @@
 #include "raft/raft_persistence.hpp"
 
+#include "storage/sqlite.hpp"
+
 #include <libnuraft/buffer.hxx>
 #include <libnuraft/cluster_config.hxx>
 #include <libnuraft/log_entry.hxx>
@@ -61,157 +63,9 @@ namespace cipple::raft
     constexpr std::string_view kShardLayoutIdentityMetaKey{"shard_layout_identity"};
     constexpr std::int64_t kFormatVersion{1};
 
-    [[noreturn]] void throw_sqlite(sqlite3* db, const int error, const char* operation)
-    {
-      const auto* detail{db ? sqlite3_errmsg(db) : sqlite3_errstr(error)};
-      throw std::runtime_error{std::string{"SQLite "} + operation + " (" + std::to_string(error) + "): " + detail};
-    }
-
-    void check(sqlite3* db, const int result, const char* operation)
-    {
-      if (result != SQLITE_OK)
-      {
-        throw_sqlite(db, result, operation);
-      }
-    }
-
-    void execute_sql(sqlite3* db, const char* sql, const char* operation)
-    {
-      check(db, sqlite3_exec(db, sql, nullptr, nullptr, nullptr), operation);
-    }
-
-    class Statement
-    {
-    public:
-      Statement(sqlite3* db, const char* sql)
-      {
-        check(db, sqlite3_prepare_v2(db, sql, -1, &_stmt, nullptr), "prepare Raft statement");
-      }
-
-      ~Statement() noexcept
-      {
-        sqlite3_finalize(_stmt);
-      }
-
-      Statement(const Statement&) = delete;
-      Statement& operator=(const Statement&) = delete;
-
-      void bind(const int index, const std::int64_t value) const
-      {
-        check(db(), sqlite3_bind_int64(_stmt, index, value), "bind Raft integer");
-      }
-
-      void bind_text(const int index, const std::string_view value) const
-      {
-        const auto* data{value.empty() ? "" : value.data()};
-        check(db(), sqlite3_bind_text64(_stmt, index, data, value.size(), SQLITE_TRANSIENT, SQLITE_UTF8),
-              "bind Raft text");
-      }
-
-      void bind_blob(const int index, const void* data, const std::size_t size) const
-      {
-        check(db(), sqlite3_bind_blob64(_stmt, index, data ? data : "", size, SQLITE_TRANSIENT), "bind Raft bytes");
-      }
-
-      bool next() const
-      {
-        const auto result{sqlite3_step(_stmt)};
-        if (result == SQLITE_ROW)
-        {
-          return true;
-        }
-        if (result != SQLITE_DONE)
-        {
-          throw_sqlite(db(), result, "step Raft statement");
-        }
-        return false;
-      }
-
-      void execute() const
-      {
-        if (next())
-        {
-          throw std::runtime_error{"SQLite Raft write unexpectedly returned a row"};
-        }
-      }
-
-      void reset() const
-      {
-        check(db(), sqlite3_reset(_stmt), "reset Raft statement");
-      }
-
-      bool is_null(const int column) const noexcept
-      {
-        return sqlite3_column_type(_stmt, column) == SQLITE_NULL;
-      }
-
-      int type(const int column) const noexcept
-      {
-        return sqlite3_column_type(_stmt, column);
-      }
-
-      std::int64_t integer(const int column) const noexcept
-      {
-        return sqlite3_column_int64(_stmt, column);
-      }
-
-      std::string_view bytes(const int column) const
-      {
-        const auto size{sqlite3_column_bytes(_stmt, column)};
-        if (size == 0)
-        {
-          return {};
-        }
-        const auto* data{static_cast<const char*>(sqlite3_column_blob(_stmt, column))};
-        if (data == nullptr)
-        {
-          throw std::runtime_error{"Invalid SQLite Raft byte column"};
-        }
-        return {data, static_cast<std::size_t>(size)};
-      }
-
-      std::string text(const int column) const
-      {
-        const auto value{bytes(column)};
-        return {value.data(), value.size()};
-      }
-
-    private:
-      sqlite3* db() const noexcept
-      {
-        return sqlite3_db_handle(_stmt);
-      }
-
-      sqlite3_stmt* _stmt{nullptr};
-    };
-
-    class Transaction
-    {
-    public:
-      explicit Transaction(sqlite3* db) : _db{db}
-      {
-        execute_sql(_db, "BEGIN IMMEDIATE", "begin Raft transaction");
-      }
-
-      ~Transaction() noexcept
-      {
-        if (!sqlite3_get_autocommit(_db))
-        {
-          sqlite3_exec(_db, "ROLLBACK", nullptr, nullptr, nullptr);
-        }
-      }
-
-      Transaction(const Transaction&) = delete;
-      Transaction& operator=(const Transaction&) = delete;
-
-      void commit() const
-      {
-        execute_sql(_db, "COMMIT", "commit Raft transaction");
-      }
-
-    private:
-      sqlite3* _db;
-    };
+    using sqlite::execute_sql;
+    using sqlite::Statement;
+    using sqlite::Transaction;
 
     std::int64_t checked_i64(const nuraft::ulong value, const char* name)
     {
@@ -705,12 +559,7 @@ namespace cipple::raft
       return false;
     }
 
-    const auto path{options.database.u8string()};
-    sqlite3* handle{nullptr};
-    const auto opened{sqlite3_open_v2(reinterpret_cast<const char*>(path.c_str()), &handle,
-                                    SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nullptr)};
-    const std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db{handle, sqlite3_close};
-    check(db.get(), opened, "open Raft database for startup inspection");
+    const auto db{sqlite::open(options.database, SQLITE_OPEN_READONLY, "open Raft database for startup inspection")};
     const Statement schema{db.get(), "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='raft_meta'"};
     if (!schema.next() || !read_meta_integer(db.get(), kFormatVersionKey))
     {
@@ -734,31 +583,9 @@ namespace cipple::raft
       {
         std::filesystem::create_directories(parent);
       }
-      const auto utf8_path{path.u8string()};
-      sqlite3* db{nullptr};
-      const auto result{
-        sqlite3_open_v2(reinterpret_cast<const char*>(utf8_path.c_str()), &db,
-                        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr)
-      };
-      _db.reset(db);
-      check(db, result, "open Raft database");
-      check(db, sqlite3_busy_timeout(db, 5000), "set Raft busy timeout");
-      {
-        const Statement journal_mode{db, "PRAGMA journal_mode = WAL"};
-        if (!journal_mode.next() || journal_mode.bytes(0) != "wal")
-        {
-          throw std::runtime_error{"Raft persistence requires SQLite WAL mode"};
-        }
-      }
-      execute_sql(db, "PRAGMA synchronous = FULL", "set Raft synchronous mode");
-      {
-        const Statement synchronous{db, "PRAGMA synchronous"};
-        if (!synchronous.next() || synchronous.integer(0) != 2)
-        {
-          throw std::runtime_error{"Raft persistence requires SQLite synchronous=FULL"};
-        }
-      }
-      execute_sql(db, kSchema, "initialize Raft schema");
+      _db = sqlite::open(path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, "open Raft database");
+      sqlite::configure_live_database(_db.get());
+      execute_sql(_db.get(), kSchema, "initialize Raft schema");
     }
 
     ~RaftDatabase() noexcept = default;
@@ -774,15 +601,7 @@ namespace cipple::raft
     std::mutex mutex;
 
   private:
-    struct CloseDatabase
-    {
-      void operator()(sqlite3* db) const noexcept
-      {
-        sqlite3_close(db);
-      }
-    };
-
-    std::unique_ptr<sqlite3, CloseDatabase> _db;
+    sqlite::Database _db;
   };
 
   RaftLogStore::RaftLogStore(std::shared_ptr<RaftDatabase> database)
