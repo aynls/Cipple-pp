@@ -869,6 +869,11 @@ namespace cipple::server
     for (auto it{_connections.begin()}; it != _connections.end();)
     {
       auto& [id, connection] = *it++;
+      if (now - connection.session->last_received() >= _limits.idle_timeout)
+      {
+        disconnect(id);
+        continue;
+      }
       for (auto& [key, sub] : connection.subscriptions)
       {
         if (sub.retry_after != Clock::time_point{} && sub.retry_after <= now)

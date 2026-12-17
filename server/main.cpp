@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
@@ -119,7 +120,8 @@ int main(const int argc, char** argv)
               << "       [--bind <ip>] [--snapshot-distance <entries>]\n"
               << "Either form accepts [--relay-bytes-per-second <bytes>] [--relay-burst-bytes <bytes>]\n"
               << "       [--max-connections <count>] [--max-subscriptions-per-connection <count>]\n"
-              << "       [--max-subscriptions <count>] [--max-subscription-key-bytes <bytes>]\n";
+              << "       [--max-subscriptions <count>] [--max-subscription-key-bytes <bytes>]\n"
+              << "       [--idle-timeout-ms <ms>]\n";
     return 2;
   }
 
@@ -174,6 +176,10 @@ int main(const int argc, char** argv)
       else if (flag == "--snapshot-distance")
       {
         options.snapshot_distance = parse_integer<std::int32_t>(value, "snapshot distance");
+      }
+      else if (flag == "--idle-timeout-ms")
+      {
+        limits.idle_timeout = std::chrono::milliseconds{parse_integer<std::uint32_t>(value, "idle timeout")};
       }
       else if (flag == "--max-connections")
       {

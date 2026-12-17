@@ -161,6 +161,7 @@ namespace
     EXPECT_THROW(start_server({.max_subscriptions_per_connection = 0}), std::invalid_argument);
     EXPECT_THROW(start_server({.max_subscriptions = 0}), std::invalid_argument);
     EXPECT_THROW(start_server({.max_subscription_key_bytes = 0}), std::invalid_argument);
+    EXPECT_THROW(start_server({.idle_timeout = std::chrono::milliseconds{0}}), std::invalid_argument);
     EXPECT_FALSE(std::filesystem::exists(_db));
   }
 
@@ -261,6 +262,33 @@ namespace
     _io.run_for(std::chrono::milliseconds{400});
     EXPECT_EQ(registrations, 1);
     ASSERT_EQ(request<bool>([&](auto done) { client->subscribe("app", "three", accept, std::move(done)); }), true);
+  }
+
+  TEST_F(SingleServerTest, IdleDeadlineReleasesBothSlotsAndKeepsActiveSessions)
+  {
+    using namespace std::chrono_literals;
+    start_server({.max_connections = 2, .max_subscriptions = 2, .idle_timeout = 700ms});
+    int alive_connections{0};
+    bool expired{false};
+    const auto active{Client::start_any(_io, {_server->local_endpoint()},
+                                        {.on_connected = [&] { ++alive_connections; }}, {.heartbeat_interval = 100ms})};
+    const auto quiet{Client::start(_io, _server->local_endpoint(),
+                                    {.on_disconnected = [&](const error_code) { expired = true; }})};
+    const auto subscribe{[&](const auto& connection)
+    {
+      return request<bool>([&](auto done)
+      {
+        connection->subscribe("app", "key", [](const auto&) { return true; }, std::move(done));
+      });
+    }};
+    ASSERT_EQ(subscribe(active), true);
+    ASSERT_EQ(subscribe(quiet), true);
+    ASSERT_TRUE(run_until([&] { return expired; }));
+    quiet->stop();
+    const auto replacement{Client::start(_io, _server->local_endpoint())};
+    ASSERT_EQ(subscribe(replacement), true);
+    EXPECT_EQ(alive_connections, 1);
+    EXPECT_TRUE(active->is_connected());
   }
 
   TEST_F(SingleServerTest, WritesReadsAndPushesCommittedChanges)

@@ -12,6 +12,11 @@ namespace cipple::server
     {
       throw std::invalid_argument{"connection and subscription limits must be positive"};
     }
+    if (idle_timeout <= std::chrono::milliseconds::zero()
+        || idle_timeout > std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::duration::max()))
+    {
+      throw std::invalid_argument{"server connection idle timeout is outside the supported range"};
+    }
     if (!max_subscription_key_bytes || max_subscription_key_bytes > tcp::kDefaultMaxFrameLength)
     {
       throw std::invalid_argument{"subscription key byte limit must be positive and fit in one frame"};
