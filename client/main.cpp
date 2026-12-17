@@ -375,7 +375,8 @@ namespace
         const bool wrong_shard{
           error == cipple::client::make_error_code(cipple::client::ClientError::kWrongShard)
         };
-        if (writing && command_started && !wrong_shard)
+        if (writing && command_started && !wrong_shard && error != cipple::client::ClientError::kClientBusy
+            && error != asio::error::message_size)
         {
           std::cerr << "Write result unknown for " << write_options.request_id->to_string()
             << ". Within the original write window, retry with the same --request-id and "
@@ -636,7 +637,7 @@ namespace
         },
         [&](const error_code error, const bool success)
         {
-          if (error == cipple::client::ClientError::kServerBusy)
+          if (error == cipple::client::ClientError::kServerBusy || error == cipple::client::ClientError::kClientBusy)
           {
             if (!std::exchange(waiting_for_capacity, true))
             {

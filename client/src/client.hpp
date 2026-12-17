@@ -12,7 +12,6 @@
 #include <optional>
 #include <string>
 #include <type_traits>
-#include <unordered_map>
 #include <vector>
 
 #include "entity/configuration_state.hpp"
@@ -29,7 +28,6 @@ namespace cipple::message
 {
   class DispatchRequest;
   class Message;
-  enum class MessageType : std::uint8_t;
 }
 
 namespace cipple::tcp
@@ -40,11 +38,13 @@ namespace cipple::tcp
 
 namespace cipple::client
 {
+  class PendingRequests;
   class RelayPeers;
 
   enum class ClientError
   {
     kWrongShard = 1,
+    kClientBusy,
     kSubscriptionLimit,
     kServerBusy,
     kSubscriptionKeyTooLong,
@@ -73,6 +73,9 @@ namespace cipple::client
     // Count desired subscriptions even while disconnected or waiting for capacity.
     std::size_t max_subscriptions{entity::kDefaultSubscriptionsPerConnection};
     std::size_t max_subscription_key_bytes{entity::kDefaultSubscriptionKeyBytes};
+
+    std::size_t max_pending_requests{256};
+    std::size_t max_pending_bytes{32 * 1024 * 1024};
 
     void validate() const;
   };
@@ -115,14 +118,12 @@ namespace cipple::client
 
     // Register once, even before connecting. The SDK restores the last accepted
     // revision after a disconnect. on_registered reports each registration.
-    // kServerBusy keeps the watch and retries only this key with backoff.
+    // Capacity errors (kClientBusy, kServerBusy) keep the watch for retry.
     void subscribe(std::string application_name, std::string key, Subscription::Handler apply,
                    StatusHandler on_registered = {});
     void unsubscribe(std::string application_name, std::string key, StatusHandler on_done);
 
   private:
-    using ResponseHandler = std::function<void(boost::system::error_code, const message::Message *)>;
-
     struct Watch
     {
       Subscription subscription;
@@ -132,22 +133,8 @@ namespace cipple::client
       std::chrono::milliseconds retry_delay{0};
     };
 
-    struct PendingResponse
-    {
-      message::MessageType type;
-      ResponseHandler on_done;
-      std::uint64_t generation;
-      boost::asio::steady_timer deadline;
-      std::shared_ptr<const std::vector<std::uint8_t>> frame;
-      bool retryable;
-      bool in_flight{false};
-    };
-
     Client(boost::asio::io_context& context, ClientHandlers handlers, ClientOptions options);
 
-    void send(const message::Message& request, message::MessageType response_type, ResponseHandler on_done);
-    boost::system::error_code transmit(PendingResponse& pending) const;
-    void transmit_pending();
     void schedule_heartbeat();
     void check_heartbeat(tcp::Session& session);
     void on_message(tcp::Session& session, const message::Message& message);
@@ -156,9 +143,6 @@ namespace cipple::client
     void restore_watches();
     void start_relay(const std::shared_ptr<tcp::Session>& session);
     void deliver(tcp::Session& session, const message::DispatchRequest& dispatch);
-    void on_request_timeout(const Uuid& uuid, std::uint64_t generation);
-    void fail_session_pending(boost::system::error_code reason);
-    void fail_pending(boost::system::error_code reason);
 
     boost::asio::io_context& _context;
     ClientHandlers _handlers;
@@ -166,8 +150,7 @@ namespace cipple::client
     std::chrono::steady_clock::duration _heartbeat_interval;
     std::optional<Uuid> _heartbeat_id;
     std::optional<boost::asio::steady_timer> _heartbeat_timer;
-    std::uint64_t _request_generation{0};
-    std::unordered_map<Uuid, PendingResponse> _pending;
+    std::shared_ptr<PendingRequests> _requests;
     std::map<entity::ConfigKey, std::shared_ptr<Watch>> _watches;
     std::shared_ptr<tcp::Session> _session;
     std::shared_ptr<tcp::Connector> _connector;

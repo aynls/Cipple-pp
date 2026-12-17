@@ -1,5 +1,7 @@
 #include "client.hpp"
 
+#include "pending_requests.hpp"
+
 #include <boost/asio/error.hpp>
 
 #include <algorithm>
@@ -34,12 +36,6 @@ namespace cipple::client
     using boost::system::error_code;
     using message::MessageType;
 
-    bool uses_cluster_retry(const MessageType type) noexcept
-    {
-      return type == MessageType::kGetResponse || type == MessageType::kPutResponse
-        || type == MessageType::kDeleteResponse;
-    }
-
     class ClientErrorCategory final : public boost::system::error_category
     {
     public:
@@ -54,6 +50,8 @@ namespace cipple::client
         {
         case ClientError::kWrongShard:
           return "request routed to the wrong shard";
+        case ClientError::kClientBusy:
+          return "client pending request limit reached";
         case ClientError::kSubscriptionLimit:
           return "connection subscription limit reached";
         case ClientError::kServerBusy:
@@ -115,6 +113,10 @@ namespace cipple::client
     {
       throw std::invalid_argument{"client: relay slots must be between 1 and 64"};
     }
+    if (!max_pending_requests || !max_pending_bytes)
+    {
+      throw std::invalid_argument{"client: pending request limits must be positive"};
+    }
     if (!max_subscriptions || !max_subscription_key_bytes || max_subscription_key_bytes > tcp::kDefaultMaxFrameLength)
     {
       throw std::invalid_argument{"client: invalid subscription limits"};
@@ -145,7 +147,7 @@ namespace cipple::client
                                                          {
                                                            return;
                                                          }
-                                                         self->transmit_pending();
+                                                         self->_requests->replay(*session);
                                                          self->restore_watches();
                                                          if (self->_session != session)
                                                          {
@@ -183,7 +185,7 @@ namespace cipple::client
                                                            watch->retry.reset();
                                                            watch->retry_delay = {};
                                                          }
-                                                         self->fail_session_pending(reason);
+                                                         self->_requests->disconnect(reason);
                                                          if (self->_connector && self->_handlers.on_disconnected)
                                                          {
                                                            self->_handlers.on_disconnected(reason);
@@ -199,6 +201,7 @@ namespace cipple::client
       , _handlers{std::move(handlers)}
       , _options{options}
       , _heartbeat_interval{options.heartbeat_interval.value_or(std::chrono::seconds{5})}
+      , _requests{std::make_shared<PendingRequests>(context, options)}
   {
   }
 
@@ -231,7 +234,7 @@ namespace cipple::client
       _session.reset();
       _watches.clear();
       connector->stop();
-      fail_pending(asio::error::operation_aborted);
+      _requests->stop();
     }
   }
 
@@ -239,14 +242,14 @@ namespace cipple::client
                    const WriteOptions options)
   {
     const auto uuid{options.request_id ? *options.request_id : Uuid::generate_v7()};
-    send(message::PutRequest{uuid, std::move(application_name), std::move(key), std::move(value), options.condition},
+    _requests->send(_session, message::PutRequest{uuid, std::move(application_name), std::move(key), std::move(value), options.condition},
          MessageType::kPutResponse, write_handler<message::PutResponse>(std::move(on_done)));
   }
 
   void Client::erase(std::string application_name, std::string key, WriteHandler on_done, const WriteOptions options)
   {
     const auto uuid{options.request_id ? *options.request_id : Uuid::generate_v7()};
-    send(message::DeleteRequest{uuid, std::move(application_name), std::move(key), options.condition},
+    _requests->send(_session, message::DeleteRequest{uuid, std::move(application_name), std::move(key), options.condition},
          MessageType::kDeleteResponse, write_handler<message::DeleteResponse>(std::move(on_done)));
   }
 
@@ -260,7 +263,7 @@ namespace cipple::client
       }
       return;
     }
-    send(message::GetRequest{Uuid::generate(), std::move(application_name), std::move(key)}, MessageType::kGetResponse,
+    _requests->send(_session, message::GetRequest{Uuid::generate(), std::move(application_name), std::move(key)}, MessageType::kGetResponse,
          [on_done{std::move(on_done)}](const error_code error, const message::Message* response)
          {
            if (on_done)
@@ -314,7 +317,7 @@ namespace cipple::client
   void Client::register_watch(const entity::ConfigKey& topic, const std::shared_ptr<Watch>& watch)
   {
     const message::SubscribeRequest request{Uuid::generate(), topic.first, topic.second, watch->subscription.accepted()};
-    send(request, MessageType::kSubscribeResponse,
+    _requests->send(_session, request, MessageType::kSubscribeResponse,
          [weak{weak_from_this()}, topic, watch](const error_code error, const message::Message* response)
          {
            const auto self{weak.lock()};
@@ -327,7 +330,8 @@ namespace cipple::client
            {
              return;
            }
-           if (error && error != ClientError::kWrongShard && error != asio::error::message_size)
+           if (error && error != ClientError::kWrongShard && error != asio::error::message_size
+               && error != ClientError::kClientBusy)
            {
              // A lost SUBSCRIBE response leaves the server-side registration uncertain.
              self->_session->close();
@@ -336,7 +340,7 @@ namespace cipple::client
            const auto result{error ? error : subscription_error(
              static_cast<const message::SubscribeResponse&>(*response).status())};
            watch->active = !result;
-           if (result == ClientError::kServerBusy)
+           if (result == ClientError::kServerBusy || result == ClientError::kClientBusy)
            {
              self->retry_watch(topic, watch);
            }
@@ -412,7 +416,7 @@ namespace cipple::client
       }
       return;
     }
-    send(message::UnsubscribeRequest{Uuid::generate(), std::move(application_name), std::move(key)},
+    _requests->send(_session, message::UnsubscribeRequest{Uuid::generate(), std::move(application_name), std::move(key)},
          MessageType::kUnsubscribeResponse,
          [session{std::weak_ptr<tcp::Session>{_session}}, tracked, on_done{std::move(on_done)}](
            const error_code error, const message::Message* response)
@@ -431,99 +435,6 @@ namespace cipple::client
              on_done(error, success);
            }
          });
-  }
-
-  void Client::send(const message::Message& request, const MessageType response_type, ResponseHandler on_done)
-  {
-    if (!is_connected())
-    {
-      on_done(asio::error::not_connected, nullptr);
-      return;
-    }
-    if (_pending.contains(request.uuid()))
-    {
-      on_done(asio::error::already_started, nullptr);
-      return;
-    }
-    tcp::EncodedFrame frame;
-    try
-    {
-      frame = tcp::encode_frame_shared(request);
-    }
-    catch (const std::length_error&)
-    {
-      on_done(asio::error::message_size, nullptr);
-      return;
-    }
-    const auto generation{++_request_generation};
-    auto pending{
-      _pending.emplace(request.uuid(),
-                       PendingResponse{
-                         response_type, std::move(on_done), generation,
-                         asio::steady_timer{_context, _options.request_timeout},
-                         std::move(frame), uses_cluster_retry(response_type), false
-                       }).first
-    };
-    if (const auto error{transmit(pending->second)})
-    {
-      auto failed{_pending.extract(pending)};
-      failed.mapped().on_done(error, nullptr);
-      return;
-    }
-    pending->second.deadline.async_wait(
-      [weak{weak_from_this()}, uuid{request.uuid()}, generation](const error_code error)
-      {
-        if (const auto self{weak.lock()}; self && !error)
-        {
-          self->on_request_timeout(uuid, generation);
-        }
-      });
-  }
-
-  error_code Client::transmit(PendingResponse& pending) const
-  {
-    if (!is_connected())
-    {
-      return asio::error::not_connected;
-    }
-    const auto error{_session->async_send(pending.frame)};
-    pending.in_flight = !error;
-    return error;
-  }
-
-  void Client::transmit_pending()
-  {
-    std::vector<std::pair<std::uint64_t, Uuid>> retryable;
-    for (const auto& [uuid, pending] : _pending)
-    {
-      if (pending.retryable && !pending.in_flight)
-      {
-        retryable.emplace_back(pending.generation, uuid);
-      }
-    }
-    std::ranges::sort(retryable);
-
-    std::vector<std::pair<Uuid, error_code>> failed;
-    for (const auto& [generation, uuid] : retryable)
-    {
-      const auto pending{_pending.find(uuid)};
-      if (pending == _pending.end() || pending->second.generation != generation)
-      {
-        continue;
-      }
-      if (const auto error{transmit(pending->second)})
-      {
-        failed.emplace_back(uuid, error);
-      }
-    }
-    for (const auto& [uuid, error] : failed)
-    {
-      if (const auto pending{_pending.find(uuid)}; pending != _pending.end())
-      {
-        auto expired{_pending.extract(pending)};
-        expired.mapped().on_done(error, nullptr);
-      }
-    }
   }
 
   void Client::schedule_heartbeat()
@@ -651,84 +562,6 @@ namespace cipple::client
       }
     }
 
-    const auto pending{_pending.find(message.uuid())};
-    if (pending == _pending.end())
-    {
-      return;
-    }
-    if (message.type() == MessageType::kWrongShardResponse)
-    {
-      auto failed{_pending.extract(pending)};
-      failed.mapped().on_done(make_error_code(ClientError::kWrongShard), nullptr);
-      return;
-    }
-    if (message.type() == MessageType::kRetryResponse)
-    {
-      if (pending->second.type == MessageType::kSubscribeResponse)
-      {
-        session.close();
-        return;
-      }
-      if (!pending->second.retryable)
-      {
-        auto failed{_pending.extract(pending)};
-        failed.mapped().on_done(make_error_code(boost::system::errc::protocol_error), nullptr);
-        return;
-      }
-      pending->second.in_flight = false;
-      session.close();
-      return;
-    }
-
-    const bool expected_response{message.type() == pending->second.type};
-    auto completed{_pending.extract(pending)};
-    if (expected_response)
-    {
-      completed.mapped().on_done({}, &message);
-    }
-    else
-    {
-      completed.mapped().on_done(make_error_code(boost::system::errc::protocol_error), nullptr);
-    }
-  }
-
-  void Client::on_request_timeout(const Uuid& uuid, const std::uint64_t generation)
-  {
-    const auto pending{_pending.find(uuid)};
-    if (pending != _pending.end() && pending->second.generation == generation)
-    {
-      auto expired{_pending.extract(pending)};
-      expired.mapped().on_done(asio::error::timed_out, nullptr);
-    }
-  }
-
-  void Client::fail_session_pending(const error_code reason)
-  {
-    std::vector<PendingResponse> failed;
-    for (auto pending{_pending.begin()}; pending != _pending.end();)
-    {
-      if (pending->second.retryable)
-      {
-        pending->second.in_flight = false;
-        ++pending;
-        continue;
-      }
-      auto extracted{_pending.extract(pending++)};
-      failed.push_back(std::move(extracted.mapped()));
-    }
-    for (auto& request : failed)
-    {
-      request.on_done(reason, nullptr);
-    }
-  }
-
-  void Client::fail_pending(const error_code reason)
-  {
-    auto pending{std::move(_pending)};
-    _pending.clear();
-    for (const auto& [uuid, request] : pending)
-    {
-      request.on_done(reason, nullptr);
-    }
+    _requests->receive(session, message);
   }
 }

@@ -9,6 +9,8 @@
 #include <utility>
 
 #include "client.hpp"
+#include "protocol/configuration/get_request.hpp"
+#include "protocol/configuration/get_response.hpp"
 #include "protocol/message.hpp"
 #include "protocol/subscription/subscribe_response.hpp"
 #include "tcp/session.hpp"
@@ -38,6 +40,12 @@ namespace
         _peer = Session::start(std::move(socket), [this](Session& session, std::unique_ptr<Message> message)
         {
           ++_received;
+          if (message->type() == MessageType::kGetRequest && _answer_get)
+          {
+            EXPECT_FALSE(session.async_send(cipple::message::GetResponse{
+              message->uuid(), {"app", "key", {1, std::nullopt}, std::nullopt}
+            }));
+          }
           if (message->type() == MessageType::kSubscribeRequest)
           {
             EXPECT_FALSE(session.async_send(SubscribeResponse{message->uuid(), _status}));
@@ -71,10 +79,13 @@ namespace
     std::shared_ptr<Session> _peer;
     SubscribeStatus _status{SubscribeStatus::kAccepted};
     int _received{0};
+    bool _answer_get{false};
   };
 
   TEST_F(ClientLimitsTest, RejectsInvalidLimitsAtStartup)
   {
+    EXPECT_THROW(ClientOptions{.max_pending_requests = 0}.validate(), std::invalid_argument);
+    EXPECT_THROW(ClientOptions{.max_pending_bytes = 0}.validate(), std::invalid_argument);
     EXPECT_THROW(ClientOptions{.max_subscriptions = 0}.validate(), std::invalid_argument);
     EXPECT_THROW(ClientOptions{.max_subscription_key_bytes = 0}.validate(), std::invalid_argument);
   }
@@ -126,5 +137,53 @@ namespace
     });
     ASSERT_TRUE(until([&] { return accepted; }));
     EXPECT_EQ(_received, 1);
+  }
+
+  TEST_F(ClientLimitsTest, CountIncludesSentRequestsAndTimeoutReturnsTheSlot)
+  {
+    start({.request_timeout = 250ms, .max_pending_requests = 1});
+    ASSERT_TRUE(until([&] { return _client->is_connected(); }));
+    bool timed_out{false};
+    _client->get("app", "key", [&](error_code error, const auto*)
+    {
+      EXPECT_EQ(error, asio::error::timed_out);
+      timed_out = true;
+    });
+    ASSERT_TRUE(until([&] { return _received == 1; }));
+    bool rejected{false};
+    _client->get("app", "second", [&](error_code error, const auto*)
+    {
+      EXPECT_EQ(error, ClientError::kClientBusy);
+      rejected = true;
+    });
+    EXPECT_TRUE(rejected);
+    ASSERT_TRUE(until([&] { return timed_out; }));
+    _answer_get = true;
+    bool done{false};
+    _client->get("app", "key", [&](error_code error, const auto*) { done = !error; });
+    ASSERT_TRUE(until([&] { return done; }));
+    EXPECT_EQ(_received, 2);
+  }
+
+  TEST_F(ClientLimitsTest, ByteBudgetIsReleasedBeforeTheResponseCallback)
+  {
+    const auto size{cipple::tcp::encode_frame(cipple::message::GetRequest{cipple::Uuid::generate(), "app", "key"}).size()};
+    start({.max_pending_requests = 3, .max_pending_bytes = size});
+    ASSERT_TRUE(until([&] { return _client->is_connected(); }));
+    _answer_get = true;
+    bool done{false};
+    _client->get("app", "key", [&](error_code error, const auto*)
+    {
+      ASSERT_FALSE(error);
+      _client->get("app", "key", [&](error_code next, const auto*) { done = !next; });
+    });
+    error_code result;
+    const auto rejected{[&](error_code error, const auto*) { result = error; }};
+    _client->get("app", "key", rejected);
+    EXPECT_EQ(result, ClientError::kClientBusy);
+    _client->get("app", "larger", rejected);
+    EXPECT_EQ(result, asio::error::message_size);
+    ASSERT_TRUE(until([&] { return done; }));
+    EXPECT_EQ(_received, 2);
   }
 }
