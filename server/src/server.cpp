@@ -10,10 +10,11 @@
 #include <windows.h>
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <iostream>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -54,6 +55,14 @@ namespace cipple::server
     constexpr auto kDeliveryCheckInterval{std::chrono::milliseconds{250}};
     // A GET reply can be as large as a frame. Limit results pending I/O after commit.
     constexpr std::size_t kMaxPendingReads{4};
+
+    // Raft threads only publish keys. The I/O thread owns the subscription index.
+    struct PendingChanges
+    {
+      std::mutex mutex;
+      std::set<ConfigKey> keys;
+      bool all{false};
+    };
 
     bool send(tcp::Session& session, const message::Message& message)
     {
@@ -208,23 +217,48 @@ namespace cipple::server
     }
     server->_shard = std::move(shard);
 
-    const auto notification_pending{std::make_shared<std::atomic_bool>(false)};
+    const auto changes{std::make_shared<PendingChanges>()};
     server->_machine = std::make_shared<raft::ConfigurationMachine>(
       path, options.node_id,
-      [&context, weak{server->weak_from_this()}, notification_pending]
+      [&context, weak{server->weak_from_this()}, changes](std::optional<ConfigKey> key)
       {
-        if (!notification_pending->exchange(true))
+        const std::lock_guard lock{changes->mutex};
+        const bool scheduled{changes->all || !changes->keys.empty()};
+        if (!key)
         {
-          asio::post(context, [weak, notification_pending]
-          {
-            notification_pending->store(false);
-            if (const auto self{weak.lock()}; self && self->_acceptor.is_open())
-            {
-              self->_subscriptions->wake();
-              self->schedule_replay();
-            }
-          });
+          changes->all = true;
+          changes->keys.clear();
         }
+        else if (!changes->all)
+        {
+          changes->keys.insert(std::move(*key));
+        }
+        if (scheduled)
+        {
+          return;
+        }
+        asio::post(context, [weak, changes]
+        {
+          std::set<ConfigKey> keys;
+          bool all;
+          {
+            const std::lock_guard guard{changes->mutex};
+            keys.swap(changes->keys);
+            all = std::exchange(changes->all, false);
+          }
+          if (const auto self{weak.lock()}; self && self->_acceptor.is_open())
+          {
+            if (all)
+            {
+              self->_subscriptions->wake_all();
+            }
+            for (const auto& changed : keys)
+            {
+              self->_subscriptions->wake(changed);
+            }
+            self->schedule_replay();
+          }
+        });
       });
     if (!has_raft_database && server->_machine->last_commit_index() != 0)
     {

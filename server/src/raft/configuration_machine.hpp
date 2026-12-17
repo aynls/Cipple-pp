@@ -10,7 +10,10 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
+
+#include "entity/configuration_state.hpp"
 
 namespace cipple::storage
 {
@@ -29,8 +32,11 @@ namespace cipple::raft
   class ConfigurationMachine final : public nuraft::state_machine
   {
   public:
+    // A full snapshot invalidates every subscribed key.
+    using AppliedHandler = std::function<void(std::optional<entity::ConfigKey>)>;
+
     ConfigurationMachine(const std::filesystem::path& database, std::int32_t node_id,
-                         std::function<void()> on_applied);
+                         AppliedHandler on_applied);
     ~ConfigurationMachine() noexcept override;
 
     storage::SqliteStorage& reader() const noexcept;
@@ -61,13 +67,13 @@ namespace cipple::raft
     void load_durable_snapshot();
     void cleanup_snapshot_files() const noexcept;
     void discard_incoming();
-    void notify_applied() noexcept;
+    void notify_applied(std::optional<entity::ConfigKey> key) const noexcept;
     void fail() noexcept;
     void ensure_open() const;
 
     const std::filesystem::path _database;
     const std::int32_t _node_id;
-    std::function<void()> _on_applied;
+    AppliedHandler _on_applied;
     std::unique_ptr<storage::SqliteStorage> _writer;
     std::unique_ptr<storage::SqliteStorage> _reader;
 

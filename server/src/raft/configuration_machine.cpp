@@ -475,7 +475,7 @@ namespace cipple::raft
   };
 
   ConfigurationMachine::ConfigurationMachine(const std::filesystem::path& database, const std::int32_t node_id,
-                                             std::function<void()> on_applied)
+                                             AppliedHandler on_applied)
     : _database{database}
       , _node_id{node_id}
       , _on_applied{std::move(on_applied)}
@@ -512,7 +512,7 @@ namespace cipple::raft
     }
   }
 
-  void ConfigurationMachine::notify_applied() noexcept
+  void ConfigurationMachine::notify_applied(std::optional<entity::ConfigKey> key) const noexcept
   {
     if (!_on_applied)
     {
@@ -520,7 +520,7 @@ namespace cipple::raft
     }
     try
     {
-      _on_applied();
+      _on_applied(std::move(key));
     }
     catch (const std::exception& error)
     {
@@ -536,69 +536,78 @@ namespace cipple::raft
     const std::lock_guard lock{_apply_mutex};
     try
     {
-    ensure_open();
-    const auto* first{data.data_begin()};
-    const std::span<const std::uint8_t> command{first, data.size()};
-    const auto command_hash{sha256(command)};
-    auto decoded{tcp::decode_message(command)};
-    const auto sqlite_index{checked_log_index(log_idx)};
+      ensure_open();
+      const auto* first{data.data_begin()};
+      const std::span<const std::uint8_t> command{first, data.size()};
+      const auto command_hash{sha256(command)};
+      auto decoded{tcp::decode_message(command)};
+      const auto sqlite_index{checked_log_index(log_idx)};
 
-    std::vector<std::uint8_t> response;
-    bool data_changed{false};
-    if (const auto* request{dynamic_cast<const message::PutRequest*>(decoded.get())})
-    {
-      const entity::EntityMessage version{
-        request->uuid(), request->application_name(), request->key(), sqlite_index,
-        entity::EntityMessage::Update{request->value()}
-      };
-      const auto applied{_writer->apply_raft_mutation(version, command_hash, sqlite_index)};
-      data_changed = applied.data_changed;
-      response = encode_message(message::PutResponse{request->uuid(), applied.success});
-    }
-    else if (const auto* request{dynamic_cast<const message::DeleteRequest*>(decoded.get())})
-    {
-      const entity::EntityMessage version{
-        request->uuid(), request->application_name(), request->key(), sqlite_index,
-        entity::EntityMessage::Delete{}
-      };
-      const auto applied{_writer->apply_raft_mutation(version, command_hash, sqlite_index)};
-      data_changed = applied.data_changed;
-      response = encode_message(message::DeleteResponse{request->uuid(), applied.success});
-    }
-    else if (const auto* request{dynamic_cast<const message::IncrementalUpdateRequest*>(decoded.get())})
-    {
-      const entity::EntityMessage version{
-        request->uuid(), request->application_name(), request->key(), sqlite_index,
-        entity::EntityMessage::IncrementalUpdate{
-          request->base_message_uuid(), request->atomic_operation(), request->value()
-        }
-      };
-      const auto applied{_writer->apply_raft_mutation(version, command_hash, sqlite_index)};
-      data_changed = applied.data_changed;
-      response = encode_message(message::IncrementalUpdateResponse{request->uuid(), applied.success});
-    }
-    else if (const auto* request{dynamic_cast<const message::GetRequest*>(decoded.get())})
-    {
-      const auto result{_writer->apply_raft_get(request->application_name(), request->key(), sqlite_index)};
-      response = encode_message(message::GetResponse{
-        request->uuid(), request->application_name(), request->key(), result.value, std::move(result.versions)
-      });
-      if (response.size() > tcp::kDefaultMaxFrameLength)
+      std::vector<std::uint8_t> response;
+      std::optional<entity::ConfigKey> changed;
+      if (const auto* request{dynamic_cast<const message::PutRequest*>(decoded.get())})
       {
-        throw std::runtime_error{"linearized GET response exceeds the application frame limit"};
+        const entity::EntityMessage version{
+          request->uuid(), request->application_name(), request->key(), sqlite_index,
+          entity::EntityMessage::Update{request->value()}
+        };
+        const auto applied{_writer->apply_raft_mutation(version, command_hash, sqlite_index)};
+        if (applied.data_changed)
+        {
+          changed.emplace(request->application_name(), request->key());
+        }
+        response = encode_message(message::PutResponse{request->uuid(), applied.success});
       }
-    }
-    else
-    {
-      throw std::invalid_argument{"unsupported Raft application command"};
-    }
+      else if (const auto* request{dynamic_cast<const message::DeleteRequest*>(decoded.get())})
+      {
+        const entity::EntityMessage version{
+          request->uuid(), request->application_name(), request->key(), sqlite_index,
+          entity::EntityMessage::Delete{}
+        };
+        const auto applied{_writer->apply_raft_mutation(version, command_hash, sqlite_index)};
+        if (applied.data_changed)
+        {
+          changed.emplace(request->application_name(), request->key());
+        }
+        response = encode_message(message::DeleteResponse{request->uuid(), applied.success});
+      }
+      else if (const auto* request{dynamic_cast<const message::IncrementalUpdateRequest*>(decoded.get())})
+      {
+        const entity::EntityMessage version{
+          request->uuid(), request->application_name(), request->key(), sqlite_index,
+          entity::EntityMessage::IncrementalUpdate{
+            request->base_message_uuid(), request->atomic_operation(), request->value()
+          }
+        };
+        const auto applied{_writer->apply_raft_mutation(version, command_hash, sqlite_index)};
+        if (applied.data_changed)
+        {
+          changed.emplace(request->application_name(), request->key());
+        }
+        response = encode_message(message::IncrementalUpdateResponse{request->uuid(), applied.success});
+      }
+      else if (const auto* request{dynamic_cast<const message::GetRequest*>(decoded.get())})
+      {
+        const auto result{_writer->apply_raft_get(request->application_name(), request->key(), sqlite_index)};
+        response = encode_message(message::GetResponse{
+          request->uuid(), request->application_name(), request->key(), result.value, std::move(result.versions)
+        });
+        if (response.size() > tcp::kDefaultMaxFrameLength)
+        {
+          throw std::runtime_error{"linearized GET response exceeds the application frame limit"};
+        }
+      }
+      else
+      {
+        throw std::invalid_argument{"unsupported Raft application command"};
+      }
 
-    _last_commit_index.store(log_idx);
-    if (data_changed)
-    {
-      notify_applied();
-    }
-    return nuraft_buffer(response);
+      _last_commit_index.store(log_idx);
+      if (changed)
+      {
+        notify_applied(std::move(changed));
+      }
+      return nuraft_buffer(response);
     }
     catch (...)
     {
@@ -733,7 +742,7 @@ namespace cipple::raft
       install_recovered_snapshot(incoming->image);
       remove_pending_files(_database);
       _last_commit_index.store(static_cast<std::uint64_t>(_writer->raft_applied_index()));
-      notify_applied();
+      notify_applied(std::nullopt);
       return true;
     }
     catch (const std::exception& error)

@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <utility>
 
 namespace cipple::tcp
 {
@@ -11,6 +12,8 @@ namespace cipple::tcp
 
 namespace cipple::entity
 {
+  using ConfigKey = std::pair<std::string, std::string>;
+
   // A missing modification revision denotes a known absence at the observed
   // index. A subscriber with no observation at all holds no StateRevision.
   class StateRevision final

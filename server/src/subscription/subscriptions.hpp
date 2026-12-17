@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "entity/configuration_state.hpp"
 #include "entity/entity_message.hpp"
 #include "protocol/frame_codec.hpp"
 
@@ -31,7 +32,7 @@ namespace cipple::tcp
 
 namespace cipple::server
 {
-  using ConfigKey = std::pair<std::string, std::string>;
+  using entity::ConfigKey;
   struct RelayRecoveryOptions;
 
   // All routing, delivery and ACK state belongs to the server's I/O thread.
@@ -50,7 +51,8 @@ namespace cipple::server
     void unsubscribe(std::uint64_t id, const ConfigKey& key) noexcept;
     void acknowledge(std::uint64_t id, const Uuid& reply_id, bool success);
 
-    void wake() noexcept;
+    void wake(const ConfigKey& key);
+    void wake_all();
     bool has_ready() const noexcept;
     void replay_ready() noexcept;
     void expire() noexcept;
@@ -168,6 +170,7 @@ namespace cipple::server
 
     storage::SqliteStorage& _reader;
     std::unordered_map<ConnectionId, Connection> _connections;
+    std::map<ConfigKey, Recipients> _subscribers;
     std::map<ConfigKey, std::map<std::int64_t, Recipients>> _ready;
     std::map<ConfigKey, std::map<std::uint64_t, Branch>> _branches;
     std::unordered_map<Uuid, Link> _links;

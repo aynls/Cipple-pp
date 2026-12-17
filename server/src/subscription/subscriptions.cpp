@@ -110,6 +110,7 @@ namespace cipple::server
     const auto start{cursor ? *cursor : _reader.journal_watermark()};
     const auto [entry, inserted] = connection.subscriptions.emplace(
       std::move(key), Subscription{start, cursor.has_value(), {}, ++_next_subscription});
+    _subscribers[entry->first].insert(id);
     if (cursor)
     {
       enqueue_replay(id, entry->first, start);
@@ -134,6 +135,14 @@ namespace cipple::server
       if (const auto entry{subscriptions.find(key)}; entry != subscriptions.end())
       {
         auto& subscription{entry->second};
+        if (const auto topic{_subscribers.find(key)}; topic != _subscribers.end())
+        {
+          topic->second.erase(id);
+          if (topic->second.empty())
+          {
+            _subscribers.erase(topic);
+          }
+        }
         cancel_replay(id, entry->first, subscription.cursor);
         recheck_recovery_head(id, subscription);
         _recovery_waiters -= subscription.waiting;
@@ -194,26 +203,28 @@ namespace cipple::server
     enqueue_replay(id, it->first, subscription.cursor);
   }
 
-  void Subscriptions::wake() noexcept
+  void Subscriptions::wake(const ConfigKey& key)
   {
-    for (auto next{_connections.begin()}; next != _connections.end();)
+    const auto topic{_subscribers.find(key)};
+    if (topic == _subscribers.end())
     {
-      const auto& [id, connection] = *next++;
-      try
+      return;
+    }
+    for (const auto id : topic->second)
+    {
+      auto& sub{*find_subscription(id, key)};
+      if (!sub.pending && !sub.queued && !sub.waiting)
       {
-        for (const auto& [key, subscription] : connection.subscriptions)
-        {
-          if (!subscription.pending && !subscription.queued && !subscription.waiting)
-          {
-            enqueue_replay(id, key, subscription.cursor);
-          }
-        }
+        enqueue_replay(id, key, sub.cursor);
       }
-      catch (const std::exception& error)
-      {
-        std::cerr << "Subscription wake failed: " << error.what() << '\n';
-        disconnect(id);
-      }
+    }
+  }
+
+  void Subscriptions::wake_all()
+  {
+    for (const auto& [key, recipients] : _subscribers)
+    {
+      wake(key);
     }
   }
 
