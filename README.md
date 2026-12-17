@@ -1,21 +1,12 @@
 # Cipple++
 
-面向集群的 C++23 配置发布订阅系统。
+Cipple++ 是一个面向集群的 C++23 配置发布订阅系统。每个 `(application, key)` 只有一个当前值。应用订阅后先收到这个值或明确的缺失状态，后续通过长连接接收完整配置。连续写入可以合并，系统不承诺逐次交付中间版本。
 
-Cipple++ 以 `(application, key)` 管理配置：写入、删除和读取都经 Raft 提交，已提交的变更再按键分发给实时或持久订阅者。它关注的不只是保存一个键值，而是配置在集群中的确定性提交、幂等重试与可恢复传播。
-
-## 特性
-
-- **一致的提交与读取**：NuRaft 负责选主和复制；`PUT`、`DELETE` 与 `GET` 都进入 Raft 日志，读取按已提交前缀线性排序。
-- **安全的幂等重试**：写请求按 UUID 去重。结果未知时，使用相同 UUID 和内容重试不会重复应用。
-- **可恢复的订阅**：支持实时订阅和持久订阅；持久订阅用分片内分发序号作为游标，换副本后可续传，历史被裁剪时会明确报告最小可用游标。
-- **静态分片**：按键哈希路由到固定分片；每个分片拥有独立的 Raft 组、日志、快照和恢复过程。
-- **面向扇出的订阅转发**：持久订阅可由内网中的单跳组内转发分担服务端推送压力。
-- **明确的持久化边界**：SQLite 保存应用状态，独立的 Raft 数据库保存成员、日志与压缩边界，快照带校验并可恢复落后副本。
+写入、删除和查询都通过分片内的 NuRaft 组提交。写入支持按修改版本比对和按 UUID 重试。任意副本都可提供已应用的订阅状态。客户端只在内存里维护订阅和回调成功接受的版本，进程重启后由应用重新订阅并向服务端核对。
 
 ## 快速开始
 
-当前交付和验收面向 Windows x64。需要 MSVC C++ 工具集、Windows SDK、CMake 3.28 或更新版本、Ninja、Git、Python 3 启动器 `py`，以及可用的 vcpkg 检出目录。先设置 `VCPKG_ROOT`，再在项目根目录执行：
+在 Windows x64 开发者终端准备 MSVC、Windows SDK、CMake 3.28 或更新版本、Ninja、Git 和可用的 `VCPKG_ROOT`。首次配置会按 `vcpkg.json` 的固定基线构建依赖。详见 [部署与验证](doc/delivery.md)。
 
 ```powershell
 cmake --preset windows-release
@@ -23,59 +14,52 @@ cmake --build --preset windows-release --parallel 6
 ctest --preset windows-release
 ```
 
-首次配置会按 `vcpkg.json` 的固定基线构建 Boost.Asio、NuRaft、SQLite 和 GoogleTest。
-
-### 运行一个单节点示例
-
-在第一个终端启动服务端：
+在第一个终端用新数据库启动单节点。旧版应用库和通信协议与本版本不兼容。
 
 ```powershell
 ./build/windows-release/server/cipple_server.exe 7001 demo.db
 ```
 
-在第二个终端启动持久订阅：
+在第二个终端订阅一个键。新库中先输出 `Subscribed` 和 `<absent>`。按 `Ctrl+C` 可退订。
 
 ```powershell
-./build/windows-release/client/cipple_client.exe --state subscriber.db 127.0.0.1:7001 subscribe demo feature
+./build/windows-release/client/cipple_client.exe 7001 subscribe demo feature
 ```
 
-在第三个终端发布配置：
+在第三个终端执行写入、查询和删除。
 
 ```powershell
-./build/windows-release/client/cipple_client.exe 127.0.0.1:7001 put demo feature 'mode=canary'
-./build/windows-release/client/cipple_client.exe 127.0.0.1:7001 get demo feature
+$client = './build/windows-release/client/cipple_client.exe'
+& $client --if-absent 7001 put demo feature 'mode=canary'
+& $client --verbose 7001 get demo feature
+& $client 7001 delete demo feature
 ```
 
-订阅终端会先输出 `Subscribed`，随后在发布提交并应用后输出 `mode=canary`。按 `Ctrl+C` 可退订；再次使用同一个 `subscriber.db` 启动时，客户端会从已保存的游标之后继续接收。
+`--verbose` 把版本信息写入标准错误，普通 GET 仍只输出值。若要避免覆盖别人的修改，把查询或订阅得到的 `modification revision` 传给 `--if-revision N`。过期版本返回 `Version conflict`。重新启动订阅客户端时，即使离线期间发生过多次写入，也只收到核对时的当前状态。
 
 ## 项目地图
 
-| 路径 | 内容 |
+| 目录 | 内容 |
 | --- | --- |
-| `common/` | 二进制协议、帧编解码、实体消息、TCP 会话与分片路由 |
-| `server/` | 应用服务、Raft 状态机与持久化、SQLite 存储、订阅分发 |
-| `client/` | 命令行客户端、订阅状态库、组内转发端点 |
-| `tests/` | 单元、集成和独立进程黑盒验收测试 |
-| `bench/` | 编解码、提交、扇出和端到端分发延迟测量 |
-| `doc/` | 架构、行为协议、部署与验证文档 |
+| [common](common/) | 配置状态、写入条件、帧协议、TCP 会话和分片路由 |
+| [server](server/) | Raft 状态机、SQLite 存储和按键分发 |
+| [client](client/) | 命令行、[C++ SDK](client/src/client.hpp) 和单跳转发 |
+| [tests](tests/) | 单元、集成和独立进程验收 |
+| [bench](bench/README.md) | 编解码、提交、扇出和端到端收敛测量 |
 
-## 深入阅读
-
-- [架构](doc/architecture.md)：静态分片、提交流程、副本恢复、订阅与部署边界。
-- [行为与协议](doc/behavior.md)：确认语义、重试规则、游标、帧格式和消息字段。
-- [部署与验证](doc/delivery.md)：Windows 构建、三节点集群、静态分片、组内转发和数据文件。
-- [性能测量](bench/README.md)：基准工具的构建、运行和结果解读。
-
-## 当前边界
-
-Cipple++ 是实验项目，不承诺数据格式兼容。Raft 成员集合在部署时固定，当前不支持成员变更；分片数据库绑定规范化布局和分片 ID，布局变化后不能复用旧库。应用协议、Raft RPC 和组内转发在 Windows 上使用未加密 TCP，转发令牌也不是客户端身份认证，因此应部署在可信网络或由外部边界隔离。分片失去多数派时，发布和查询只能重试或超时，副本仍可提供已应用前缀内的订阅。
+[架构](doc/architecture.md) 说明数据如何提交、恢复和分发。[行为与协议](doc/behavior.md) 定义版本、回执和帧字段。[部署与验证](doc/delivery.md) 提供多副本、静态分片和转发的运行示例。
 
 ## 验证
 
-单元与集成测试由 CTest 执行。独立进程黑盒验收会启动真实的服务端和客户端，覆盖单节点、多副本、分片、恢复和订阅行为：
+构建完成后，使用 Python 3 启动器运行三节点演示和独立进程验收。
 
 ```powershell
+./scripts/demo.ps1 -SkipBuild
 py -3 -B tests/acceptance/run_acceptance.py `
   --server build/windows-release/server/cipple_server.exe `
   --client build/windows-release/client/cipple_client.exe
 ```
+
+## 当前边界
+
+Raft 成员与分片布局固定。分片失去多数派时，查询和写入只能重试或超时，订阅仍可观察该副本已应用的状态。服务器保留每个写请求 UUID 的去重结果，记录数随不同请求数增长。应用、Raft 和转发连接使用普通 TCP，适合部署在可信或隔离的网络中。
