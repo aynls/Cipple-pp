@@ -264,6 +264,45 @@ def log_range(path: Path) -> tuple[int, int]:
     return minimum or 0, maximum or 0
 
 
+def checkpoint_restart(cluster: Cluster) -> None:
+    # A bare filename used to leave every numbered copy behind. A sibling
+    # sharing the prefix must not be swept up during startup or compaction.
+    db = cluster.directory / "app.db"
+    notes = cluster.directory / "app.db.snapshot.notes.txt"
+    notes.write_bytes(b"unrelated")
+    initial = put_request(write_id(), APP, b"item", b"first")
+    original_revision = latest_revision = 0
+    for run in range(2):
+        child = cluster.command([str(cluster.server), str(cluster.app_ports[0]), db.name,
+                                 "--bind", "127.0.0.1", "--id", "1", "--snapshot-distance", "16"])
+        cluster.nodes[0] = child
+        assert child.wait_for("Listening on", 10), child.text()
+        with closing(cluster.connect(0)) as conn:
+            result = decode_write(conn.request(initial), PUT_RESPONSE)
+            assert result.status == 1 and result.revision, result
+            if run == 0:
+                original_revision = result.revision
+                update = put_request(write_id(), APP, b"item", b"current")
+                latest_revision = decode_write(conn.request(update), PUT_RESPONSE).revision
+                assert latest_revision > original_revision
+            else:
+                assert result.revision == original_revision, result
+            for _ in range(49):
+                state = decode_get(conn.request(get_request(uuid.uuid4(), APP, b"item")))
+                assert state.value == b"current" and state.modified == latest_revision, state
+
+        applied, index, term, size = rows(db, "SELECT applied_index, snapshot_log_index, snapshot_log_term, "
+                                              "length(snapshot_metadata) FROM raft_state")[0]
+        first, last = log_range(Path(str(db) + ".raft"))
+        assert 0 <= applied - index < 16 and index >= 48 * (run + 1), (index, applied)
+        assert term > 0 and size > 0 and index <= first <= last == applied, (term, size, first, last)
+        assert notes.read_bytes() == b"unrelated"
+        assert list(cluster.directory.glob("*.snapshot.*")) == [notes]
+        cluster.observations.append(f"run {run + 1}, checkpoint {index}, term {term}, "
+                                    f"{size} bytes of metadata, logs {first}..{last}, no snapshot copies")
+        cluster.stop(0)
+
+
 def snapshot_catchup(cluster: Cluster) -> None:
     cluster.start_all()
     leader = cluster.leader()
@@ -282,6 +321,11 @@ def snapshot_catchup(cluster: Cluster) -> None:
     deleted = cluster.request(leader, delete_request(write_id(), APP, removed_key, expected=old_revision))
     deletion_index = decode_write(deleted, DELETE_RESPONSE).revision
     assert deletion_index > stopped_index
+    # Force several logical objects, including data absent from the retained suffix.
+    payload = bytes(range(256)) * 2048
+    large = cluster.request(leader, put_request(write_id(), APP, b"pages", payload))
+    large_index = decode_write(large, PUT_RESPONSE).revision
+    assert large_index > deletion_index
     publisher = cluster.connect(leader)
     try:
         for index in range(160):
@@ -296,11 +340,12 @@ def snapshot_catchup(cluster: Cluster) -> None:
     # Any replica elected after restart must have compacted the deletion itself.
     def compacted(node):
         start, end = log_range(Path(str(cluster.db(node)) + ".raft"))
-        return (start, end) if start > deletion_index else None
+        return (start, end) if start > large_index else None
 
     for node in cluster.nodes:
         remaining = eventually(lambda: compacted(node), f"node {node} retained the deletion at {deletion_index}")
         cluster.observations.append(f"follower stopped at index {stopped_index}, node {node} retained {remaining}")
+    assert not list(cluster.directory.glob("*.snapshot.*")), "ordinary compaction left a database copy"
 
     # Establish a live subscription before snapshot installation can start. No
     # entry in the remaining tail will ever mention removed_key again.
@@ -323,6 +368,11 @@ def snapshot_catchup(cluster: Cluster) -> None:
 
     applied = eventually(lambda: cluster.committed_index(follower, final), "follower did not install snapshot and apply tail")
     assert applied == expected, (applied, expected)
+    eventually(lambda: not list(cluster.directory.glob("*.snapshot.*")), "transfer files were not released")
+    assert rows(cluster.db(follower),
+                "SELECT modification_revision, value FROM configuration WHERE application_name=? AND key=?",
+                (APP, b"pages")) == [(large_index, payload)]
+    cluster.observations.append(f"restored {len(payload)} bytes from index {large_index}, no transfer files remain")
     assert rows(cluster.db(follower),
                 "SELECT modification_revision, value FROM configuration WHERE application_name=? AND key=?",
                 (APP, b"batch")) == [(expected, b"159")]
@@ -354,12 +404,13 @@ def snapshot_catchup(cluster: Cluster) -> None:
     assert cluster.committed_index(elected, seed) == seed_index
     current = decode_get(cluster.request(elected, get_request(uuid.uuid4(), APP, b"batch")))
     assert current.modified == expected and current.value == b"159", current
+    assert not list(cluster.directory.glob("*.snapshot.*")), "restart recreated a database copy"
 
 
 def run_raft(server: Path, client: Path, work: Path, env: dict[str, str]) -> list[dict]:
     cases = []
     for name, run in (("raft_failover", failover), ("raft_expired_retry", expired_retry),
-                      ("raft_snapshot_catchup", snapshot_catchup)):
+                      ("raft_checkpoint_restart", checkpoint_restart), ("raft_snapshot_catchup", snapshot_catchup)):
         cluster = Cluster(server, client, work / name, env)
         status, detail = "pass", "通过"
         try:
