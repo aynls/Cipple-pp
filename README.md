@@ -8,7 +8,9 @@ Cipple++ 是一个面向集群的 C++23 配置发布订阅系统。每个 `(appl
 
 ## 快速开始
 
-在 Windows x64 开发者终端准备 MSVC、Windows SDK、CMake 3.28 或更新版本、Ninja、Git 和可用的 `VCPKG_ROOT`。首次配置会按 `vcpkg.json` 的固定基线构建依赖。详见 [部署与验证](doc/delivery.md)。
+已有发布包时，解压后直接在根目录运行 `./bin/cipple_server.exe 7001 demo.db`。命令行客户端位于 `./bin/cipple_client.exe`。两个程序都支持 `--help`。包内包含独立的 C++23 SDK 和 [CMake 示例](examples/sdk/main.cpp)。
+
+从源码构建时，在 Windows x64 开发者终端准备 MSVC、Windows SDK、CMake 3.28 或更新版本、Ninja、Git 和可用的 `VCPKG_ROOT`。首次配置会按 `vcpkg.json` 的固定基线构建依赖。详见[构建与交付](doc/delivery.md)。
 
 ```powershell
 cmake --preset windows-release
@@ -49,7 +51,7 @@ $client = './build/windows-release/client/cipple_client.exe'
 | [tests](tests/) | 单元、集成和独立进程验收 |
 | [bench](bench/README.md) | 编解码、提交、扇出和端到端收敛测量 |
 
-[架构](doc/architecture.md) 说明数据如何提交、恢复和分发。[行为与协议](doc/behavior.md) 定义版本、回执和帧字段。[部署与验证](doc/delivery.md) 提供多副本、静态分片和转发的运行示例。
+[架构](doc/architecture.md) 说明数据如何提交、恢复和分发。[行为与协议](doc/behavior.md) 定义版本、回执和帧字段。[运行指南](doc/operations.md) 提供多副本、静态分片和转发的运行示例。
 
 ## 验证
 
@@ -62,8 +64,12 @@ py -3 -B tests/acceptance/run_acceptance.py `
   --client build/windows-release/client/cipple_client.exe
 ```
 
+发布包可用 `cmake --build --preset windows-release --target package` 生成。用 `py -3 -B tests/acceptance/verify_package.py build/windows-release/Cipple-windows-x64-Release.zip` 校验压缩包并编译运行包内示例。
+
 ## 当前边界
 
 Raft 成员与分片布局固定。分片失去多数派时，查询和写入只能重试或超时，订阅仍可观察该副本已应用的状态。应用、Raft 和转发连接使用普通 TCP，适合部署在可信或隔离的网络中。
+
+每个分片默认最多保存 65,536 条当前配置，共 256 MiB。服务端限制接入连接和订阅总数，SDK 限制期望订阅和待响应请求。日志按条数或字节量压缩，SQLite 长读阻碍 WAL 回收时会暂停接收新日志。运行参数和磁盘预留见[运行指南](doc/operations.md#配置容量和节点间通信)。
 
 客户端和集群需保持时钟同步。写请求的有效期从 UUIDv7 中的创建时间算起，超时重试不会续期。服务端拒绝过期请求，并在写入时分批清理去重记录。结果未知且窗口已过时，先用 GET 核对当前配置。详见[写入和重试](doc/behavior.md#配置与写入)。

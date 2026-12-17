@@ -1,0 +1,52 @@
+# Cipple++ · Windows x64
+
+这是一套按键发布和订阅配置的程序。你可以直接运行 `bin` 里的服务端和命令行客户端。每次订阅先核对当前值，后续推送完整状态，连续写入可以合并。请使用新数据库，在可信网络内运行。
+
+## 第一次运行
+
+在解压目录打开 PowerShell，启动本机服务。先确认 7001 端口可用。
+
+```powershell
+./bin/cipple_server.exe 7001 demo.db
+```
+
+另开一个终端订阅。新库会先输出 `Subscribed` 和 `<absent>`。按 Ctrl+C 可以退订。
+
+```powershell
+./bin/cipple_client.exe 7001 subscribe demo feature
+```
+
+在第三个终端发布、查询和删除。订阅终端会依次观察到配置值和缺失。
+
+```powershell
+./bin/cipple_client.exe 7001 put demo feature 'mode=canary'
+./bin/cipple_client.exe --verbose 7001 get demo feature
+./bin/cipple_client.exe 7001 delete demo feature
+```
+
+重新启动服务时保留原来的 `demo.db`、`demo.db.raft` 和关联文件。请勿把其他节点的同名文件混在一起。运行 `./bin/cipple_server.exe --help` 和 `./bin/cipple_client.exe --help` 可查看完整参数。
+
+## C++ 客户端
+
+使用安装了 CMake 3.28 或更高版本及 Ninja 的 x64 MSVC 开发者 PowerShell。示例直接读取本机 7001 端口的 `demo/feature`，收到首个状态后退出。预编译库与应用需要使用相同的构建配置和静态运行库。
+
+```powershell
+cmake -S examples/sdk -B out/sdk -G Ninja "-DCMAKE_PREFIX_PATH=$PWD" -DCMAKE_BUILD_TYPE=@CMAKE_BUILD_TYPE@
+cmake --build out/sdk
+./out/sdk/read_feature.exe 7001
+```
+
+在自己的项目中使用 `find_package(Cipple CONFIG REQUIRED)` 并链接 `Cipple::client`。包内已包含相应的 Boost 头文件，避免在同一工程中混用其他版本。代码见 [main.cpp](examples/sdk/main.cpp)，调用约定见 [SDK 行为](doc/behavior.md#sdk-调用和资源)。
+
+## 集群和验收
+
+[运行指南](doc/operations.md) 说明三节点组网、静态分片、转发、容量和恢复。[协议说明](doc/behavior.md) 介绍写入条件、UUIDv7 重试窗口和订阅确认。
+
+安装了 Python 3 启动器时，还可以在解压目录运行三节点演示和独立进程验收。脚本会使用临时目录并打印结果路径。
+
+```powershell
+py -3 -B scripts/demo.py --server bin/cipple_server.exe --client bin/cipple_client.exe
+py -3 -B tests/acceptance/run_acceptance.py --server bin/cipple_server.exe --client bin/cipple_client.exe
+```
+
+`bin/cipple_bench.exe` 和 `bench/wire_driver.py` 用于性能测量。第三方许可和 NuRaft 修改见 `licenses` 目录。

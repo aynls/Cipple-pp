@@ -20,6 +20,9 @@ install(FILES ports/nuraft/bound-rpc-sessions.patch ports/nuraft/fix-build-compa
 
 install(TARGETS cipple_client cipple_server cipple_bench RUNTIME DESTINATION bin)
 install(FILES examples/sdk/CMakeLists.txt examples/sdk/main.cpp DESTINATION examples/sdk)
+configure_file(cmake/package-readme.md.in "${CMAKE_CURRENT_BINARY_DIR}/README.md" @ONLY)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/README.md" DESTINATION .)
+install(FILES doc/operations.md doc/behavior.md DESTINATION doc)
 install(FILES scripts/demo.py DESTINATION scripts)
 install(FILES bench/wire_driver.py DESTINATION bench)
 install(FILES tests/acceptance/run_acceptance.py DESTINATION tests/acceptance)
