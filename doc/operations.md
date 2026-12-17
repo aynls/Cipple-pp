@@ -70,7 +70,7 @@ FROM raft_state WHERE id = 1;
 
 ## 三节点示例
 
-单节点省略 `--peers` 和 `--raft-port` 即可运行，默认节点 ID 为 1。非分片多机部署用 `--bind` 选择应用监听地址，用 `--raft-port` 指定节点间端口。绑定地址无法作为其他节点可访问的单播 IPv4 时，用 `--raft-host` 声明 Raft 地址。多节点默认使用 125 毫秒心跳和 1000 至 1800 毫秒选举超时。
+单节点省略 `--peers` 和 `--raft-port` 即可运行，默认节点 ID 为 1。非分片多机部署用 `--bind` 选择应用监听地址，用 `--raft-port` 指定节点间端口。绑定地址无法作为其他节点可访问的单播 IPv4 时，用 `--raft-host` 声明 Raft 地址。每个节点的 ID 和 Raft 端点在组内须唯一。分片表和 Raft 成员都使用单播 IPv4 数字地址和 1 至 65535 的端口。只有无需建立复制连接的单节点可以将本地 Raft 端口设为 0。多节点默认使用 125 毫秒心跳和 1000 至 1800 毫秒选举超时。
 
 运行 `py -3 -B scripts/demo.py --server bin/cipple_server.exe --client bin/cipple_client.exe` 可验证三节点发布、离线删除和重新订阅。手动启动时，三个命令各在一个终端运行。应用端口为 7001 至 7003，节点间 Raft 端口为 7101 至 7103。`--peers` 只列其他成员，指定该选项时也要给出 `--raft-port`。
 

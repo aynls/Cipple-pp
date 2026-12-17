@@ -3,6 +3,7 @@
 #include "binary/buffer_writer.hpp"
 #include "raft/raft_persistence.hpp"
 #include "raft/sha256.hpp"
+#include "tcp/cluster_endpoint.hpp"
 
 #include <libnuraft/asio_service.hxx>
 
@@ -32,7 +33,7 @@ namespace cipple::raft
       for (const auto& member : state.members())
       {
         writer.write_i32(member.id);
-        writer.write_string(member.endpoint);
+        writer.write_string(tcp::format_cluster_endpoint(member.endpoint));
       }
       const auto digest{sha256(writer.bytes())};
       return {reinterpret_cast<const char*>(digest.data()), digest.size()};

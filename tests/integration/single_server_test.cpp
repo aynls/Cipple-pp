@@ -26,6 +26,7 @@
 #include "protocol/subscription/subscribe_response.hpp"
 #include "raft/configuration_machine.hpp"
 #include "raft/raft_node.hpp"
+#include "raft/raft_options.hpp"
 #include "server.hpp"
 #include "storage/sqlite_storage.hpp"
 #include "subscription/subscriptions.hpp"
@@ -60,7 +61,7 @@ namespace
     {
       RaftOptions options;
       options.node_id = 1;
-      options.members = {{1, "127.0.0.1:0"}};
+      options.members = {{1, {asio::ip::address_v4::loopback(), 0}}};
       options.snapshot_distance = distance;
       return Server::start(_io, {asio::ip::address_v4::loopback(), 0}, _db, std::move(options), {}, {}, limits);
     }
@@ -211,7 +212,7 @@ namespace
     using namespace std::chrono_literals;
     using cipple::raft::ConfigurationMachine;
     using cipple::raft::Response;
-    const RaftOptions options{1, {{1, "127.0.0.1:0"}}, _directory / "log.db"};
+    const RaftOptions options{1, {{1, {asio::ip::address_v4::loopback(), 0}}}, _directory / "log.db"};
     const auto machine{std::make_shared<ConfigurationMachine>(_db, ConfigurationMachine::AppliedHandler{})};
     cipple::raft::RaftNode node{options, machine};
     const auto submit{[&](const auto& command)

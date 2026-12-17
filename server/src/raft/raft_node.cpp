@@ -3,6 +3,7 @@
 #include "binary/buffer_writer.hpp"
 #include "protocol/frame_codec.hpp"
 #include "raft/configuration_machine.hpp"
+#include "raft/raft_options.hpp"
 #include "raft/raft_persistence.hpp"
 #include "raft/rpc_options.hpp"
 #include "storage/sqlite_storage.hpp"
@@ -21,7 +22,6 @@
 #include <libnuraft/snapshot_sync_req.hxx>
 #include <libnuraft/state_machine.hxx>
 
-#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -86,28 +86,6 @@ namespace cipple::raft
     }
   }
 
-  std::size_t RaftOptions::incoming_session_limit() const noexcept
-  {
-    return max_incoming_sessions.value_or(std::max<std::size_t>(8, members.size() * 2));
-  }
-
-  void RaftOptions::validate() const
-  {
-    configuration_limits.validate();
-    if (snapshot_distance <= 0)
-    {
-      throw std::invalid_argument{"Raft snapshot distance must be positive"};
-    }
-    if (!rpc_timeout_ms || !incoming_session_limit())
-    {
-      throw std::invalid_argument{"Raft RPC timeout and connection limit must be positive"};
-    }
-    if (!members.empty() && incoming_session_limit() < members.size() - 1)
-    {
-      throw std::invalid_argument{"Raft connection limit must allow a connection from every other member"};
-    }
-  }
-
   class RaftNode::Impl
   {
   public:
@@ -119,7 +97,6 @@ namespace cipple::raft
       {
         throw std::invalid_argument{"RaftNode needs a state machine"};
       }
-      options.validate();
       if (options.configuration_limits != state_machine->reader().limits())
       {
         throw std::invalid_argument{"Raft and state-machine configuration limits must agree"};

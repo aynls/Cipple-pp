@@ -3,6 +3,7 @@ add_library(cipple_server_lib STATIC
         src/server_limits.cpp
         src/raft/configuration_machine.cpp
         src/raft/raft_node.cpp
+        src/raft/raft_options.cpp
         src/raft/raft_persistence.cpp
         src/raft/rpc_options.cpp
         src/raft/sha256.cpp

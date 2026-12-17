@@ -1,6 +1,6 @@
 #include "sharding/shard_layout.hpp"
 
-#include <boost/asio/ip/address_v4.hpp>
+#include "tcp/cluster_endpoint.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -81,47 +81,17 @@ namespace cipple::sharding
       return value;
     }
 
-    bool is_unicast_ipv4(const boost::asio::ip::address_v4& address) noexcept
-    {
-      const auto value{address.to_uint()};
-      return !address.is_unspecified() && !address.is_multicast() && (value & 0xFF000000U) != 0 &&
-             (value & 0xF0000000U) != 0xF0000000U;
-    }
-
     boost::asio::ip::tcp::endpoint parse_endpoint(const std::string_view text, const std::filesystem::path& path,
                                                   const std::size_t line)
     {
-      const auto colon{text.find(':')};
-      if (colon == std::string_view::npos || colon == 0 || colon + 1 == text.size() ||
-          text.find(':', colon + 1) != std::string_view::npos)
+      try
       {
-        fail_line(path, line, "endpoint must have the form IPv4:port: '" + std::string{text} + '\'');
+        return tcp::parse_cluster_endpoint(text);
       }
-
-      const std::string host{text.substr(0, colon)};
-      boost::system::error_code error;
-      const auto address{boost::asio::ip::make_address_v4(host, error)};
-      if (error)
+      catch (const std::invalid_argument& error)
       {
-        fail_line(path, line, "endpoint host is not numeric IPv4: '" + std::string{text} + '\'');
+        fail_line(path, line, error.what());
       }
-      if (!is_unicast_ipv4(address))
-      {
-        fail_line(path, line, "endpoint host is not unicast IPv4: '" + std::string{text} + '\'');
-      }
-
-      const auto port{parse_integer<std::uint32_t>(text.substr(colon + 1), 1U, 65535U, "endpoint port", path, line)};
-      return {address, static_cast<std::uint16_t>(port)};
-    }
-
-    std::string canonical_endpoint(const boost::asio::ip::tcp::endpoint& endpoint)
-    {
-      return endpoint.address().to_string() + ':' + std::to_string(endpoint.port());
-    }
-
-    std::uint64_t endpoint_key(const boost::asio::ip::tcp::endpoint& endpoint) noexcept
-    {
-      return (static_cast<std::uint64_t>(endpoint.address().to_v4().to_uint()) << 16U) | endpoint.port();
     }
 
     std::string make_identity(const std::vector<Shard>& shards)
@@ -136,9 +106,9 @@ namespace cipple::sharding
           identity += ' ';
           identity += std::to_string(member.id);
           identity += ' ';
-          identity += canonical_endpoint(member.application);
+          identity += tcp::format_cluster_endpoint(member.application);
           identity += ' ';
-          identity += canonical_endpoint(member.raft);
+          identity += tcp::format_cluster_endpoint(member.raft);
           identity += '\n';
         }
       }
@@ -192,7 +162,7 @@ namespace cipple::sharding
 
     std::vector<LayoutRow> rows;
     std::map<std::pair<std::uint32_t, std::int32_t>, std::size_t> member_lines;
-    std::map<std::uint64_t, std::size_t> endpoint_lines;
+    std::map<boost::asio::ip::tcp::endpoint, std::size_t> endpoint_lines;
     std::string raw_line;
     std::size_t line_number{0};
     while (std::getline(input, raw_line))
@@ -230,11 +200,10 @@ namespace cipple::sharding
       }
       for (const auto& endpoint : {member.application, member.raft})
       {
-        const auto key{endpoint_key(endpoint)};
-        if (const auto [it, inserted]{endpoint_lines.emplace(key, line_number)}; !inserted)
+        if (const auto [it, inserted]{endpoint_lines.emplace(endpoint, line_number)}; !inserted)
         {
           fail_line(path, line_number,
-                    "duplicate endpoint " + canonical_endpoint(endpoint) + " (first defined on line " +
+                    "duplicate endpoint " + tcp::format_cluster_endpoint(endpoint) + " (first defined on line " +
                         std::to_string(it->second) + ')');
         }
       }

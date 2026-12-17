@@ -9,7 +9,6 @@
 #endif
 #include <windows.h>
 
-#include <algorithm>
 #include <chrono>
 #include <iostream>
 #include <mutex>
@@ -37,6 +36,7 @@
 #include "protocol/subscription/unsubscribe_response.hpp"
 #include "raft/configuration_machine.hpp"
 #include "raft/raft_node.hpp"
+#include "raft/raft_options.hpp"
 #include "raft/raft_persistence.hpp"
 #include "sharding/shard_layout.hpp"
 #include "storage/sqlite_storage.hpp"
@@ -138,12 +138,7 @@ namespace cipple::server
       options.members.reserve(shard->members.size());
       for (const auto& member : shard->members)
       {
-        options.members.push_back({member.id, member.raft.address().to_string() + ':' +
-          std::to_string(member.raft.port())});
-      }
-      if (std::ranges::find(options.members, options.node_id, &raft::RaftMember::id) == options.members.end())
-      {
-        throw std::invalid_argument{"Raft node id is not a member of the owned shard"};
+        options.members.push_back({member.id, member.raft});
       }
       options.shard_binding = raft::ShardBinding{ownership.shard_id, ownership.layout->identity()};
     }

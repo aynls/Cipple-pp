@@ -54,10 +54,32 @@ namespace
       std::filesystem::temp_directory_path() / ("cipple-raft-storage-" + cipple::Uuid::generate().to_string())
     };
     static constexpr std::int64_t kDatabaseId{-7};
+    const boost::asio::ip::address_v4 _host{boost::asio::ip::address_v4::loopback()};
     const RaftOptions _options{
-      1, {{1, "127.0.0.1:7101"}, {2, "127.0.0.1:7102"}, {3, "127.0.0.1:7103"}}, _directory / "log.db"
+      1, {{1, {_host, 7101}}, {2, {_host, 7102}}, {3, {_host, 7103}}}, _directory / "log.db"
     };
   };
+
+  TEST_F(RaftPersistenceTest, RequiresUniqueUnicastMembersIncludingThisNodeBeforeOpeningFiles)
+  {
+    auto invalid{_options};
+    invalid.node_id = 4;
+    EXPECT_THROW(invalid.validate(), std::invalid_argument);
+    invalid.node_id = 1;
+    invalid.members[1].id = 1;
+    EXPECT_THROW(invalid.validate(), std::invalid_argument);
+    invalid.members[1].id = 2;
+    invalid.members[1].endpoint = invalid.members[0].endpoint;
+    EXPECT_THROW(invalid.validate(), std::invalid_argument);
+    invalid.members[1].endpoint.port(0);
+    EXPECT_THROW(invalid.validate(), std::invalid_argument);
+    invalid.members[1].endpoint = {boost::asio::ip::address_v4::any(), 7102};
+    EXPECT_THROW((RaftStateManager{invalid, kDatabaseId}), std::invalid_argument);
+    EXPECT_FALSE(std::filesystem::exists(_options.database));
+    invalid.members.resize(1);
+    invalid.members.front().endpoint.port(0);
+    EXPECT_NO_THROW(invalid.validate());
+  }
 
   TEST_F(RaftPersistenceTest, RejectsAnApplicationDatabaseFromADifferentReplica)
   {

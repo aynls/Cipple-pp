@@ -19,9 +19,10 @@
 #include <utility>
 #include <vector>
 
-#include "raft/raft_node.hpp"
+#include "raft/raft_options.hpp"
 #include "server.hpp"
 #include "sharding/shard_layout.hpp"
+#include "tcp/cluster_endpoint.hpp"
 
 namespace
 {
@@ -57,21 +58,6 @@ namespace
     return number;
   }
 
-  asio::ip::address_v4 raft_host(const std::string_view value)
-  {
-    const auto host{asio::ip::make_address_v4(value)};
-    if (host.is_unspecified() || host.is_multicast() || host == asio::ip::address_v4::broadcast())
-    {
-      throw std::invalid_argument{"Raft members require a unicast IPv4 address"};
-    }
-    return host;
-  }
-
-  std::string address(const asio::ip::address_v4 host, const std::uint16_t port)
-  {
-    return host.to_string() + ':' + std::to_string(port);
-  }
-
   void parse_peers(std::string_view value, std::vector<RaftMember>& members)
   {
     for (;;)
@@ -79,48 +65,17 @@ namespace
       const auto comma{value.find(',')};
       const auto peer{value.substr(0, comma)};
       const auto at{peer.find('@')};
-      const auto colon{peer.rfind(':')};
-      if (at == std::string_view::npos || colon == std::string_view::npos || colon <= at + 1)
+      if (at == std::string_view::npos)
       {
         throw std::invalid_argument{"peer must use id@ipv4:raft-port"};
       }
       const auto id{parse_integer<std::int32_t>(peer.substr(0, at), "peer id")};
-      const auto host{raft_host(peer.substr(at + 1, colon - at - 1))};
-      const auto port{parse_integer<std::uint16_t>(peer.substr(colon + 1), "peer Raft port")};
-      if (id <= 0 || port == 0)
-      {
-        throw std::invalid_argument{"peer id and port must be positive"};
-      }
-      members.push_back({id, address(host, port)});
+      members.push_back({id, cipple::tcp::parse_cluster_endpoint(peer.substr(at + 1))});
       if (comma == std::string_view::npos)
       {
         return;
       }
       value.remove_prefix(comma + 1);
-    }
-  }
-
-  void add_local_member(cipple::raft::RaftOptions& options, const asio::ip::address_v4 host,
-                        const std::uint16_t port)
-  {
-    if (options.node_id <= 0)
-    {
-      throw std::invalid_argument{"node id must be positive"};
-    }
-    if (!options.members.empty() && port == 0)
-    {
-      throw std::invalid_argument{"--raft-port is required with --peers"};
-    }
-    options.members.push_back({options.node_id, address(host, port)});
-    for (auto member{options.members.begin()}; member != options.members.end(); ++member)
-    {
-      if (std::any_of(options.members.begin(), member, [&](const auto& earlier)
-      {
-        return earlier.id == member->id || earlier.endpoint == member->endpoint;
-      }))
-      {
-        throw std::invalid_argument{"Raft membership contains a duplicate id or endpoint"};
-      }
     }
   }
 }
@@ -180,7 +135,7 @@ int main(const int argc, char** argv)
       }
       else if (flag == "--raft-host")
       {
-        advertised_host = raft_host(value);
+        advertised_host = asio::ip::make_address_v4(value);
       }
       else if (flag == "--peers")
       {
@@ -310,12 +265,16 @@ int main(const int argc, char** argv)
         throw std::invalid_argument{"--raft-host is required when the application bind has no IPv4 address"};
       }
       const auto host{advertised_host ? *advertised_host
-        : bind.is_v4() && !bind.is_unspecified() ? raft_host(bind.to_string()) : asio::ip::address_v4::loopback()};
+        : bind.is_v4() && !bind.is_unspecified() ? bind.to_v4() : asio::ip::address_v4::loopback()};
       if (port != 0 && raft_port == port)
       {
         throw std::invalid_argument{"application and Raft ports must be different"};
       }
-      add_local_member(options, host, raft_port.value_or(0));
+      if (!options.members.empty() && !raft_port.value_or(0))
+      {
+        throw std::invalid_argument{"--raft-port is required with --peers"};
+      }
+      options.members.push_back({options.node_id, {host, raft_port.value_or(0)}});
     }
 
     asio::io_context context;

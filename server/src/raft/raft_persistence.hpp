@@ -1,6 +1,6 @@
 #pragma once
 
-#include "raft/raft_node.hpp"
+#include "raft/raft_options.hpp"
 
 #include <libnuraft/log_store.hxx>
 #include <libnuraft/state_mgr.hxx>
@@ -8,9 +8,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
-#include <mutex>
 #include <optional>
-#include <string>
 #include <vector>
 
 namespace cipple::raft
@@ -97,7 +95,6 @@ namespace cipple::raft
 
     void check_config(const nuraft::cluster_config& config) const;
 
-    const std::string& self_endpoint() const noexcept;
     std::uint16_t self_port() const noexcept;
     const std::vector<RaftMember>& members() const noexcept;
 
@@ -106,7 +103,6 @@ namespace cipple::raft
     nuraft::ptr<RaftLogStore> _log_store;
     std::int32_t _node_id;
     std::vector<RaftMember> _members;
-    std::string _self_endpoint;
     std::uint16_t _self_port{0};
   };
 }

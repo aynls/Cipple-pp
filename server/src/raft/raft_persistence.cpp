@@ -2,6 +2,7 @@
 
 #include "raft/rpc_options.hpp"
 #include "storage/sqlite.hpp"
+#include "tcp/cluster_endpoint.hpp"
 
 #include <libnuraft/buffer.hxx>
 #include <libnuraft/cluster_config.hxx>
@@ -9,19 +10,18 @@
 #include <libnuraft/srv_config.hxx>
 #include <libnuraft/srv_state.hxx>
 
-#include <boost/asio/ip/address_v4.hpp>
 #include <sqlite3.h>
 
 #include <algorithm>
-#include <cctype>
 #include <cstring>
 #include <exception>
 #include <filesystem>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <optional>
-#include <set>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -79,116 +79,6 @@ namespace cipple::raft
         throw std::runtime_error{std::string{"Negative Raft "} + name + " in SQLite database"};
       }
       return static_cast<nuraft::ulong>(value);
-    }
-
-    struct ParsedEndpoint
-    {
-      std::string host;
-      std::uint16_t port{0};
-      std::string endpoint;
-    };
-
-    ParsedEndpoint parse_ipv4_endpoint(const std::string& endpoint, const bool allow_zero_port)
-    {
-      const auto colon{endpoint.rfind(':')};
-      if (colon == std::string::npos || colon == 0 || colon + 1 == endpoint.size())
-      {
-        throw std::invalid_argument{"Raft endpoint must have numeric IPv4 host and port: " + endpoint};
-      }
-      const std::string host{endpoint.substr(0, colon)};
-      if (host.find(':') != std::string::npos)
-      {
-        throw std::invalid_argument{"Raft Windows listener supports numeric IPv4 endpoints only: " + endpoint};
-      }
-      const std::string port_text{endpoint.substr(colon + 1)};
-      if (!std::all_of(port_text.begin(), port_text.end(), [](const unsigned char ch) {
-            return std::isdigit(ch) != 0;
-          }))
-      {
-        throw std::invalid_argument{"Raft endpoint port is not numeric: " + endpoint};
-      }
-      std::uint64_t port{0};
-      for (const char ch : port_text)
-      {
-        port = port * 10 + static_cast<std::uint64_t>(ch - '0');
-        if (port > 65535)
-        {
-          throw std::invalid_argument{"Raft endpoint port is outside 0-65535: " + endpoint};
-        }
-      }
-      if (port == 0 && !allow_zero_port)
-      {
-        throw std::invalid_argument{"Raft port 0 is allowed only in a single-node configuration: " + endpoint};
-      }
-
-      boost::system::error_code error;
-      const auto address{boost::asio::ip::make_address_v4(host, error)};
-      if (error)
-      {
-        throw std::invalid_argument{"Raft endpoint host is not numeric IPv4: " + endpoint};
-      }
-
-      ParsedEndpoint parsed;
-      parsed.host = address.to_string();
-      parsed.port = static_cast<std::uint16_t>(port);
-      parsed.endpoint = parsed.host + ':' + std::to_string(parsed.port);
-      return parsed;
-    }
-
-    struct CanonicalMembers
-    {
-      std::vector<RaftMember> members;
-      std::string self_endpoint;
-      std::uint16_t self_port{0};
-    };
-
-    CanonicalMembers canonicalize_members(const RaftOptions& options)
-    {
-      if (options.node_id <= 0)
-      {
-        throw std::invalid_argument{"Raft node id must be positive"};
-      }
-      if (options.members.empty())
-      {
-        throw std::invalid_argument{"Raft fixed membership must not be empty"};
-      }
-
-      CanonicalMembers result;
-      const bool allow_zero_port{options.members.size() == 1};
-      std::set<std::int32_t> ids;
-      std::set<std::string> endpoints;
-      bool found_self{false};
-      for (const auto& member : options.members)
-      {
-        if (member.id <= 0)
-        {
-          throw std::invalid_argument{"Raft member id must be positive"};
-        }
-        if (!ids.insert(member.id).second)
-        {
-          throw std::invalid_argument{"Duplicate Raft member id " + std::to_string(member.id)};
-        }
-        const auto parsed{parse_ipv4_endpoint(member.endpoint, allow_zero_port)};
-        if (!endpoints.insert(parsed.endpoint).second)
-        {
-          throw std::invalid_argument{"Duplicate Raft member endpoint " + parsed.endpoint};
-        }
-        result.members.push_back({member.id, parsed.endpoint});
-        if (member.id == options.node_id)
-        {
-          found_self = true;
-          result.self_endpoint = parsed.endpoint;
-          result.self_port = parsed.port;
-        }
-      }
-      if (!found_self)
-      {
-        throw std::invalid_argument{"Raft fixed membership does not contain node " + std::to_string(options.node_id)};
-      }
-      std::sort(result.members.begin(), result.members.end(), [](const RaftMember& left, const RaftMember& right) {
-        return left.id < right.id;
-      });
-      return result;
     }
 
     void put_meta_integer(sqlite3* db, const std::string_view key, const std::int64_t value)
@@ -279,14 +169,6 @@ namespace cipple::raft
         throw std::runtime_error{"Raft SQLite metadata has non-text value for " + std::string{key}};
       }
       return statement.text(0);
-    }
-
-    void validate_shard_binding(const std::optional<ShardBinding>& binding)
-    {
-      if (binding && binding->layout_identity.empty())
-      {
-        throw std::invalid_argument{"Raft shard layout identity must not be empty"};
-      }
     }
 
     void validate_persisted_shard_binding(sqlite3* db, const std::optional<ShardBinding>& requested)
@@ -388,7 +270,7 @@ namespace cipple::raft
         {
           throw std::runtime_error{"Raft cluster config contains a null server"};
         }
-        if (member == members.end() || server->get_id() != member->id || server->get_endpoint() != member->endpoint)
+        if (server->get_id() != member->id || server->get_endpoint() != tcp::format_cluster_endpoint(member->endpoint))
         {
           throw std::runtime_error{"Raft cluster config differs from the requested fixed membership or endpoints"};
         }
@@ -963,11 +845,10 @@ namespace cipple::raft
   RaftStateManager::RaftStateManager(const RaftOptions& options, const std::int64_t database_id)
     : _node_id{options.node_id}
   {
-    validate_shard_binding(options.shard_binding);
-    const auto canonical{canonicalize_members(options)};
-    _members = canonical.members;
-    _self_endpoint = canonical.self_endpoint;
-    _self_port = canonical.self_port;
+    options.validate();
+    _members = options.members;
+    std::ranges::sort(_members, {}, &RaftMember::id);
+    _self_port = std::ranges::find(_members, _node_id, &RaftMember::id)->endpoint.port();
     _database = std::make_shared<RaftDatabase>(options.database);
 
     {
@@ -992,7 +873,8 @@ namespace cipple::raft
         nuraft::cluster_config initial;
         for (const auto& member : _members)
         {
-          initial.get_servers().push_back(nuraft::cs_new<nuraft::srv_config>(member.id, member.endpoint));
+          initial.get_servers().push_back(nuraft::cs_new<nuraft::srv_config>(
+            member.id, tcp::format_cluster_endpoint(member.endpoint)));
         }
         auto serialized{initial.serialize()};
         put_meta_blob(db, kClusterConfigKey, *serialized);
@@ -1085,11 +967,6 @@ namespace cipple::raft
   void RaftStateManager::check_config(const nuraft::cluster_config& config) const
   {
     (void)checked_config(*config.serialize(), _members);
-  }
-
-  const std::string& RaftStateManager::self_endpoint() const noexcept
-  {
-    return _self_endpoint;
   }
 
   std::uint16_t RaftStateManager::self_port() const noexcept

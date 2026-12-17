@@ -118,13 +118,22 @@ def _cli_options(server_bin: Path, client_bin: Path, env: dict[str, str], work: 
             commands.append(command)
             assert code == 1 and "Listening on" not in out and error, (flag, code, out, error)
             observations.append(error.strip())
-        assert not list(work.glob("rejected.db*")), "invalid limits left a database behind"
+        for flags in (["--raft-host", "240.0.0.1"],
+                      ["--raft-port", "7101", "--peers", "2@0.0.0.1:7102"],
+                      ["--raft-port", "7101", "--peers", "2@127.0.0.1:65536"],
+                      ["--raft-port", "7101", "--peers", "2@127.0.0.1:07101"],
+                      ["--raft-port", "7101", "--peers", "1@127.0.0.1:7102"]):
+            code, out, error, command = _cli(server_bin, ["0", "rejected.db", *flags], env, work, timeout=3)
+            commands.append(command)
+            assert code == 1 and "Listening on" not in out and error, (flags, code, out, error)
+            observations.append(error.strip())
+        assert not list(work.glob("rejected.db*")), "invalid startup arguments left a database behind"
         code, out, error, command = _cli(client_bin, ["--timeout-ms", "0", "1", "get", "app", "key"], env, work)
         commands.append(command)
         assert code == 2 and "positive" in error, (code, out, error)
     except (AssertionError, OSError):
         return _case("cli_options", "fail", traceback.format_exc(), commands, observations)
-    return _case("cli_options", "pass", "帮助命令成功，非法限额和超时在启动前被拒绝。", commands, observations)
+    return _case("cli_options", "pass", "帮助命令成功，非法限额、超时和成员配置在启动前被拒绝。", commands, observations)
 
 
 def _cli_unicode(server_bin: Path, client_bin: Path, env: dict[str, str], work: Path) -> dict:
