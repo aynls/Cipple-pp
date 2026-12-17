@@ -61,7 +61,8 @@ namespace
     }
     for (const auto result : {WriteResult{}, WriteResult{WriteStatus::kApplied, 42},
                               WriteResult{WriteStatus::kVersionConflict}, WriteResult{WriteStatus::kRequestConflict},
-                              WriteResult{WriteStatus::kExpired}, WriteResult{WriteStatus::kInvalidTimestamp}})
+                              WriteResult{WriteStatus::kExpired}, WriteResult{WriteStatus::kInvalidTimestamp},
+                              WriteResult{WriteStatus::kCapacityExceeded}})
     {
       const auto put{round_trip(PutResponse{id, result})};
       EXPECT_EQ(dynamic_cast<const PutResponse&>(*put).result(), result);
@@ -79,7 +80,7 @@ namespace
     body.write_string("k");
     body.write_i64(-2);
     EXPECT_THROW(decode_message(body.bytes()), std::invalid_argument);
-    for (const auto [status, revision] : {std::pair{1, 0}, {1, -1}, {2, 4}, {4, 1}, {5, 1}, {6, 0}})
+    for (const auto [status, revision] : {std::pair{1, 0}, {1, -1}, {2, 4}, {4, 1}, {5, 1}, {6, 1}, {7, 0}})
     {
       auto result{message_body(MessageType::kPutResponse)};
       result.write_u8(static_cast<std::uint8_t>(status));

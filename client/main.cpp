@@ -433,6 +433,9 @@ namespace
         case WriteStatus::kInvalidTimestamp:
           std::cerr << "Invalid write timestamp. Check the UUIDv7 and the client and cluster clocks.\n";
           break;
+        case WriteStatus::kCapacityExceeded:
+          std::cerr << "Configuration capacity exceeded. Free space and issue a new write.\n";
+          break;
         case WriteStatus::kRejected:
           std::cerr << "Request rejected\n";
           break;

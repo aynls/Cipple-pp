@@ -43,6 +43,7 @@ namespace cipple::entity
     kRequestConflict = 3,
     kExpired = 4,
     kInvalidTimestamp = 5,
+    kCapacityExceeded = 6,
   };
 
   class WriteResult final

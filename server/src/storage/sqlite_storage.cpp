@@ -35,7 +35,7 @@ namespace cipple::storage
       CREATE TABLE request_result (
         uuid BLOB PRIMARY KEY CHECK (typeof(uuid) = 'blob' AND length(uuid) = 16),
         command_hash BLOB NOT NULL CHECK (typeof(command_hash) = 'blob' AND length(command_hash) = 32),
-        status INTEGER NOT NULL CHECK (status IN (0, 1, 2)),
+        status INTEGER NOT NULL CHECK (status IN (0, 1, 2, 6)),
         log_index INTEGER NOT NULL CHECK (log_index > 0)
       ) WITHOUT ROWID;
 
@@ -43,6 +43,10 @@ namespace cipple::storage
         id INTEGER PRIMARY KEY CHECK (id = 1),
         applied_index INTEGER NOT NULL,
         applied_time_ms INTEGER NOT NULL DEFAULT 0 CHECK (applied_time_ms >= 0),
+        max_configurations INTEGER NOT NULL CHECK (max_configurations > 0),
+        max_configuration_bytes INTEGER NOT NULL CHECK (max_configuration_bytes > 0),
+        configuration_count INTEGER NOT NULL DEFAULT 0 CHECK (configuration_count BETWEEN 0 AND max_configurations),
+        configuration_bytes INTEGER NOT NULL DEFAULT 0 CHECK (configuration_bytes BETWEEN 0 AND max_configuration_bytes),
         snapshot_log_index INTEGER NOT NULL,
         snapshot_log_term INTEGER NOT NULL,
         snapshot_metadata BLOB,
@@ -203,7 +207,7 @@ namespace cipple::storage
       return !Statement{db, "SELECT 1 FROM sqlite_master LIMIT 1"}.next();
     }
 
-    void check_schema(sqlite3* db)
+    void check_schema(sqlite3* db, const ConfigurationLimits limits)
     {
       execute_sql(db, R"sql(
         SELECT application_name, key, value, modification_revision FROM configuration LIMIT 0;
@@ -212,6 +216,20 @@ namespace cipple::storage
                snapshot_log_index, snapshot_log_term, snapshot_metadata
           FROM raft_state LIMIT 0;
       )sql", "check storage schema");
+      const Statement usage{db, R"sql(
+        SELECT max_configurations, max_configuration_bytes, configuration_count, configuration_bytes,
+               (SELECT COUNT(*) FROM configuration),
+               (SELECT COALESCE(SUM(length(application_name) + length(key) + length(value)), 0) FROM configuration)
+          FROM raft_state WHERE id = 1
+      )sql"};
+      if (!usage.next() || ConfigurationLimits{usage.integer(0), usage.integer(1)} != limits)
+      {
+        throw std::runtime_error{"Configuration limits differ from the persisted shard limits"};
+      }
+      if (usage.integer(2) != usage.integer(4) || usage.integer(3) != usage.integer(5))
+      {
+        throw std::runtime_error{"Stored configuration usage disagrees with the current rows"};
+      }
     }
 
     struct RaftStateRow
@@ -271,14 +289,17 @@ namespace cipple::storage
       return state;
     }
 
-    void insert_initial_raft_state(sqlite3* db)
+    void insert_initial_raft_state(sqlite3* db, const ConfigurationLimits limits)
     {
       const Statement insert{
         db, R"sql(
-        INSERT INTO raft_state(id, applied_index, snapshot_log_index, snapshot_log_term)
-        VALUES (1, 0, 0, 0)
+        INSERT INTO raft_state(id, applied_index, snapshot_log_index, snapshot_log_term,
+                               max_configurations, max_configuration_bytes)
+        VALUES (1, 0, 0, 0, ?1, ?2)
       )sql"
       };
+      insert.bind(1, limits.max_keys);
+      insert.bind(2, limits.max_bytes);
       insert.execute();
     }
 
@@ -307,15 +328,47 @@ namespace cipple::storage
       return {std::string{application}, std::string{key}, {observed, query.integer(1)}, std::string{query.bytes(2)}};
     }
 
-    bool condition_matches(sqlite3* db, const Mutation& mutation)
+    struct ExistingRow
     {
-      if (mutation.condition.unconditional())
+      std::optional<std::int64_t> revision;
+      std::int64_t value_bytes{0};
+    };
+
+    ExistingRow lookup_row(sqlite3* db, const Mutation& mutation)
+    {
+      const Statement query{db, R"sql(
+        SELECT modification_revision, length(value) FROM configuration WHERE application_name = ?1 AND key = ?2
+      )sql"};
+      bind_key(query, mutation.application_name, mutation.key);
+      if (!query.next())
+      {
+        return {};
+      }
+      return {query.integer(0), query.integer(1)};
+    }
+
+    bool account_for_change(sqlite3* db, const Mutation& mutation, const ExistingRow& previous)
+    {
+      // Called after the frame size check. Keys are charged only on creation
+      // and refunded only when an existing row is deleted.
+      const std::int64_t rows{int(mutation.value.has_value()) - int(previous.revision.has_value())};
+      const auto key_bytes{static_cast<std::int64_t>(mutation.application_name.size() + mutation.key.size())};
+      const auto value_bytes{static_cast<std::int64_t>(mutation.value.value_or(std::string_view{}).size())};
+      const auto bytes{rows * key_bytes + value_bytes - previous.value_bytes};
+      if (rows == 0 && bytes == 0)
       {
         return true;
       }
-      const Statement query{db, "SELECT modification_revision FROM configuration WHERE application_name = ?1 AND key = ?2"};
-      bind_key(query, mutation.application_name, mutation.key);
-      return mutation.condition.matches(query.next() ? std::optional{query.integer(0)} : std::nullopt);
+      const Statement update{db, R"sql(
+        UPDATE raft_state SET configuration_count = configuration_count + ?1,
+                              configuration_bytes = configuration_bytes + ?2
+        WHERE id = 1 AND ?1 <= max_configurations - configuration_count
+                     AND ?2 <= max_configuration_bytes - configuration_bytes
+      )sql"};
+      update.bind(1, rows);
+      update.bind(2, bytes);
+      update.execute();
+      return sqlite3_changes(db) == 1;
     }
 
     bool write_configuration(sqlite3* db, const Mutation& mutation, const std::int64_t log_index)
@@ -464,8 +517,10 @@ namespace cipple::storage
 
   bool SqliteStorage::RaftCheckpoint::operator==(const RaftCheckpoint&) const noexcept = default;
 
-  SqliteStorage::SqliteStorage(const std::filesystem::path& path)
+  SqliteStorage::SqliteStorage(const std::filesystem::path& path, const ConfigurationLimits limits)
+    : _limits{limits}
   {
+    _limits.validate();
     const auto utf8_path{path.u8string()};
     sqlite3* db{nullptr};
     const auto result{
@@ -478,7 +533,7 @@ namespace cipple::storage
     const bool initialize{is_empty_database(db)};
     if (!initialize)
     {
-      check_schema(db);
+      check_schema(db, _limits);
     }
     {
       const Statement journal_mode{db, "PRAGMA journal_mode = WAL"};
@@ -503,17 +558,22 @@ namespace cipple::storage
       if (is_empty_database(db))
       {
         execute_sql(db, kSchema, "initialize storage schema");
-        insert_initial_raft_state(db);
+        insert_initial_raft_state(db, _limits);
       }
       else
       {
-        check_schema(db);
+        check_schema(db, _limits);
       }
       transaction.commit();
     }
   }
 
   SqliteStorage::~SqliteStorage() noexcept = default;
+
+  const ConfigurationLimits& SqliteStorage::limits() const noexcept
+  {
+    return _limits;
+  }
 
   void SqliteStorage::CloseDatabase::operator()(sqlite3* db) const noexcept
   {
@@ -553,11 +613,20 @@ namespace cipple::storage
     else
     {
       const auto size{mutation.value ? std::optional{mutation.value->size()} : std::nullopt};
-      if (!condition_matches(db, mutation))
+      const auto previous_row{lookup_row(db, mutation)};
+      if (!mutation.condition.matches(previous_row.revision))
       {
         applied.result = WriteResult{WriteStatus::kVersionConflict};
       }
-      else if (tcp::state_fits_frame(mutation.application_name.size(), mutation.key.size(), size))
+      else if (!tcp::state_fits_frame(mutation.application_name.size(), mutation.key.size(), size))
+      {
+        applied.result = WriteResult{WriteStatus::kRejected};
+      }
+      else if (!account_for_change(db, mutation, previous_row))
+      {
+        applied.result = WriteResult{WriteStatus::kCapacityExceeded};
+      }
+      else
       {
         applied.data_changed = write_configuration(db, mutation, context.log_index);
         applied.result = WriteResult{WriteStatus::kApplied, context.log_index};
@@ -688,7 +757,7 @@ namespace cipple::storage
     const std::unique_ptr<sqlite3, CloseDatabase> source_db{raw_source};
     check(raw_source, open_result, "open Raft snapshot image");
     execute_sql(raw_source, "BEGIN", "pin incoming snapshot");
-    check_schema(raw_source);
+    check_schema(raw_source, _limits);
     const auto source{read_raft_state(raw_source)};
     if (source.applied_index != static_cast<std::int64_t>(checkpoint.log_index) || source.checkpoint != checkpoint)
     {

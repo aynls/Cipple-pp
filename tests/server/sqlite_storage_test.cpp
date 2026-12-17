@@ -19,6 +19,7 @@ namespace
   using cipple::entity::WriteCondition;
   using cipple::entity::WriteResult;
   using cipple::entity::WriteStatus;
+  using cipple::storage::ConfigurationLimits;
   using cipple::storage::Mutation;
   using cipple::storage::SqliteStorage;
 
@@ -80,6 +81,82 @@ namespace
     };
     const std::filesystem::path _image{_path.string() + ".export"};
   };
+
+  TEST_F(SqliteStorageTest, ChargesOnlyLiveKeysAndBytesAndReplaysCapacityRefusals)
+  {
+    const ConfigurationLimits limits{2, 10};
+    const WriteResult full{WriteStatus::kCapacityExceeded};
+    const auto growth{update("12345")};
+    const Mutation extra{Uuid::generate_v7(kNowMs), "", "", ""};
+    {
+      SqliteStorage writer{_path, limits};
+      ASSERT_TRUE(writer.apply_raft_mutation(update("1234"), kCommandHash, {1, kNowMs}).data_changed);
+      EXPECT_EQ(scalar("SELECT configuration_bytes FROM raft_state"), 10);
+      const auto refused{writer.apply_raft_mutation(growth, kCommandHash, {2, kNowMs})};
+      EXPECT_FALSE(refused.data_changed);
+      EXPECT_EQ(refused.result, full);
+      EXPECT_EQ(writer.read_state("app", "key").value(), "1234");
+
+      auto conflict{update("12345")};
+      conflict.condition = WriteCondition::if_absent();
+      EXPECT_EQ(writer.apply_raft_mutation(conflict, kCommandHash, {3, kNowMs}).result.status(),
+                WriteStatus::kVersionConflict);
+      ASSERT_TRUE(writer.apply_raft_mutation(update(""), kCommandHash, {4, kNowMs}).data_changed);
+      const Mutation binary{Uuid::generate_v7(kNowMs), std::string_view{"a\0", 2}, "b", std::string_view{"\0", 1}};
+      ASSERT_TRUE(writer.apply_raft_mutation(binary, kCommandHash, {5, kNowMs}).data_changed);
+      EXPECT_EQ(scalar("SELECT configuration_bytes FROM raft_state"), 10);
+      EXPECT_EQ(writer.apply_raft_mutation(extra, kCommandHash, {6, kNowMs}).result, full);
+      ASSERT_TRUE(writer.apply_raft_mutation(erase(), kCommandHash, {7, kNowMs}).data_changed);
+      EXPECT_FALSE(writer.apply_raft_mutation(erase(), kCommandHash, {8, kNowMs}).data_changed);
+      EXPECT_EQ(scalar("SELECT configuration_count FROM raft_state"), 1);
+      EXPECT_EQ(scalar("SELECT configuration_bytes FROM raft_state"), 4);
+    }
+    SqliteStorage reopened{_path, limits};
+    const auto retry{reopened.apply_raft_mutation(extra, kCommandHash, {9, kNowMs})};
+    EXPECT_EQ(retry.result, full);
+    EXPECT_FALSE(retry.data_changed);
+    EXPECT_TRUE(reopened.apply_raft_mutation(update(""), kCommandHash, {10, kNowMs}).data_changed);
+    EXPECT_EQ(scalar("SELECT configuration_bytes FROM raft_state"), 10);
+    EXPECT_EQ(scalar("SELECT configuration_count FROM raft_state"), 2);
+  }
+
+  TEST_F(SqliteStorageTest, ChecksCapacityRulesAndTotalsOnOpenAndBeforeSnapshotReplacement)
+  {
+    EXPECT_THROW((SqliteStorage{_path, {0, 10}}), std::invalid_argument);
+    EXPECT_THROW((SqliteStorage{_path, {2, -1}}), std::invalid_argument);
+    const ConfigurationLimits limits{2, 10};
+    const SqliteStorage::RaftCheckpoint checkpoint{1, 1, {1, 2, 3}};
+    {
+      SqliteStorage source{_image, limits};
+      ASSERT_TRUE(source.apply_raft_mutation(update(), kCommandHash, {1, kNowMs}).data_changed);
+      source.record_raft_checkpoint(checkpoint);
+    }
+    EXPECT_THROW((SqliteStorage{_image, {2, 11}}), std::runtime_error);
+    {
+      SqliteStorage destination{_path, limits};
+      destination.restore_raft_snapshot(_image, checkpoint);
+      EXPECT_EQ(scalar("SELECT configuration_bytes FROM raft_state"), 10);
+      EXPECT_EQ(destination.apply_raft_mutation(update("12345"), kCommandHash, {2, kNowMs}).result.status(),
+                WriteStatus::kCapacityExceeded);
+    }
+    execute_sql("UPDATE raft_state SET configuration_bytes = 0");
+    EXPECT_THROW((SqliteStorage{_path, limits}), std::runtime_error);
+  }
+
+  TEST_F(SqliteStorageTest, DoesNotReplaceLocalStateWithAnImageFromAnotherCapacityPolicy)
+  {
+    const SqliteStorage::RaftCheckpoint checkpoint{3, 1, {1, 2, 3}};
+    {
+      SqliteStorage source{_image, {2, 10}};
+      source.apply_raft_progress(3);
+      source.record_raft_checkpoint(checkpoint);
+    }
+    SqliteStorage writer{_path, {2, 20}};
+    ASSERT_TRUE(writer.apply_raft_mutation(update(), kCommandHash, {1, kNowMs}).data_changed);
+    EXPECT_THROW(writer.restore_raft_snapshot(_image, checkpoint), std::runtime_error);
+    EXPECT_EQ(writer.raft_applied_index(), 1);
+    EXPECT_EQ(writer.read_state("app", "key").value(), "base");
+  }
 
   TEST_F(SqliteStorageTest, ExportsThePinnedPrefixWhileNewWritesCommit)
   {

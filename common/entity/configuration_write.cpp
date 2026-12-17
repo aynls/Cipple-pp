@@ -60,7 +60,7 @@ namespace cipple::entity
     : _status{status}
       , _revision{revision}
   {
-    if (status > WriteStatus::kInvalidTimestamp || success() != revision.has_value()
+    if (status > WriteStatus::kCapacityExceeded || success() != revision.has_value()
         || (revision && *revision <= 0))
     {
       throw std::invalid_argument{"Invalid write result"};

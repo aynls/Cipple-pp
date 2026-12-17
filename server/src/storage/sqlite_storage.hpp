@@ -11,6 +11,7 @@
 
 #include "entity/configuration_state.hpp"
 #include "entity/configuration_write.hpp"
+#include "storage/configuration_limits.hpp"
 #include "uuid.hpp"
 
 struct sqlite3;
@@ -54,8 +55,9 @@ namespace cipple::storage
     };
 
     // Opens a file-backed Raft state machine and requires WAL mode.
-    explicit SqliteStorage(const std::filesystem::path& path);
+    explicit SqliteStorage(const std::filesystem::path& path, ConfigurationLimits limits = {});
     ~SqliteStorage() noexcept;
+    const ConfigurationLimits& limits() const noexcept;
 
     // Raft state-machine operations. Each apply variant persists the applied log
     // index in the same FULL synchronous transaction as its state-machine effect.
@@ -82,6 +84,7 @@ namespace cipple::storage
       void operator()(sqlite3* db) const noexcept;
     };
 
+    const ConfigurationLimits _limits;
     std::unique_ptr<sqlite3, CloseDatabase> _db;
     mutable std::mutex _mutex;
   };
