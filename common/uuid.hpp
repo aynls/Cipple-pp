@@ -19,6 +19,8 @@ namespace cipple
     // RFC 9562, section 5.7. The timestamp is part of the identity.
     static Uuid generate_v7();
     static Uuid generate_v7(std::int64_t unix_ms);
+    // Inclusive upper bound for a byte-ordered UUIDv7 index.
+    static std::optional<Uuid> last_v7_at_or_before(std::int64_t unix_ms) noexcept;
     std::optional<std::int64_t> timestamp_ms() const noexcept;
 
     static Uuid from_bytes(std::span<const std::uint8_t, 16>) noexcept; // 解码用

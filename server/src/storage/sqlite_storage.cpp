@@ -19,6 +19,7 @@ namespace cipple::storage
     using entity::WriteStatus;
 
     constexpr std::size_t kSha256Length{32};
+    constexpr std::int64_t kExpiryBatchSize{64};
 
     constexpr char kSchema[]{
       R"sql(
@@ -350,6 +351,27 @@ namespace cipple::storage
       return true;
     }
 
+    void reclaim_expired_results(sqlite3* db, const std::int64_t now)
+    {
+      // Only valid UUIDv7 values enter this table. Its BLOB primary key orders
+      // their creation times and breaks ties identically on every replica.
+      const auto cutoff{Uuid::last_v7_at_or_before(now - entity::kWriteLifetimeMs)};
+      if (!cutoff)
+      {
+        return;
+      }
+      const Statement prune{
+        db, R"sql(
+        DELETE FROM request_result WHERE uuid IN (
+          SELECT uuid FROM request_result WHERE uuid <= ?1 ORDER BY uuid LIMIT ?2
+        )
+      )sql"
+      };
+      prune.bind(1, *cutoff);
+      prune.bind(2, kExpiryBatchSize);
+      prune.execute();
+    }
+
     struct StoredRequestResult
     {
       std::array<std::uint8_t, kSha256Length> command_hash{};
@@ -486,6 +508,7 @@ namespace cipple::storage
     auto* db{_db.get()};
     const Transaction transaction{db};
     const auto now{advance_applied_index(db, context)};
+    reclaim_expired_results(db, now);
     const auto issued{mutation.uuid.timestamp_ms()};
     RaftMutationResult applied;
     // Check time first, regardless of whether a stale result still exists.

@@ -7,6 +7,21 @@
 
 namespace cipple
 {
+  namespace
+  {
+    constexpr std::int64_t kMaxV7TimestampMs{(std::int64_t{1} << 48) - 1};
+
+    void set_v7_timestamp(std::array<std::uint8_t, 16>& bytes, const std::int64_t unix_ms) noexcept
+    {
+      for (int i{0}; i < 6; ++i)
+      {
+        bytes[i] = static_cast<std::uint8_t>(unix_ms >> (8 * (5 - i)));
+      }
+      bytes[6] = (bytes[6] & 0x0F) | 0x70;
+      bytes[8] = (bytes[8] & 0x3F) | 0x80;
+    }
+  }
+
   Uuid Uuid::generate()
   {
     thread_local std::mt19937_64 rng{
@@ -47,18 +62,24 @@ namespace cipple
 
   Uuid Uuid::generate_v7(const std::int64_t unix_ms)
   {
-    if (unix_ms < 0 || unix_ms >= (std::int64_t{1} << 48))
+    if (unix_ms < 0 || unix_ms > kMaxV7TimestampMs)
     {
       throw std::invalid_argument{"UUIDv7 timestamp must fit in 48 bits"};
     }
-    // Keep the random tail and RFC variant of a fresh UUID, replacing its
-    // first 48 bits with the big-endian Unix timestamp and setting version 7.
     auto id{generate()};
-    for (int i{0}; i < 6; ++i)
+    set_v7_timestamp(id._bytes, unix_ms);
+    return id;
+  }
+
+  std::optional<Uuid> Uuid::last_v7_at_or_before(const std::int64_t unix_ms) noexcept
+  {
+    if (unix_ms < 0)
     {
-      id._bytes[i] = static_cast<std::uint8_t>(unix_ms >> (8 * (5 - i)));
+      return std::nullopt;
     }
-    id._bytes[6] = (id._bytes[6] & 0x0F) | 0x70;
+    Uuid id;
+    id._bytes.fill(0xFF);
+    set_v7_timestamp(id._bytes, std::min(unix_ms, kMaxV7TimestampMs));
     return id;
   }
 

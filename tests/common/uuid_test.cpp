@@ -22,6 +22,20 @@ namespace
     EXPECT_TRUE(Uuid::generate_v7().timestamp_ms());
   }
 
+  TEST(UuidTest, InclusiveBoundCoversEveryRandomTailInOneMillisecond)
+  {
+    constexpr std::int64_t time{0x01234567FFFF};
+    const auto bound{Uuid::last_v7_at_or_before(time)};
+    ASSERT_TRUE(bound);
+    EXPECT_EQ(bound->to_string(), "01234567-ffff-7fff-bfff-ffffffffffff");
+    EXPECT_EQ(bound->timestamp_ms(), time);
+    EXPECT_LE(Uuid::generate_v7(time), *bound);
+    EXPECT_GT(Uuid::generate_v7(time + 1), *bound);
+    EXPECT_FALSE(Uuid::last_v7_at_or_before(-1));
+    constexpr auto boundary{std::int64_t{1} << 48};
+    EXPECT_EQ(Uuid::last_v7_at_or_before(boundary), Uuid::last_v7_at_or_before(boundary - 1));
+  }
+
   TEST(UuidTest, AcceptsOnlyValidVersionSevenTimestamps)
   {
     EXPECT_FALSE(Uuid::generate().timestamp_ms());

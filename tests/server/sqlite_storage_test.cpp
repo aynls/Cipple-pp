@@ -55,7 +55,7 @@ namespace
       };
       const std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db{raw_db, sqlite3_close};
       ASSERT_EQ(open_status, SQLITE_OK);
-      const auto scalar{[](void* target, int, char** columns, char**)
+      const auto read_integer{[](void* target, int, char** columns, char**)
       {
         if (target && columns[0])
         {
@@ -63,10 +63,10 @@ namespace
         }
         return 0;
       }};
-      ASSERT_EQ(sqlite3_exec(db.get(), sql, scalar, result, nullptr), SQLITE_OK) << sqlite3_errmsg(db.get());
+      ASSERT_EQ(sqlite3_exec(db.get(), sql, read_integer, result, nullptr), SQLITE_OK) << sqlite3_errmsg(db.get());
     }
 
-    std::int64_t count(const char* sql) const
+    std::int64_t scalar(const char* sql) const
     {
       std::int64_t result{-1};
       execute_sql(sql, &result);
@@ -96,8 +96,8 @@ namespace
     ASSERT_THROW(writer.apply_raft_mutation(mutation, kCommandHash, {1, kNowMs}), std::runtime_error);
     EXPECT_FALSE(reader.read_state("app", "key").value());
     EXPECT_EQ(reader.raft_applied_index(), 0);
-    EXPECT_EQ(count("SELECT applied_time_ms FROM raft_state"), 0);
-    EXPECT_EQ(count("SELECT COUNT(*) FROM request_result"), 0);
+    EXPECT_EQ(scalar("SELECT applied_time_ms FROM raft_state"), 0);
+    EXPECT_EQ(scalar("SELECT COUNT(*) FROM request_result"), 0);
 
     ASSERT_NO_FATAL_FAILURE(execute_sql("DROP TRIGGER reject_at_commit"));
     const auto accepted{writer.apply_raft_mutation(mutation, kCommandHash, {1, kNowMs})};
@@ -105,7 +105,7 @@ namespace
     EXPECT_TRUE(accepted.data_changed);
     EXPECT_EQ(reader.read_state("app", "key").value(), "base");
     EXPECT_EQ(reader.raft_applied_index(), 1);
-    EXPECT_EQ(count("SELECT COUNT(*) FROM request_result"), 1);
+    EXPECT_EQ(scalar("SELECT COUNT(*) FROM request_result"), 1);
   }
 
   TEST_F(SqliteStorageTest, ReplicatedTimeNeverRegressesAcrossRestartsOrLeaderChanges)
@@ -118,10 +118,10 @@ namespace
     }
     SqliteStorage reopened{_path};
     ASSERT_TRUE(reopened.apply_raft_mutation(update(), kCommandHash, {6, kNowMs - 1000}).result.success());
-    EXPECT_EQ(count("SELECT applied_time_ms FROM raft_state"), kNowMs + 1000);
+    EXPECT_EQ(scalar("SELECT applied_time_ms FROM raft_state"), kNowMs + 1000);
     EXPECT_THROW(reopened.apply_raft_mutation(update(), kCommandHash, {7, -1}), std::invalid_argument);
     EXPECT_EQ(reopened.raft_applied_index(), 6);
-    EXPECT_EQ(count("SELECT applied_time_ms FROM raft_state"), kNowMs + 1000);
+    EXPECT_EQ(scalar("SELECT applied_time_ms FROM raft_state"), kNowMs + 1000);
   }
 
   TEST_F(SqliteStorageTest, ObservesPresenceAndAbsenceAtTheAppliedPrefix)
@@ -153,7 +153,7 @@ namespace
     {
       ASSERT_TRUE(storage.apply_raft_mutation(update(std::to_string(index)), kCommandHash, {index, kNowMs}).data_changed);
     }
-    EXPECT_EQ(count("SELECT COUNT(*) FROM configuration"), 1);
+    EXPECT_EQ(scalar("SELECT COUNT(*) FROM configuration"), 1);
     const auto last{storage.read_state("app", "key")};
     EXPECT_EQ(last.value(), "150");
     EXPECT_EQ(last.revision(), StateRevision(150, 150));
@@ -165,8 +165,8 @@ namespace
     EXPECT_TRUE(retry.result.success());
     EXPECT_FALSE(retry.data_changed);
     EXPECT_EQ(storage.read_state("app", "key").revision(), StateRevision(153, std::nullopt));
-    EXPECT_EQ(count("SELECT COUNT(*) FROM configuration"), 0);
-    EXPECT_EQ(count("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND "
+    EXPECT_EQ(scalar("SELECT COUNT(*) FROM configuration"), 0);
+    EXPECT_EQ(scalar("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND "
                     "name NOT IN ('configuration', 'request_result', 'raft_state')"), 0);
   }
 
@@ -239,11 +239,13 @@ namespace
     const auto retry{storage.apply_raft_mutation(first, kCommandHash, {3, deadline - 1})};
     EXPECT_EQ(retry.result, original.result);
     EXPECT_FALSE(retry.data_changed);
+    EXPECT_EQ(scalar("SELECT COUNT(*) FROM request_result"), 2);
 
     const auto late{storage.apply_raft_mutation(first, kCommandHash, {4, deadline})};
     EXPECT_EQ(late.result.status(), WriteStatus::kExpired);
     EXPECT_FALSE(late.result.revision());
     EXPECT_FALSE(late.data_changed);
+    EXPECT_EQ(scalar("SELECT COUNT(*) FROM request_result"), 0);
     const auto state{storage.read_state("app", "key")};
     EXPECT_EQ(state.value(), "new");
     EXPECT_EQ(state.revision(), StateRevision(4, 2));
@@ -260,11 +262,11 @@ namespace
     EXPECT_EQ(storage.apply_raft_mutation(invalid, kCommandHash, {1, kNowMs}).result, invalid_time);
     EXPECT_EQ(storage.apply_raft_mutation(future, kCommandHash, {2, kNowMs}).result, invalid_time);
     EXPECT_EQ(storage.apply_raft_mutation(late, kCommandHash, {3, kNowMs}).result.status(), WriteStatus::kExpired);
-    EXPECT_EQ(count("SELECT COUNT(*) FROM request_result"), 0);
+    EXPECT_EQ(scalar("SELECT COUNT(*) FROM request_result"), 0);
     EXPECT_EQ(storage.read_state("app", "key").revision(), StateRevision(3, std::nullopt));
     const Mutation allowed{Uuid::generate_v7(kNowMs + lead), "app", "key", "allowed"};
     EXPECT_TRUE(storage.apply_raft_mutation(allowed, kCommandHash, {4, kNowMs}).data_changed);
-    EXPECT_EQ(count("SELECT COUNT(*) FROM request_result"), 1);
+    EXPECT_EQ(scalar("SELECT COUNT(*) FROM request_result"), 1);
   }
 
   TEST_F(SqliteStorageTest, ExpiredDeleteCannotRemoveARecreatedKeyEvenWhenTheLeaderClockRegresses)
@@ -277,6 +279,8 @@ namespace
       ASSERT_TRUE(storage.apply_raft_mutation(deletion, kCommandHash, {2, kNowMs}).data_changed);
       const Mutation fresh{Uuid::generate_v7(deadline), "app", "key", "recreated"};
       ASSERT_TRUE(storage.apply_raft_mutation(fresh, kCommandHash, {3, deadline}).data_changed);
+      EXPECT_EQ(scalar("SELECT COUNT(*) FROM request_result"), 1);
+      EXPECT_EQ(scalar("SELECT log_index FROM request_result"), 3);
     }
 
     SqliteStorage reopened{_path};
@@ -286,6 +290,79 @@ namespace
     const auto current{reopened.read_state("app", "key")};
     EXPECT_EQ(current.value(), "recreated");
     EXPECT_EQ(current.revision(), StateRevision(4, 3));
+    EXPECT_EQ(scalar("SELECT COUNT(*) FROM request_result"), 1);
+  }
+
+  TEST_F(SqliteStorageTest, PrunesAtMost64ResultsPerWriteAndRejectsExpiredRowsStillInTheBacklog)
+  {
+    SqliteStorage storage{_path};
+    constexpr auto deadline{kNowMs + cipple::entity::kWriteLifetimeMs};
+    const Mutation last{*Uuid::last_v7_at_or_before(kNowMs), "app", "key", "old"};
+    ASSERT_TRUE(storage.apply_raft_mutation(last, kCommandHash, {1, kNowMs}).data_changed);
+    for (std::int64_t index{2}; index <= 130; ++index)
+    {
+      ASSERT_TRUE(storage.apply_raft_mutation(update(), kCommandHash, {index, kNowMs}).data_changed);
+    }
+    const Mutation live{Uuid::generate_v7(kNowMs + 1), "app", "key", "live"};
+    const auto original{storage.apply_raft_mutation(live, kCommandHash, {131, kNowMs + 1})};
+    ASSERT_TRUE(original.data_changed);
+    storage.apply_raft_get("app", "key", {132, deadline});
+    EXPECT_EQ(scalar("SELECT COUNT(*) FROM request_result"), 131);
+
+    for (std::int64_t batch{1}; batch <= 2; ++batch)
+    {
+      const auto stale{storage.apply_raft_mutation(last, kCommandHash, {132 + batch, deadline})};
+      EXPECT_EQ(stale.result.status(), WriteStatus::kExpired);
+      EXPECT_FALSE(stale.data_changed);
+      EXPECT_EQ(scalar("SELECT COUNT(*) FROM request_result"), 131 - 64 * batch);
+      EXPECT_EQ(scalar("SELECT COUNT(*) FROM request_result WHERE log_index = 1"), 1);
+    }
+    const auto retry{storage.apply_raft_mutation(live, kCommandHash, {135, deadline})};
+    EXPECT_EQ(retry.result, original.result);
+    EXPECT_FALSE(retry.data_changed);
+    EXPECT_EQ(scalar("SELECT COUNT(*) FROM request_result"), 1);
+    EXPECT_EQ(scalar("SELECT log_index FROM request_result"), 131);
+    EXPECT_EQ(storage.read_state("app", "key").value(), "live");
+  }
+
+  TEST_F(SqliteStorageTest, ExpiredConditionalFailureCannotBecomeASuccessAfterCollection)
+  {
+    SqliteStorage storage{_path};
+    constexpr auto deadline{kNowMs + cipple::entity::kWriteLifetimeMs};
+    ASSERT_TRUE(storage.apply_raft_mutation(update(), kCommandHash, {1, kNowMs}).data_changed);
+    const Mutation create{Uuid::generate_v7(kNowMs), "app", "key", "stale", WriteCondition::if_absent()};
+    const auto conflict{storage.apply_raft_mutation(create, kCommandHash, {2, kNowMs})};
+    ASSERT_EQ(conflict.result.status(), WriteStatus::kVersionConflict);
+    const Mutation fresh{Uuid::generate_v7(deadline), "app", "key", std::nullopt};
+    ASSERT_TRUE(storage.apply_raft_mutation(fresh, kCommandHash, {3, deadline}).data_changed);
+    EXPECT_EQ(scalar("SELECT COUNT(*) FROM request_result"), 1);
+    const auto replay{storage.apply_raft_mutation(create, kCommandHash, {4, deadline})};
+    EXPECT_EQ(replay.result.status(), WriteStatus::kExpired);
+    EXPECT_FALSE(replay.data_changed);
+    EXPECT_FALSE(storage.read_state("app", "key").value());
+  }
+
+  TEST_F(SqliteStorageTest, CollectionAndAppliedTimeRollBackWithTheWrite)
+  {
+    SqliteStorage storage{_path};
+    constexpr auto deadline{kNowMs + cipple::entity::kWriteLifetimeMs};
+    ASSERT_TRUE(storage.apply_raft_mutation(update(), kCommandHash, {1, kNowMs}).data_changed);
+    ASSERT_NO_FATAL_FAILURE(execute_sql(R"sql(
+      CREATE TABLE hold_result (
+        uuid BLOB REFERENCES request_result(uuid) DEFERRABLE INITIALLY DEFERRED
+      );
+      INSERT INTO hold_result SELECT uuid FROM request_result;
+    )sql"));
+    const Mutation fresh{Uuid::generate_v7(deadline), "app", "key", "new"};
+    EXPECT_THROW(storage.apply_raft_mutation(fresh, kCommandHash, {2, deadline}), std::runtime_error);
+    EXPECT_EQ(scalar("SELECT applied_time_ms FROM raft_state"), kNowMs);
+    EXPECT_EQ(scalar("SELECT COUNT(*) FROM request_result"), 1);
+    EXPECT_EQ(scalar("SELECT log_index FROM request_result"), 1);
+    EXPECT_EQ(storage.read_state("app", "key").value(), "base");
+    ASSERT_NO_FATAL_FAILURE(execute_sql("DROP TABLE hold_result"));
+    EXPECT_TRUE(storage.apply_raft_mutation(fresh, kCommandHash, {2, deadline}).data_changed);
+    EXPECT_EQ(scalar("SELECT COUNT(*) FROM request_result"), 1);
+    EXPECT_EQ(scalar("SELECT log_index FROM request_result"), 2);
   }
 
   TEST_F(SqliteStorageTest, RejectsDatabaseWithMissingModificationRevision)
