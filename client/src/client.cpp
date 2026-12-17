@@ -173,6 +173,8 @@ namespace cipple::client
                                                        if (const auto self{weak.lock()})
                                                        {
                                                          self->_heartbeat_timer.reset();
+                                                         self->_watch_retry.reset();
+                                                         self->_retry_delay = {};
                                                          self->_heartbeat_id.reset();
                                                          if (auto relay{std::exchange(self->_relay, {})})
                                                          {
@@ -182,8 +184,7 @@ namespace cipple::client
                                                          for (const auto& [topic, watch] : self->_watches)
                                                          {
                                                            watch->active = false;
-                                                           watch->retry.reset();
-                                                           watch->retry_delay = {};
+                                                           watch->retry_order = 0;
                                                          }
                                                          self->_requests->disconnect(reason);
                                                          if (self->_connector && self->_handlers.on_disconnected)
@@ -227,6 +228,7 @@ namespace cipple::client
     if (auto connector{std::move(_connector)})
     {
       _heartbeat_timer.reset();
+      _watch_retry.reset();
       if (auto relay{std::exchange(_relay, {})})
       {
         relay->stop();
@@ -314,20 +316,28 @@ namespace cipple::client
     }
   }
 
-  void Client::register_watch(const entity::ConfigKey& topic, const std::shared_ptr<Watch>& watch)
+  void Client::register_watch(const entity::ConfigKey& topic, const std::shared_ptr<Watch>& watch, const bool retry)
   {
     const message::SubscribeRequest request{Uuid::generate(), topic.first, topic.second, watch->subscription.accepted()};
     _requests->send(_session, request, MessageType::kSubscribeResponse,
-         [weak{weak_from_this()}, topic, watch](const error_code error, const message::Message* response)
+         [weak{weak_from_this()}, topic, watch, retry](const error_code error, const message::Message* response)
          {
            const auto self{weak.lock()};
            if (!self || !self->is_connected())
            {
              return;
            }
+           if (retry)
+           {
+             self->_watch_retry.reset();
+           }
            const auto entry{self->_watches.find(topic)};
            if (entry == self->_watches.end() || entry->second != watch)
            {
+             if (retry)
+             {
+               self->schedule_watch_retry(false);
+             }
              return;
            }
            if (error && error != ClientError::kWrongShard && error != asio::error::message_size
@@ -342,7 +352,8 @@ namespace cipple::client
            watch->active = !result;
            if (result == ClientError::kServerBusy || result == ClientError::kClientBusy)
            {
-             self->retry_watch(topic, watch);
+             watch->retry_order = ++self->_retry_order;
+             self->schedule_watch_retry(true);
            }
            else if (!watch->active)
            {
@@ -350,11 +361,14 @@ namespace cipple::client
            }
            else
            {
-             watch->retry_delay = {};
              if (self->_relay)
              {
                self->_relay->track(topic, true);
              }
+           }
+           if (retry && !watch->retry_order)
+           {
+             self->schedule_watch_retry(false);
            }
            if (watch->on_registered)
            {
@@ -363,27 +377,48 @@ namespace cipple::client
          });
   }
 
-  void Client::retry_watch(const entity::ConfigKey& topic, const std::shared_ptr<Watch>& watch)
+  void Client::schedule_watch_retry(const bool backoff)
   {
+    if (_watch_retry)
+    {
+      return;
+    }
     using namespace std::chrono_literals;
-    watch->retry_delay = std::clamp(watch->retry_delay * 2, 250ms, 5000ms);
-    watch->retry = std::make_unique<asio::steady_timer>(_context, watch->retry_delay);
-    watch->retry->async_wait([weak{weak_from_this()}, pending{std::weak_ptr<Watch>{watch}},
-                              session{std::weak_ptr<tcp::Session>{_session}}, topic](const error_code error)
+    _retry_delay = backoff ? std::clamp(_retry_delay * 2, 250ms, 5000ms) : 0ms;
+    _watch_retry.emplace(_context, _retry_delay);
+    _watch_retry->async_wait([weak{weak_from_this()}, session{std::weak_ptr<tcp::Session>{_session}}](
+      const error_code error)
     {
       const auto self{weak.lock()};
-      const auto current{pending.lock()};
-      if (error || !self || !current || !self->_session || session.lock() != self->_session)
+      if (self && !error && self->_session && self->_session == session.lock())
       {
-        return;
-      }
-      const auto entry{self->_watches.find(topic)};
-      if (entry != self->_watches.end() && entry->second == current)
-      {
-        current->retry.reset();
-        self->register_watch(topic, current);
+        self->retry_next_watch();
       }
     });
+  }
+
+  void Client::retry_next_watch()
+  {
+    // The bounded watch table doubles as a FIFO. Cancellation and replacement
+    // cannot leave a stale key in a second queue.
+    auto next{_watches.end()};
+    for (auto entry{_watches.begin()}; entry != _watches.end(); ++entry)
+    {
+      const auto order{entry->second->retry_order};
+      if (order && (next == _watches.end() || order < next->second->retry_order))
+      {
+        next = entry;
+      }
+    }
+    if (next == _watches.end())
+    {
+      _watch_retry.reset();
+      _retry_delay = {};
+      return;
+    }
+    next->second->retry_order = 0;
+    // Keep the timer slot occupied until this one probe returns.
+    register_watch(next->first, next->second, true);
   }
 
   void Client::restore_watches()

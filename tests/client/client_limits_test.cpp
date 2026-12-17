@@ -186,4 +186,63 @@ namespace
     ASSERT_TRUE(until([&] { return done; }));
     EXPECT_EQ(_received, 2);
   }
+
+  TEST_F(ClientLimitsTest, BusyWatchesShareOneProbeAndDrainAfterCapacityReturns)
+  {
+    start({.max_subscriptions = 8});
+    _status = SubscribeStatus::kServerBusy;
+    int busy{0};
+    int ready{0};
+    for (int i{0}; i < 8; ++i)
+    {
+      _client->subscribe("app", std::to_string(i), [](const auto&) { return true; },
+                         [&](const error_code error, const bool success)
+      {
+        if (success)
+        {
+          EXPECT_FALSE(error);
+          ++ready;
+        }
+        else
+        {
+          EXPECT_EQ(error, ClientError::kServerBusy);
+          ++busy;
+        }
+      });
+    }
+    ASSERT_TRUE(until([&] { return busy == 9; }));
+    _io.run_for(120ms);
+    EXPECT_EQ(_received, 9);
+    EXPECT_EQ(busy, 9);
+    _status = SubscribeStatus::kAccepted;
+    ASSERT_TRUE(until([&] { return ready == 8; }));
+    EXPECT_EQ(_received, 17);
+    EXPECT_TRUE(_client->is_connected());
+  }
+
+  TEST_F(ClientLimitsTest, PendingRequestPressureDoesNotLoseDesiredWatches)
+  {
+    start({.max_pending_requests = 1});
+    int busy{0};
+    int ready{0};
+    for (const auto* key : {"a", "b", "c"})
+    {
+      _client->subscribe("app", key, [](const auto&) { return true; },
+                         [&](const error_code error, const bool success)
+      {
+        if (success)
+        {
+          ++ready;
+        }
+        else
+        {
+          EXPECT_EQ(error, ClientError::kClientBusy);
+          ++busy;
+        }
+      });
+    }
+    ASSERT_TRUE(until([&] { return ready == 3; }));
+    EXPECT_EQ(busy, 2);
+    EXPECT_EQ(_received, 3);
+  }
 }

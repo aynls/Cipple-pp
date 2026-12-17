@@ -129,8 +129,7 @@ namespace cipple::client
       Subscription subscription;
       StatusHandler on_registered;
       bool active{false};
-      std::unique_ptr<boost::asio::steady_timer> retry;
-      std::chrono::milliseconds retry_delay{0};
+      std::uint64_t retry_order{0};
     };
 
     Client(boost::asio::io_context& context, ClientHandlers handlers, ClientOptions options);
@@ -138,8 +137,9 @@ namespace cipple::client
     void schedule_heartbeat();
     void check_heartbeat(tcp::Session& session);
     void on_message(tcp::Session& session, const message::Message& message);
-    void register_watch(const entity::ConfigKey& topic, const std::shared_ptr<Watch>& watch);
-    void retry_watch(const entity::ConfigKey& topic, const std::shared_ptr<Watch>& watch);
+    void register_watch(const entity::ConfigKey& topic, const std::shared_ptr<Watch>& watch, bool retry = false);
+    void schedule_watch_retry(bool backoff);
+    void retry_next_watch();
     void restore_watches();
     void start_relay(const std::shared_ptr<tcp::Session>& session);
     void deliver(tcp::Session& session, const message::DispatchRequest& dispatch);
@@ -150,6 +150,9 @@ namespace cipple::client
     std::chrono::steady_clock::duration _heartbeat_interval;
     std::optional<Uuid> _heartbeat_id;
     std::optional<boost::asio::steady_timer> _heartbeat_timer;
+    std::optional<boost::asio::steady_timer> _watch_retry;
+    std::chrono::milliseconds _retry_delay{0};
+    std::uint64_t _retry_order{0};
     std::shared_ptr<PendingRequests> _requests;
     std::map<entity::ConfigKey, std::shared_ptr<Watch>> _watches;
     std::shared_ptr<tcp::Session> _session;
