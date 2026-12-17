@@ -10,6 +10,7 @@ from contextlib import closing
 from pathlib import Path
 
 from cipple_acceptance.protocol import (
+    DELETE_RESPONSE,
     GET_RESPONSE,
     PUT_RESPONSE,
     SUBSCRIBE_RESPONSE,
@@ -21,6 +22,8 @@ from cipple_acceptance.protocol import (
     decode_get,
     decode_retry,
     decode_write,
+    delete_request,
+    dispatch_response,
     get_request,
     put_request,
     subscribe_request,
@@ -202,6 +205,10 @@ def snapshot_catchup(cluster: Cluster) -> None:
     cluster.start_all()
     leader = cluster.leader()
     follower = next(node for node in cluster.nodes if node != leader)
+    removed_key = b"removed-in-snapshot"
+    created = cluster.request(leader, put_request(uuid.uuid4(), APP, removed_key, b"old"))
+    old_revision = decode_write(created, PUT_RESPONSE).revision
+    assert old_revision
     seed = uuid.uuid4()
     assert decode_write(cluster.request(leader, put_request(seed, APP, b"batch", b"seed")), PUT_RESPONSE).revision
     seed_index = eventually(lambda: cluster.committed_index(follower, seed), "follower did not apply the seed")
@@ -209,6 +216,9 @@ def snapshot_catchup(cluster: Cluster) -> None:
     stopped_index = log_range(Path(str(cluster.db(follower)) + ".raft"))[1]
     assert stopped_index >= seed_index
 
+    deleted = cluster.request(leader, delete_request(uuid.uuid4(), APP, removed_key, expected=old_revision))
+    deletion_index = decode_write(deleted, DELETE_RESPONSE).revision
+    assert deletion_index > stopped_index
     publisher = cluster.connect(leader)
     try:
         for index in range(160):
@@ -220,15 +230,34 @@ def snapshot_catchup(cluster: Cluster) -> None:
 
     expected = cluster.committed_index(leader, final)
     assert expected is not None
-    old_suffix = Path(str(cluster.db(leader)) + ".raft")
+    # Any replica elected after restart must have compacted the deletion itself.
+    def compacted(node):
+        start, end = log_range(Path(str(cluster.db(node)) + ".raft"))
+        return (start, end) if start > deletion_index else None
 
-    def compacted():
-        start, end = log_range(old_suffix)
-        return (start, end) if start > stopped_index else None
+    for node in cluster.nodes:
+        remaining = eventually(lambda: compacted(node), f"node {node} retained the deletion at {deletion_index}")
+        cluster.observations.append(f"follower stopped at index {stopped_index}, node {node} retained {remaining}")
 
-    remaining = eventually(compacted, f"leader retained all logs from offline follower index {stopped_index}")
-    cluster.observations.append(f"follower stopped at index {stopped_index}, leader retained {remaining}")
+    # Establish a live subscription before snapshot installation can start. No
+    # entry in the remaining tail will ever mention removed_key again.
+    cluster.close()
     cluster.start(follower)
+    with closing(cluster.connect(follower, timeout=15)) as watching:
+        response = watching.request(subscribe_request(uuid.uuid4(), APP, removed_key))
+        assert decode_bool_response(response, SUBSCRIBE_RESPONSE)
+        old = decode_dispatch(watching.read_frame())
+        assert old.state.value == b"old" and old.state.modified == old_revision, old
+        watching.send(dispatch_response(old.uuid, True))
+        for node in range(3):
+            if node != follower:
+                cluster.start(node)
+        missing = decode_dispatch(watching.read_frame())
+        assert missing.state.key == removed_key and missing.state.value is None, missing
+        assert missing.state.observed >= deletion_index and missing.state.modified == 0, missing
+        watching.send(dispatch_response(missing.uuid, True))
+        cluster.observations.append(f"live subscription observed absence at index {missing.state.observed}")
+
     applied = eventually(lambda: cluster.committed_index(follower, final), "follower did not install snapshot and apply tail")
     assert applied == expected, (applied, expected)
     assert rows(cluster.db(follower),
