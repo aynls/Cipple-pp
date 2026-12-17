@@ -23,6 +23,19 @@ py -3 -B tests/acceptance/run_acceptance.py --server build/windows-release/serve
 
 CTest 覆盖编解码、网络、状态存储、Raft 持久化、应用回调和单节点集成。独立进程验收的判据见 [验收说明](../tests/acceptance/REQUIRED_HOOKS.md)。脚本失败时返回非零退出码，默认在系统临时目录生成报告。可用 `--output` 指定新的目录。文本和 JSON 报告列出命令和观测，`SHA256SUMS.txt` 记录校验值。
 
+## 检查内存访问
+
+如果已安装 MSVC 的 AddressSanitizer 组件，在同一个开发者终端中执行以下命令。预设使用独立的 `build/windows-asan` 构建目录，并通过[专用的 vcpkg triplet](../cmake/triplets/x64-windows-static-asan.cmake) 为 NuRaft、SQLite 和 GoogleTest 同时启用检测。复用常规静态库可能触发 MSVC 的 `annotate_vector` 或 `annotate_string` 链接错误。
+
+```powershell
+cmake --preset windows-asan
+cmake --build --preset windows-asan --parallel 6
+ctest --preset windows-asan
+py -3 -B tests/acceptance/run_acceptance.py --server build/windows-asan/server/cipple_server.exe --client build/windows-asan/client/cipple_client.exe
+```
+
+运行时需要开发者终端能找到 ASan 运行库。该构建用于诊断，交付时使用下节的 Release 包。
+
 ## 发布 Windows x64 版本
 
 ```powershell
