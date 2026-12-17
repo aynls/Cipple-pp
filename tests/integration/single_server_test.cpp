@@ -28,6 +28,9 @@ namespace
   using cipple::Uuid;
   using cipple::client::Client;
   using cipple::entity::ConfigurationState;
+  using cipple::entity::WriteCondition;
+  using cipple::entity::WriteResult;
+  using cipple::entity::WriteStatus;
   using cipple::raft::RaftOptions;
   using cipple::server::Server;
   using cipple::storage::SqliteStorage;
@@ -102,6 +105,15 @@ namespace
       return std::move(**result);
     }
 
+    template <typename Send>
+    std::expected<bool, error_code> written(Send send)
+    {
+      return request<WriteResult>(std::move(send)).transform([](const WriteResult& result)
+      {
+        return result.success();
+      });
+    }
+
     testing::AssertionResult reads(Client& client, const std::optional<std::string>& expected)
     {
       const auto reply{
@@ -153,25 +165,25 @@ namespace
 
     const auto uuid{Uuid::generate()};
     const std::string value{"a\0b", 3};
-    ASSERT_EQ(request<bool>([&](auto done) { writer->put("app", "key", value, std::move(done), uuid); }), true);
+    ASSERT_EQ(written([&](auto done) { writer->put("app", "key", value, std::move(done), {.request_id = uuid}); }), true);
     EXPECT_EQ(SqliteStorage{_db}.read_state("app", "key").value(), value);
     ASSERT_TRUE(reads(*reader, value));
     ASSERT_TRUE(run_until([&] { return events.size() == 2; }));
     EXPECT_TRUE(events.back().revision().modified());
     EXPECT_EQ(events.back().value(), value);
 
-    ASSERT_EQ(request<bool>([&](auto done) { writer->put("other", "key", "ignored", std::move(done)); }), true);
+    ASSERT_EQ(written([&](auto done) { writer->put("other", "key", "ignored", std::move(done)); }), true);
     ASSERT_TRUE(reads(*reader, value));
     EXPECT_EQ(events.size(), 2);
 
-    ASSERT_EQ(request<bool>([&](auto done) { writer->erase("app", "key", std::move(done)); }), true);
+    ASSERT_EQ(written([&](auto done) { writer->erase("app", "key", std::move(done)); }), true);
     ASSERT_TRUE(reads(*reader, std::nullopt));
     ASSERT_TRUE(run_until([&] { return events.size() == 3; }));
     EXPECT_FALSE(events.back().value());
     EXPECT_GT(events.back().revision().observed(), events[1].revision().observed());
 
     ASSERT_EQ(request<bool>([&](auto done) { reader->unsubscribe("app", "key", std::move(done)); }), true);
-    ASSERT_EQ(request<bool>([&](auto done) { writer->put("app", "key", "", std::move(done)); }), true);
+    ASSERT_EQ(written([&](auto done) { writer->put("app", "key", "", std::move(done)); }), true);
     ASSERT_TRUE(reads(*reader, std::string{}));
     EXPECT_EQ(events.size(), 3);
 
@@ -215,8 +227,8 @@ namespace
     ASSERT_TRUE(run_until([&] { return rejected == 1 && fast.size() == 1; }));
     EXPECT_FALSE(slow.front());
     EXPECT_FALSE(fast.front());
-    ASSERT_EQ(request<bool>([&](auto done) { client->put("app", "slow", "latest", std::move(done)); }), true);
-    ASSERT_EQ(request<bool>([&](auto done) { client->put("app", "fast", "ready", std::move(done)); }), true);
+    ASSERT_EQ(written([&](auto done) { client->put("app", "slow", "latest", std::move(done)); }), true);
+    ASSERT_EQ(written([&](auto done) { client->put("app", "fast", "ready", std::move(done)); }), true);
     ASSERT_TRUE(run_until([&] { return slow.size() == 3 && fast.size() == 2; }));
     EXPECT_EQ(rejected, 2);
     EXPECT_EQ(fast.back(), "ready");
@@ -245,7 +257,7 @@ namespace
     });
     ASSERT_TRUE(run_until([&] { return replacement.size() == 1; }));
     EXPECT_FALSE(replacement.front());
-    ASSERT_EQ(request<bool>([&](auto done) { client->put("app", "key", "ready", std::move(done)); }), true);
+    ASSERT_EQ(written([&](auto done) { client->put("app", "key", "ready", std::move(done)); }), true);
     ASSERT_TRUE(run_until([&] { return replacement.size() == 2; }));
     EXPECT_EQ(replacement.back(), "ready");
     EXPECT_EQ(initial, 1);
@@ -257,8 +269,8 @@ namespace
     start_server();
     auto client{Client::start(_io, _server->local_endpoint())};
     ASSERT_TRUE(run_until([&] { return client->is_connected(); }));
-    ASSERT_EQ(request<bool>([&](auto done) { client->put("app", "key", "first", std::move(done)); }), true);
-    ASSERT_EQ(request<bool>([&](auto done) { client->put("app", "key", "second", std::move(done)); }), true);
+    ASSERT_EQ(written([&](auto done) { client->put("app", "key", "first", std::move(done)); }), true);
+    ASSERT_EQ(written([&](auto done) { client->put("app", "key", "second", std::move(done)); }), true);
     client->stop();
     _server.reset();
 
@@ -266,8 +278,55 @@ namespace
     client = Client::start(_io, _server->local_endpoint());
     ASSERT_TRUE(run_until([&] { return client->is_connected(); }));
     ASSERT_TRUE(reads(*client, "second"));
-    ASSERT_EQ(request<bool>([&](auto done) { client->put("app", "key", "new", std::move(done)); }), true);
+    ASSERT_EQ(written([&](auto done) { client->put("app", "key", "new", std::move(done)); }), true);
     EXPECT_TRUE(reads(*client, "new"));
+  }
+
+  TEST_F(SingleServerTest, OnlyOneWriterCanReplaceAGivenRevision)
+  {
+    start_server();
+    const auto first{Client::start(_io, _server->local_endpoint())};
+    const auto second{Client::start(_io, _server->local_endpoint())};
+    ASSERT_TRUE(run_until([&] { return first->is_connected() && second->is_connected(); }));
+    const auto created{request<WriteResult>([&](auto done)
+    {
+      first->put("app", "key", "seed", std::move(done), {.condition = WriteCondition::if_absent()});
+    })};
+    ASSERT_TRUE(created && created->revision());
+    const auto match{WriteCondition::if_revision(*created->revision())};
+    std::optional<WriteResult> left;
+    std::optional<WriteResult> right;
+    first->put("app", "key", "left", [&](const error_code error, const WriteResult result)
+    {
+      EXPECT_FALSE(error);
+      left = result;
+    }, {.condition = match});
+    second->put("app", "key", "right", [&](const error_code error, const WriteResult result)
+    {
+      EXPECT_FALSE(error);
+      right = result;
+    }, {.condition = match});
+    ASSERT_TRUE(run_until([&] { return left && right; }));
+    const auto winner{left->success() ? *left : *right};
+    const auto loser{left->success() ? *right : *left};
+    ASSERT_TRUE(winner.revision());
+    EXPECT_GT(*winner.revision(), *created->revision());
+    EXPECT_EQ(loser.status(), WriteStatus::kVersionConflict);
+    EXPECT_FALSE(loser.revision());
+    EXPECT_TRUE(reads(*first, left->success() ? "left" : "right"));
+    const auto stale{request<WriteResult>([&](auto done)
+    {
+      first->erase("app", "key", std::move(done), {.condition = match});
+    })};
+    ASSERT_TRUE(stale);
+    EXPECT_EQ(stale->status(), WriteStatus::kVersionConflict);
+    const auto erased{request<WriteResult>([&](auto done)
+    {
+      second->erase("app", "key", std::move(done), {.condition = WriteCondition::if_revision(*winner.revision())});
+    })};
+    ASSERT_TRUE(erased && erased->revision());
+    EXPECT_GT(*erased->revision(), *winner.revision());
+    EXPECT_TRUE(reads(*second, std::nullopt));
   }
 
   TEST_F(SingleServerTest, RejectsConflictingRequestIdsAfterReopen)
@@ -279,7 +338,7 @@ namespace
     const auto uuid{Uuid::generate()};
     const auto put{[&](std::string value)
     {
-      return request<bool>([&](auto done) { client->put("app", "key", value, std::move(done), uuid); });
+      return written([&](auto done) { client->put("app", "key", value, std::move(done), {.request_id = uuid}); });
     }};
     ASSERT_EQ(put("original"), true);
     const auto original{SqliteStorage{_db}.read_state("app", "key").revision()};
@@ -308,7 +367,7 @@ namespace
     start_server();
     const auto client{Client::start(_io, _server->local_endpoint())};
     ASSERT_TRUE(run_until([&] { return client->is_connected(); }));
-    ASSERT_EQ(request<bool>([&](auto done) { client->put("app", "key", "kept", std::move(done)); }), true);
+    ASSERT_EQ(written([&](auto done) { client->put("app", "key", "kept", std::move(done)); }), true);
     client->stop();
     _server.reset();
 

@@ -1,6 +1,7 @@
 #pragma once
 #include <memory>
 
+#include "entity/configuration_write.hpp"
 #include "protocol/message.hpp"
 
 namespace cipple::tcp
@@ -10,13 +11,12 @@ namespace cipple::tcp
 
 namespace cipple::message
 {
-  // Fields after the RPC UUID are bool success.
   class PutResponse final : public Message
   {
   public:
-    PutResponse(Uuid uuid, bool success);
+    PutResponse(Uuid uuid, entity::WriteResult result);
 
-    bool success() const noexcept;
+    const entity::WriteResult& result() const noexcept;
 
     static std::unique_ptr<PutResponse> decode(tcp::BufferReader& reader);
 
@@ -24,6 +24,6 @@ namespace cipple::message
     void encode_fields(tcp::BufferWriter& writer) const override;
 
   private:
-    bool _success;
+    entity::WriteResult _result;
   };
 }

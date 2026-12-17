@@ -59,13 +59,13 @@ namespace cipple::client
     };
 
     template <typename Response>
-    auto status_handler(Client::StatusHandler on_done)
+    auto write_handler(Client::WriteHandler on_done)
     {
       return [on_done = std::move(on_done)](const error_code error, const message::Message* response)
       {
         if (on_done)
         {
-          on_done(error, !error && static_cast<const Response&>(*response).success());
+          on_done(error, error ? entity::WriteResult{} : static_cast<const Response&>(*response).result());
         }
       };
     }
@@ -202,17 +202,19 @@ namespace cipple::client
     }
   }
 
-  void Client::put(std::string application_name, std::string key, std::string value, StatusHandler on_done,
-                   const Uuid uuid)
+  void Client::put(std::string application_name, std::string key, std::string value, WriteHandler on_done,
+                   const WriteOptions options)
   {
-    send(message::PutRequest{uuid, std::move(application_name), std::move(key), std::move(value)},
-         MessageType::kPutResponse, status_handler<message::PutResponse>(std::move(on_done)));
+    const auto uuid{options.request_id ? *options.request_id : Uuid::generate()};
+    send(message::PutRequest{uuid, std::move(application_name), std::move(key), std::move(value), options.condition},
+         MessageType::kPutResponse, write_handler<message::PutResponse>(std::move(on_done)));
   }
 
-  void Client::erase(std::string application_name, std::string key, StatusHandler on_done, const Uuid uuid)
+  void Client::erase(std::string application_name, std::string key, WriteHandler on_done, const WriteOptions options)
   {
-    send(message::DeleteRequest{uuid, std::move(application_name), std::move(key)}, MessageType::kDeleteResponse,
-         status_handler<message::DeleteResponse>(std::move(on_done)));
+    const auto uuid{options.request_id ? *options.request_id : Uuid::generate()};
+    send(message::DeleteRequest{uuid, std::move(application_name), std::move(key), options.condition},
+         MessageType::kDeleteResponse, write_handler<message::DeleteResponse>(std::move(on_done)));
   }
 
   void Client::get(std::string application_name, std::string key, GetHandler on_done)
@@ -328,7 +330,14 @@ namespace cipple::client
       return;
     }
     send(message::UnsubscribeRequest{Uuid::generate(), std::move(application_name), std::move(key)},
-         MessageType::kUnsubscribeResponse, status_handler<message::UnsubscribeResponse>(std::move(on_done)));
+         MessageType::kUnsubscribeResponse,
+         [on_done{std::move(on_done)}](const error_code error, const message::Message* response)
+         {
+           if (on_done)
+           {
+             on_done(error, !error && static_cast<const message::UnsubscribeResponse&>(*response).success());
+           }
+         });
   }
 
   void Client::send(const message::Message& request, const MessageType response_type, ResponseHandler on_done,

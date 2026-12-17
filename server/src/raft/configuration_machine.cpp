@@ -545,13 +545,14 @@ namespace cipple::raft
       std::optional<entity::ConfigKey> changed;
       const auto apply{[&](const auto& request, const std::optional<std::string_view> value)
       {
-        const storage::Mutation mutation{request.uuid(), request.application_name(), request.key(), value};
+        const storage::Mutation mutation{request.uuid(), request.application_name(), request.key(), value,
+                                         request.condition()};
         const auto applied{_writer->apply_raft_mutation(mutation, command_hash, sqlite_index)};
         if (applied.data_changed)
         {
           changed.emplace(request.application_name(), request.key());
         }
-        return applied.result.success();
+        return applied.result;
       }};
       if (const auto* request{dynamic_cast<const message::PutRequest*>(decoded.get())})
       {

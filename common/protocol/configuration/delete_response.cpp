@@ -5,25 +5,25 @@
 
 namespace cipple::message
 {
-  DeleteResponse::DeleteResponse(const Uuid uuid, const bool success)
+  DeleteResponse::DeleteResponse(const Uuid uuid, const entity::WriteResult result)
     : Message{MessageType::kDeleteResponse, uuid}
-      , _success{success}
+      , _result{result}
   {
   }
 
-  bool DeleteResponse::success() const noexcept
+  const entity::WriteResult& DeleteResponse::result() const noexcept
   {
-    return _success;
+    return _result;
   }
 
   void DeleteResponse::encode_fields(tcp::BufferWriter& writer) const
   {
-    writer.write_bool(_success);
+    _result.encode(writer);
   }
 
   std::unique_ptr<DeleteResponse> DeleteResponse::decode(tcp::BufferReader& reader)
   {
     const auto uuid{Uuid::from_bytes(reader.read_fixed<16>())};
-    return std::make_unique < DeleteResponse > (uuid, reader.read_bool());
+    return std::make_unique<DeleteResponse>(uuid, entity::WriteResult::decode(reader));
   }
 }

@@ -16,6 +16,7 @@ MAX_FRAME = 16 * 1024 * 1024
 HEARTBEAT_REQUEST = 0
 HEARTBEAT_RESPONSE = 1
 DELETE_REQUEST = 4
+DELETE_RESPONSE = 5
 GET_REQUEST = 6
 GET_RESPONSE = 7
 PUT_REQUEST = 8
@@ -27,6 +28,7 @@ UNSUBSCRIBE_RESPONSE = 13
 DISPATCH_REQUEST = 16
 DISPATCH_RESPONSE = 17
 RETRY_RESPONSE = 18
+
 
 class ProtocolError(Exception):
     pass
@@ -94,12 +96,12 @@ def decode_body(body: bytes) -> tuple[int, uuid.UUID, Reader]:
     return body[0], uuid.UUID(bytes=body[1:17]), Reader(body[17:])
 
 
-def put_request(msg_id: uuid.UUID, application: bytes, key: bytes, value: bytes) -> bytes:
-    return frame(PUT_REQUEST, msg_id, _str(application) + _str(key) + _str(value))
+def put_request(msg_id: uuid.UUID, application: bytes, key: bytes, value: bytes, *, expected: int = -1) -> bytes:
+    return frame(PUT_REQUEST, msg_id, _str(application) + _str(key) + _str(value) + _i64(expected))
 
 
-def delete_request(msg_id: uuid.UUID, application: bytes, key: bytes) -> bytes:
-    return frame(DELETE_REQUEST, msg_id, _str(application) + _str(key))
+def delete_request(msg_id: uuid.UUID, application: bytes, key: bytes, *, expected: int = -1) -> bytes:
+    return frame(DELETE_REQUEST, msg_id, _str(application) + _str(key) + _i64(expected))
 
 
 def get_request(msg_id: uuid.UUID, application: bytes, key: bytes) -> bytes:
@@ -168,13 +170,29 @@ def decode_get(body: bytes) -> State:
     return state
 
 
+@dataclass(frozen=True)
+class WriteResult:
+    status: int
+    revision: int
+
+
+def decode_write(body: bytes, expected: int) -> WriteResult:
+    kind, _msg_id, reader = decode_body(body)
+    if kind != expected or kind not in (PUT_RESPONSE, DELETE_RESPONSE):
+        raise ProtocolError(f"expected write response {expected}, got {kind}")
+    status, revision = reader.u8(), reader.i64()
+    if status not in range(4) or revision < 0 or (revision > 0) != (status == 1) or reader.remaining():
+        raise ProtocolError(f"invalid write result ({status}, {revision})")
+    return WriteResult(status, revision)
+
+
 def decode_bool_response(body: bytes, expected: int) -> bool:
     msg_type, _msg_id, reader = decode_body(body)
     if msg_type != expected:
         raise ProtocolError(f"expected type {expected}, got {msg_type}")
     flag = reader.u8()
-    if reader.remaining():
-        raise ProtocolError("trailing bytes in bool response")
+    if flag > 1 or reader.remaining():
+        raise ProtocolError("invalid bool response")
     return flag == 1
 
 

@@ -33,6 +33,9 @@ namespace
   using boost::system::error_code;
   using cipple::Uuid;
   using cipple::client::Client;
+  using cipple::entity::WriteCondition;
+  using cipple::entity::WriteResult;
+  using cipple::entity::WriteStatus;
 
   enum class Command
   {
@@ -59,7 +62,7 @@ namespace
     bool relay_member{false};
     std::optional<std::uint16_t> relay_port;
     std::optional<std::uint16_t> relay_slots;
-    std::optional<Uuid> request_id;
+    cipple::client::WriteOptions write;
     std::optional<std::uint64_t> unsubscribe_after;
     std::optional<std::chrono::milliseconds> heartbeat_interval;
     std::optional<std::filesystem::path> shard_layout;
@@ -187,6 +190,15 @@ namespace
         options.verbose = true;
         continue;
       }
+      if ((flag == "--if-absent" || flag == "--if-revision") && !options.write.condition.unconditional())
+      {
+        throw std::invalid_argument{"Specify at most one write condition"};
+      }
+      if (flag == "--if-absent")
+      {
+        options.write.condition = WriteCondition::if_absent();
+        continue;
+      }
       if (index == argc)
       {
         throw std::invalid_argument{"Missing value for " + std::string{flag}};
@@ -208,10 +220,15 @@ namespace
           throw std::invalid_argument{"Relay slots must be between 1 and 64"};
         }
       }
+      else if (flag == "--if-revision")
+      {
+        const auto revision{parse_integer<std::int64_t>(value, "Invalid modification revision")};
+        options.write.condition = WriteCondition::if_revision(revision);
+      }
       else if (flag == "--request-id")
       {
-        options.request_id = Uuid::parse(value);
-        if (!options.request_id)
+        options.write.request_id = Uuid::parse(value);
+        if (!options.write.request_id)
         {
           throw std::invalid_argument{"Invalid request UUID"};
         }
@@ -297,7 +314,11 @@ namespace
     {
       throw std::invalid_argument{"Relay, unsubscribe and heartbeat options apply to subscriptions"};
     }
-    if (options.request_id && !writes_configuration(options.command))
+    if (!options.write.condition.unconditional() && !writes_configuration(options.command))
+    {
+      throw std::invalid_argument{"--if-absent and --if-revision require put or delete"};
+    }
+    if (options.write.request_id && !writes_configuration(options.command))
     {
       throw std::invalid_argument{"--request-id requires a write command"};
     }
@@ -323,10 +344,10 @@ namespace
   {
     const bool watching{options.command == Command::kSubscribe};
     const bool writing{writes_configuration(options.command)};
-    auto request_id{options.request_id};
-    if (writing && !request_id)
+    auto write_options{options.write};
+    if (writing && !write_options.request_id)
     {
-      request_id = Uuid::generate();
+      write_options.request_id = Uuid::generate();
     }
     asio::io_context context;
     asio::steady_timer deadline{context, options.timeout};
@@ -359,7 +380,7 @@ namespace
         };
         if (writing && command_started && !wrong_shard)
         {
-          std::cerr << "Write result unknown for " << request_id->to_string()
+          std::cerr << "Write result unknown for " << write_options.request_id->to_string()
             << ". Retry with the same --request-id and "
             << (options.shard_layout ? "the same shard layout.\n" : "the same cluster endpoint list.\n");
         }
@@ -380,8 +401,8 @@ namespace
         finish(1);
       }
     };
-    const auto on_status{
-      [&](const error_code error, const bool success)
+    const auto on_write{
+      [&](const error_code error, const WriteResult outcome)
       {
         if (finished)
         {
@@ -390,17 +411,29 @@ namespace
         if (error)
         {
           report_error(error);
+          return;
         }
-        else if (!success)
+        switch (outcome.status())
         {
-          std::cerr << "Request rejected\n";
-          finish(1);
-        }
-        else
-        {
+        case WriteStatus::kApplied:
+          if (options.verbose)
+          {
+            std::cerr << "Committed revision " << *outcome.revision() << '\n';
+          }
           std::cout << "OK\n";
           finish(0);
+          return;
+        case WriteStatus::kVersionConflict:
+          std::cerr << "Version conflict\n";
+          break;
+        case WriteStatus::kRequestConflict:
+          std::cerr << "Request UUID already used for a different command\n";
+          break;
+        case WriteStatus::kRejected:
+          std::cerr << "Request rejected\n";
+          break;
         }
+        finish(1);
       }
     };
     const auto unsubscribe{
@@ -515,13 +548,13 @@ namespace
         switch (options.command)
         {
         case Command::kPut:
-          client->put(options.application, options.key, options.value, on_status, *request_id);
+          client->put(options.application, options.key, options.value, on_write, write_options);
           break;
         case Command::kGet:
           client->get(options.application, options.key, display);
           break;
         case Command::kDelete:
-          client->erase(options.application, options.key, on_status, *request_id);
+          client->erase(options.application, options.key, on_write, write_options);
           break;
         case Command::kSubscribe:
           break;
@@ -634,6 +667,7 @@ int main(const int argc, char** argv)
       "       cipple_client [OPTIONS] --shards FILE COMMAND APP KEY [ARGS...]\n"
       "Options: --shards FILE (route by APP and KEY; omit ENDPOINT), --selector ordered|hash (alias --route)\n"
       "         --timeout-ms MS, --verbose, --request-id UUID (write command)\n"
+      "         --if-absent or --if-revision N (put and delete, positive modification revision)\n"
       "         --heartbeat-ms MS (subscribe, defaults to 1000)\n"
       "         --relay-member, --relay-port PORT (captain, 0 selects a port), --relay-slots N (default 16, max 64)\n"
       "Shard mode uses only the selected shard's application endpoints; wrong-shard replies are fatal.\n"

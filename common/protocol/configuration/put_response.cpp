@@ -5,25 +5,25 @@
 
 namespace cipple::message
 {
-  PutResponse::PutResponse(const Uuid uuid, const bool success)
+  PutResponse::PutResponse(const Uuid uuid, const entity::WriteResult result)
     : Message{MessageType::kPutResponse, uuid}
-      , _success{success}
+      , _result{result}
   {
   }
 
-  bool PutResponse::success() const noexcept
+  const entity::WriteResult& PutResponse::result() const noexcept
   {
-    return _success;
+    return _result;
   }
 
   void PutResponse::encode_fields(tcp::BufferWriter& writer) const
   {
-    writer.write_bool(_success);
+    _result.encode(writer);
   }
 
   std::unique_ptr<PutResponse> PutResponse::decode(tcp::BufferReader& reader)
   {
     const auto uuid{Uuid::from_bytes(reader.read_fixed<16>())};
-    return std::make_unique < PutResponse > (uuid, reader.read_bool());
+    return std::make_unique<PutResponse>(uuid, entity::WriteResult::decode(reader));
   }
 }

@@ -79,6 +79,7 @@ def put_encode(rid: bytes, app: str, key: str, value: str) -> bytes:
     enc_str(b, app)
     enc_str(b, key)
     enc_str(b, value)
+    b += struct.pack(">q", -1)
     return bytes(b)
 
 
@@ -224,10 +225,10 @@ def main():
             while not stop.is_set():
                 response = recv_frame(publisher)
                 with lock:
-                    if len(response) != 18 or response[0] != T_PUT_RESP:
+                    if len(response) != 26 or response[0] != T_PUT_RESP:
                         errors.append("invalid PUT response")
                     else:
-                        put_replies[response[1:17]] = response[17] == 1
+                        put_replies[response[1:17]] = response[17] == 1 and struct.unpack_from(">q", response, 18)[0] > 0
         except Exception as error:
             if not stop.is_set():
                 with lock:

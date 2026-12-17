@@ -3,6 +3,11 @@
 #include <stdexcept>
 
 #include "entity/configuration_state.hpp"
+#include "entity/configuration_write.hpp"
+#include "protocol/configuration/delete_request.hpp"
+#include "protocol/configuration/delete_response.hpp"
+#include "protocol/configuration/put_request.hpp"
+#include "protocol/configuration/put_response.hpp"
 #include "protocol/subscription/subscribe_request.hpp"
 #include "protocol/message.hpp"
 #include "protocol/message_type.hpp"
@@ -15,7 +20,14 @@ namespace
   using cipple::Uuid;
   using cipple::entity::ConfigurationState;
   using cipple::entity::StateRevision;
+  using cipple::entity::WriteCondition;
+  using cipple::entity::WriteResult;
+  using cipple::entity::WriteStatus;
+  using cipple::message::DeleteRequest;
+  using cipple::message::DeleteResponse;
   using cipple::message::DispatchRequest;
+  using cipple::message::PutRequest;
+  using cipple::message::PutResponse;
   using cipple::message::MessageType;
   using cipple::message::RelayDispatch;
   using cipple::message::to_byte;
@@ -28,6 +40,50 @@ namespace
     body.write_u8(to_byte(type));
     body.write_bytes(Uuid::generate().bytes());
     return body;
+  }
+
+  TEST(MessageProtocolTest, PreservesWriteConditionsAndOriginalCommitRevisions)
+  {
+    const auto round_trip{[](const auto& message)
+    {
+      BufferWriter body;
+      message.encode(body);
+      return decode_message(body.bytes());
+    }};
+    const auto id{Uuid::generate()};
+    for (const auto condition : {WriteCondition{}, WriteCondition::if_absent(), WriteCondition::if_revision(42)})
+    {
+      const auto put{round_trip(PutRequest{id, "a", "k", "", condition})};
+      EXPECT_EQ(dynamic_cast<const PutRequest&>(*put).condition(), condition);
+      const auto erase{round_trip(DeleteRequest{id, "a", "k", condition})};
+      EXPECT_EQ(dynamic_cast<const DeleteRequest&>(*erase).condition(), condition);
+    }
+    for (const auto result : {WriteResult{}, WriteResult{WriteStatus::kApplied, 42},
+                              WriteResult{WriteStatus::kVersionConflict}, WriteResult{WriteStatus::kRequestConflict}})
+    {
+      const auto put{round_trip(PutResponse{id, result})};
+      EXPECT_EQ(dynamic_cast<const PutResponse&>(*put).result(), result);
+      const auto erase{round_trip(DeleteResponse{id, result})};
+      EXPECT_EQ(dynamic_cast<const DeleteResponse&>(*erase).result(), result);
+    }
+  }
+
+  TEST(MessageProtocolTest, RejectsInvalidWriteConditionsAndResults)
+  {
+    EXPECT_THROW(WriteCondition::if_revision(0), std::invalid_argument);
+    EXPECT_THROW(WriteCondition::if_revision(-1), std::invalid_argument);
+    auto body{message_body(MessageType::kDeleteRequest)};
+    body.write_string("a");
+    body.write_string("k");
+    body.write_i64(-2);
+    EXPECT_THROW(decode_message(body.bytes()), std::invalid_argument);
+    for (const auto [status, revision] : {std::pair{1, 0}, {1, -1}, {2, 4}, {4, 0}})
+    {
+      auto result{message_body(MessageType::kPutResponse)};
+      result.write_u8(static_cast<std::uint8_t>(status));
+      result.write_i64(revision);
+      EXPECT_THROW(decode_message(result.bytes()), std::invalid_argument);
+    }
   }
 
   TEST(MessageProtocolTest, RejectsTrailingSubscriptionFields)

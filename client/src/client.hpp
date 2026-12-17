@@ -14,6 +14,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "entity/configuration_write.hpp"
 #include "subscription/subscription.hpp"
 #include "uuid.hpp"
 
@@ -65,13 +66,22 @@ namespace cipple::client
     std::uint16_t relay_slots{16};
   };
 
-  // Use on one I/O thread. Handlers must return normally.
+  struct WriteOptions
+  {
+    entity::WriteCondition condition;
+    // Leave unset to generate a fresh UUID on each invocation.
+    std::optional<Uuid> request_id;
+  };
+
+  // Use on one I/O thread. Only the subscription application callback may throw.
   class Client final : public std::enable_shared_from_this<Client>
   {
   public:
     // An empty error code means the server replied. The bool is the server's result.
     using StatusHandler = std::function<void(boost::system::error_code, bool)>;
-    // The state is borrowed during the callback, null only on transport errors.
+    // Inspect the result only when the error code is empty.
+    using WriteHandler = std::function<void(boost::system::error_code, entity::WriteResult)>;
+    // The state is borrowed during the callback, null only on errors.
     using GetHandler = std::function<void(boost::system::error_code, const entity::ConfigurationState*)>;
 
     static std::shared_ptr<Client> start(boost::asio::io_context& context,
@@ -87,9 +97,9 @@ namespace cipple::client
     void stop();
 
     // After an uncertain write, reuse its UUID and original content on the same cluster.
-    void put(std::string application_name, std::string key, std::string value, StatusHandler on_done,
-             Uuid uuid = Uuid::generate());
-    void erase(std::string application_name, std::string key, StatusHandler on_done, Uuid uuid = Uuid::generate());
+    void put(std::string application_name, std::string key, std::string value, WriteHandler on_done,
+             WriteOptions options = {});
+    void erase(std::string application_name, std::string key, WriteHandler on_done, WriteOptions options = {});
     void get(std::string application_name, std::string key, GetHandler on_done);
 
     // Register once, even before connecting. The SDK restores the last accepted

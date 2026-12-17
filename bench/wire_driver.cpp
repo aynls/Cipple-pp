@@ -137,7 +137,7 @@ namespace
         }
       case MessageType::kPutResponse:
         {
-          if (!static_cast<const cipple::message::PutResponse&>(msg).success())
+          if (!static_cast<const cipple::message::PutResponse&>(msg).result().success())
           {
             ++errors;
           }

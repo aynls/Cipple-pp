@@ -20,6 +20,7 @@ from cipple_acceptance.protocol import (
     decode_dispatch,
     decode_get,
     decode_retry,
+    decode_write,
     get_request,
     put_request,
     subscribe_request,
@@ -163,7 +164,13 @@ def failover(cluster: Cluster) -> None:
         assert cluster.cli(second, "put", "quorum-before-election", request_id=initial)[:2] == (0, "OK\n")
         assert cluster.cli(second, "put", "conflict", request_id=initial)[0] != 0
         assert cluster.cli(second, "get")[:2] == (0, "quorum-before-election\n")
-        assert cluster.cli(second, "put", "quorum-after-election")[:2] == (0, "OK\n")
+        stale = cluster.request(second, put_request(uuid.uuid4(), APP, b"switch", b"stale", expected=sequences[0]))
+        assert decode_write(stale, PUT_RESPONSE).status == 2
+        current = decode_get(cluster.request(second, get_request(uuid.uuid4(), APP, b"switch")))
+        assert current.value == b"quorum-before-election" and current.modified > sequences[0], current
+        updated = cluster.request(second, put_request(uuid.uuid4(), APP, b"switch", b"quorum-after-election",
+                                                     expected=current.modified))
+        assert decode_write(updated, PUT_RESPONSE).revision > current.modified
         assert watcher.wait_for("quorum-after-election", 10, "stdout"), watcher.text()
         assert watcher.text("stdout").splitlines().count("quorum-before-election") == 1, watcher.text()
         assert watcher.text("stdout").splitlines().count("before-failover") == 1, watcher.text()
@@ -196,7 +203,7 @@ def snapshot_catchup(cluster: Cluster) -> None:
     leader = cluster.leader()
     follower = next(node for node in cluster.nodes if node != leader)
     seed = uuid.uuid4()
-    assert decode_bool_response(cluster.request(leader, put_request(seed, APP, b"batch", b"seed")), PUT_RESPONSE)
+    assert decode_write(cluster.request(leader, put_request(seed, APP, b"batch", b"seed")), PUT_RESPONSE).revision
     seed_index = eventually(lambda: cluster.committed_index(follower, seed), "follower did not apply the seed")
     cluster.stop(follower)
     stopped_index = log_range(Path(str(cluster.db(follower)) + ".raft"))[1]
@@ -207,7 +214,7 @@ def snapshot_catchup(cluster: Cluster) -> None:
         for index in range(160):
             final = uuid.uuid4()
             reply = publisher.request(put_request(final, APP, b"batch", str(index).encode("ascii")))
-            assert decode_bool_response(reply, PUT_RESPONSE), f"write {index} was rejected"
+            assert decode_write(reply, PUT_RESPONSE).revision, f"write {index} was rejected"
     finally:
         publisher.close()
 
@@ -250,7 +257,8 @@ def snapshot_catchup(cluster: Cluster) -> None:
     reply = cluster.request(elected, get_request(uuid.uuid4(), APP, b"batch"))
     assert decode_get(reply).value == b"159"
     # Deduplication survives snapshot installation even after the seed has been overwritten.
-    assert decode_bool_response(cluster.request(elected, put_request(seed, APP, b"batch", b"seed")), PUT_RESPONSE)
+    replay = decode_write(cluster.request(elected, put_request(seed, APP, b"batch", b"seed")), PUT_RESPONSE)
+    assert replay.revision == seed_index, replay
     assert cluster.committed_index(elected, seed) == seed_index
     current = decode_get(cluster.request(elected, get_request(uuid.uuid4(), APP, b"batch")))
     assert current.modified == expected and current.value == b"159", current
