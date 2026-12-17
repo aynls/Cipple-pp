@@ -380,6 +380,47 @@ def failover(cluster: Cluster) -> None:
         cluster.observations.append(watcher.text())
 
 
+def stale_prevote(cluster: Cluster) -> None:
+    cluster.start_all()
+    leader = cluster.leader()
+    stale, fresh = (leader + 1) % 3, (leader + 2) % 3
+
+    def write(value: bytes) -> int:
+        mutation = write_id()
+        reply = cluster.request(leader, put_request(mutation, APP, b"election", value))
+        index = decode_write(reply, PUT_RESPONSE).revision
+        assert index
+        eventually(lambda: all(cluster.committed_index(i, mutation) == index for i in cluster.nodes),
+                   "a running node missed the election test write")
+        return index
+
+    def last(node: int) -> tuple[int, int]:
+        return rows(Path(str(cluster.db(node)) + ".raft"),
+                    "SELECT term, idx FROM raft_log ORDER BY idx DESC LIMIT 1")[0]
+
+    old = write(b"old")
+    cluster.stop(stale)
+    current = write(b"current")
+    cluster.close()
+    term, index = last(stale)
+    assert index == old and last(fresh) == (term, current)
+
+    # Start the shorter log first. Its pre-vote cannot win the only other
+    # available vote, so only the up-to-date member should advance the term.
+    cluster.start(stale)
+    time.sleep(0.85)
+    cluster.start(fresh)
+    elected = cluster.leader()
+    next_term, _ = last(elected)
+    cluster.observations.append(f"term {term} -> {next_term}, last indices {old} and {current}, "
+                                f"elected node {elected + 1}")
+    assert elected == fresh and next_term == term + 1, cluster.observations
+    state = decode_get(cluster.request(elected, get_request(uuid.uuid4(), APP, b"election")))
+    assert state.value == b"current" and state.modified == current, state
+    eventually(lambda: rows(cluster.db(stale), "SELECT value FROM configuration") == [(b"current",)],
+               "returning member failed to catch up")
+
+
 def expired_retry(cluster: Cluster) -> None:
     cluster.start_all()
     first = cluster.leader()
@@ -615,7 +656,7 @@ def run_raft(server: Path, client: Path, work: Path, env: dict[str, str]) -> lis
     cases = []
     for name, run in (("raft_rpc_limits", rpc_limits), ("configuration_capacity", configuration_capacity),
                       ("raft_follower_pressure", follower_pressure), ("raft_quorum_pressure", quorum_pressure),
-                      ("raft_failover", failover),
+                      ("raft_failover", failover), ("raft_stale_prevote", stale_prevote),
                       ("raft_expired_retry", expired_retry), ("raft_empty_log_election", empty_log_election),
                       ("raft_checkpoint_restart", checkpoint_restart), ("raft_snapshot_catchup", snapshot_catchup)):
         cluster = Cluster(server, client, work / name, env)

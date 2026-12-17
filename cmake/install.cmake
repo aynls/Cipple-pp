@@ -15,7 +15,8 @@ foreach (dependency IN ITEMS boost-asio asio sqlite3 nuraft)
     install(FILES "${dependencies}/share/${dependency}/copyright" DESTINATION licenses
             RENAME "${dependency}.txt")
 endforeach ()
-install(FILES ports/nuraft/bound-rpc-sessions.patch ports/nuraft/fix-build-compatibility-issues.patch
+install(FILES ports/nuraft/bound-rpc-sessions.patch ports/nuraft/check-prevote-log.patch
+        ports/nuraft/fix-build-compatibility-issues.patch
         ports/nuraft/LICENSE-vcpkg.txt DESTINATION licenses/nuraft-patches)
 
 install(TARGETS cipple_client cipple_server cipple_bench RUNTIME DESTINATION bin)

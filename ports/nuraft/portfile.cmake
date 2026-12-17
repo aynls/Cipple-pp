@@ -11,6 +11,7 @@ vcpkg_from_github(
     PATCHES
         fix-build-compatibility-issues.patch
         bound-rpc-sessions.patch
+        check-prevote-log.patch
 )
 
 vcpkg_cmake_configure(

@@ -11,7 +11,8 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
         ports/nuraft/vcpkg.json
         ports/nuraft/portfile.cmake
         ports/nuraft/fix-build-compatibility-issues.patch
-        ports/nuraft/bound-rpc-sessions.patch)
+        ports/nuraft/bound-rpc-sessions.patch
+        ports/nuraft/check-prevote-log.patch)
 
 find_package(Boost CONFIG REQUIRED COMPONENTS asio)
 find_package(unofficial-sqlite3 CONFIG REQUIRED)
