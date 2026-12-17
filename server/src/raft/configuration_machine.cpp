@@ -818,7 +818,7 @@ namespace cipple::raft
       const auto final{snapshot_path(_database, index)};
       std::error_code ignored;
       std::filesystem::remove(temporary, ignored);
-      _writer->backup_database(temporary);
+      SqliteStorage::ReadSnapshot{_database, checked_log_index(index)}.backup_to(temporary);
       const auto size{std::filesystem::file_size(temporary)};
       const auto digest{sha256_file(temporary, size)};
       rename_replace(temporary, final);

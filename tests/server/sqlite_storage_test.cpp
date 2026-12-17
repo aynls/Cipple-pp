@@ -43,6 +43,8 @@ namespace
       std::error_code error;
       std::filesystem::remove(_path, error);
       EXPECT_FALSE(error) << error.message();
+      std::filesystem::remove(_image, error);
+      EXPECT_FALSE(error) << error.message();
     }
 
     void execute_sql(const char* sql, std::int64_t* result = nullptr) const
@@ -76,7 +78,32 @@ namespace
     const std::filesystem::path _path{
       std::filesystem::temp_directory_path() / ("cipple-storage-" + Uuid::generate().to_string() + ".db")
     };
+    const std::filesystem::path _image{_path.string() + ".export"};
   };
+
+  TEST_F(SqliteStorageTest, ExportsThePinnedPrefixWhileNewWritesCommit)
+  {
+    SqliteStorage writer{_path};
+    const auto first{update("before")};
+    ASSERT_TRUE(writer.apply_raft_mutation(first, kCommandHash, {1, kNowMs}).data_changed);
+    {
+      const SqliteStorage::ReadSnapshot view{_path, 1};
+      ASSERT_TRUE(writer.apply_raft_mutation(update("after"), kCommandHash, {2, kNowMs + 1}).data_changed);
+      EXPECT_THROW((SqliteStorage::ReadSnapshot{_path, 1}), std::runtime_error);
+      view.backup_to(_image);
+    }
+
+    EXPECT_EQ(writer.raft_applied_index(), 2);
+    EXPECT_EQ(writer.read_state("app", "key").value(), "after");
+    EXPECT_FALSE(std::filesystem::exists(_image.string() + "-wal"));
+    EXPECT_FALSE(std::filesystem::exists(_image.string() + "-shm"));
+    SqliteStorage snapshot{_image};
+    EXPECT_EQ(snapshot.raft_applied_index(), 1);
+    EXPECT_EQ(snapshot.read_state("app", "key").value(), "before");
+    const auto retry{snapshot.apply_raft_mutation(first, kCommandHash, {3, kNowMs + 2})};
+    EXPECT_EQ(retry.result.revision(), 1);
+    EXPECT_FALSE(retry.data_changed);
+  }
 
   TEST_F(SqliteStorageTest, RollsBackRaftMutationWhenCommitFails)
   {

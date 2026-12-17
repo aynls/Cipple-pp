@@ -430,6 +430,36 @@ namespace cipple::storage
       return now;
     }
 
+    void copy_database(sqlite3* source, sqlite3* destination)
+    {
+      auto* raw{sqlite3_backup_init(destination, "main", source, "main")};
+      if (!raw)
+      {
+        throw_sqlite(destination, sqlite3_errcode(destination), "initialize SQLite backup");
+      }
+      std::unique_ptr<sqlite3_backup, decltype(&sqlite3_backup_finish)> backup{raw, sqlite3_backup_finish};
+      int step{SQLITE_OK};
+      std::size_t busy_retries{0};
+      while (step == SQLITE_OK || step == SQLITE_BUSY || step == SQLITE_LOCKED)
+      {
+        step = sqlite3_backup_step(backup.get(), 512);
+        if (step == SQLITE_BUSY || step == SQLITE_LOCKED)
+        {
+          if (++busy_retries > 10'000)
+          {
+            throw_sqlite(destination, step, "wait for SQLite backup access");
+          }
+          sqlite3_sleep(1);
+        }
+      }
+      const auto finished{sqlite3_backup_finish(backup.release())};
+      if (step != SQLITE_DONE)
+      {
+        throw_sqlite(destination, step, "copy SQLite database");
+      }
+      check(destination, finished, "finish SQLite backup");
+    }
+
     void validate_snapshot_info(const SqliteStorage::RaftSnapshotInfo& snapshot)
     {
       constexpr auto max{static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())};
@@ -619,9 +649,24 @@ namespace cipple::storage
     transaction.commit();
   }
 
-  void SqliteStorage::backup_database(const std::filesystem::path& destination) const
+  SqliteStorage::ReadSnapshot::ReadSnapshot(const std::filesystem::path& database, const std::int64_t expected_index)
   {
-    const std::lock_guard lock{_mutex};
+    const auto path{database.u8string()};
+    sqlite3* db{nullptr};
+    const auto result{sqlite3_open_v2(reinterpret_cast<const char*>(path.c_str()), &db, SQLITE_OPEN_READONLY, nullptr)};
+    _db.reset(db);
+    check(db, result, "open snapshot reader");
+    check(db, sqlite3_busy_timeout(db, 5000), "set snapshot reader timeout");
+    execute_sql(db, "BEGIN", "start snapshot read");
+    // BEGIN alone does not fix a WAL read view. The first SELECT does.
+    if (read_raft_state(db).applied_index != expected_index)
+    {
+      throw std::runtime_error{"SQLite state no longer matches the requested Raft index"};
+    }
+  }
+
+  void SqliteStorage::ReadSnapshot::backup_to(const std::filesystem::path& destination) const
+  {
     const auto utf8_path{destination.u8string()};
     sqlite3* raw_destination{nullptr};
     const auto open_result{
@@ -632,36 +677,13 @@ namespace cipple::storage
     check(raw_destination, open_result, "open backup destination");
     execute_sql(raw_destination, "PRAGMA synchronous = FULL", "set backup synchronous mode");
 
-    auto* raw_backup{
-      sqlite3_backup_init(raw_destination, "main", _db.get(), "main")
-    };
-    if (raw_backup == nullptr)
+    copy_database(_db.get(), raw_destination);
+    // Only the main file is transferred. Opening it on the receiver must not
+    // depend on a WAL or create read-only WAL sidecars next to the pending file.
+    const Statement journal_mode{raw_destination, "PRAGMA journal_mode = DELETE"};
+    if (!journal_mode.next() || journal_mode.bytes(0) != "delete")
     {
-      throw_sqlite(raw_destination, sqlite3_errcode(raw_destination), "initialize backup");
-    }
-    std::unique_ptr<sqlite3_backup, decltype(&sqlite3_backup_finish)> backup{raw_backup, sqlite3_backup_finish};
-    int step{SQLITE_OK};
-    std::size_t busy_retries{0};
-    while (step == SQLITE_OK || step == SQLITE_BUSY || step == SQLITE_LOCKED)
-    {
-      step = sqlite3_backup_step(backup.get(), 512);
-      if (step == SQLITE_BUSY || step == SQLITE_LOCKED)
-      {
-        if (++busy_retries > 10'000)
-        {
-          throw_sqlite(raw_destination, step, "wait for backup database access");
-        }
-        sqlite3_sleep(1);
-      }
-    }
-    const auto finish_result{sqlite3_backup_finish(backup.release())};
-    if (step != SQLITE_DONE)
-    {
-      throw_sqlite(raw_destination, step, "copy database backup");
-    }
-    if (finish_result != SQLITE_OK)
-    {
-      throw_sqlite(raw_destination, finish_result, "finish database backup");
+      throw std::runtime_error{"SQLite snapshot export requires a self-contained database"};
     }
   }
 
@@ -684,37 +706,7 @@ namespace cipple::storage
         throw std::runtime_error{"Raft snapshot image applied index does not match its metadata"};
       }
 
-      auto* raw_backup{
-        sqlite3_backup_init(_db.get(), "main", raw_source, "main")
-      };
-      if (raw_backup == nullptr)
-      {
-        throw_sqlite(_db.get(), sqlite3_errcode(_db.get()), "initialize Raft snapshot restore");
-      }
-      std::unique_ptr<sqlite3_backup, decltype(&sqlite3_backup_finish)> backup{raw_backup, sqlite3_backup_finish};
-      int step{SQLITE_OK};
-      std::size_t busy_retries{0};
-      while (step == SQLITE_OK || step == SQLITE_BUSY || step == SQLITE_LOCKED)
-      {
-        step = sqlite3_backup_step(backup.get(), 512);
-        if (step == SQLITE_BUSY || step == SQLITE_LOCKED)
-        {
-          if (++busy_retries > 10'000)
-          {
-            throw_sqlite(_db.get(), step, "wait for Raft snapshot restore access");
-          }
-          sqlite3_sleep(1);
-        }
-      }
-      const auto finish_result{sqlite3_backup_finish(backup.release())};
-      if (step != SQLITE_DONE)
-      {
-        throw_sqlite(_db.get(), step, "restore Raft snapshot image");
-      }
-      if (finish_result != SQLITE_OK)
-      {
-        throw_sqlite(_db.get(), finish_result, "finish Raft snapshot restore");
-      }
+      copy_database(raw_source, _db.get());
       if (read_raft_state(_db.get()).applied_index != static_cast<std::int64_t>(snapshot.log_index))
       {
         throw std::runtime_error{"restored Raft snapshot has an unexpected applied index"};

@@ -76,8 +76,9 @@ namespace cipple::storage
     // A crash between those two durable steps is repaired from the pending image
     // before the state machine is opened again.
     void restore_raft_snapshot(const std::filesystem::path& image, const RaftSnapshotInfo& snapshot);
-    // Consistently copies this database using SQLite's online backup API.
-    void backup_database(const std::filesystem::path& destination) const;
+
+    // A dedicated WAL reader fixes one applied prefix while the live writer advances.
+    class ReadSnapshot;
 
   private:
     struct CloseDatabase
@@ -87,5 +88,15 @@ namespace cipple::storage
 
     std::unique_ptr<sqlite3, CloseDatabase> _db;
     mutable std::mutex _mutex;
+  };
+
+  class SqliteStorage::ReadSnapshot final
+  {
+  public:
+    ReadSnapshot(const std::filesystem::path& database, std::int64_t expected_index);
+    void backup_to(const std::filesystem::path& destination) const;
+
+  private:
+    std::unique_ptr<sqlite3, CloseDatabase> _db;
   };
 }
