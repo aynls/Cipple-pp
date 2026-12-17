@@ -56,6 +56,9 @@ namespace cipple::raft
 
     explicit RaftLogStore(std::shared_ptr<RaftDatabase> database);
 
+    nuraft::ptr<std::vector<nuraft::ptr<nuraft::log_entry>>> read_entries(
+        nuraft::ulong start, nuraft::ulong end, nuraft::int64 batch_size_hint_in_bytes) const;
+
     struct SnapshotBoundary
     {
       nuraft::ulong index;

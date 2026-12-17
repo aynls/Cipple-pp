@@ -877,11 +877,21 @@ namespace cipple::raft
   nuraft::ptr<std::vector<nuraft::ptr<nuraft::log_entry>>> RaftLogStore::log_entries(const nuraft::ulong start,
                                                                                    const nuraft::ulong end)
   {
-    return log_entries_ext(start, end, 0);
+    return read_entries(start, end, 0);
   }
 
   nuraft::ptr<std::vector<nuraft::ptr<nuraft::log_entry>>> RaftLogStore::log_entries_ext(
       const nuraft::ulong start, const nuraft::ulong end, const nuraft::int64 batch_size_hint_in_bytes)
+  {
+    // NuRaft uses this path to build AppendEntries. Finish the entry that
+    // crosses the hint, so even a single maximum-size mutation makes progress.
+    constexpr nuraft::int64 kBatchBytes{8 << 20};
+    return read_entries(start, end, batch_size_hint_in_bytes == 0 ? kBatchBytes
+                                                                 : std::min(kBatchBytes, batch_size_hint_in_bytes));
+  }
+
+  nuraft::ptr<std::vector<nuraft::ptr<nuraft::log_entry>>> RaftLogStore::read_entries(
+      const nuraft::ulong start, const nuraft::ulong end, const nuraft::int64 batch_size_hint_in_bytes) const
   {
     if (end < start)
     {

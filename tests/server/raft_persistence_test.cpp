@@ -30,9 +30,9 @@ namespace
       EXPECT_FALSE(error) << error.message();
     }
 
-    static void append(nuraft::log_store& store, const nuraft::ulong term)
+    static void append(nuraft::log_store& store, const nuraft::ulong term, const std::size_t bytes = 1)
     {
-      auto entry{nuraft::cs_new<nuraft::log_entry>(term, nuraft::buffer::alloc(1))};
+      auto entry{nuraft::cs_new<nuraft::log_entry>(term, nuraft::buffer::alloc(bytes))};
       store.append(entry);
     }
 
@@ -51,6 +51,20 @@ namespace
       1, {{1, "127.0.0.1:7101"}, {2, "127.0.0.1:7102"}, {3, "127.0.0.1:7103"}}, _directory / "log.db"
     };
   };
+
+  TEST_F(RaftPersistenceTest, ReplicationBoundsLargeBatchesWithoutTruncatingExplicitRangeReads)
+  {
+    RaftStateManager state{_options};
+    const auto store{state.load_log_store()};
+    append(*store, 1, 5 << 20);
+    append(*store, 1, 5 << 20);
+    append(*store, 1);
+    EXPECT_EQ(store->log_entries_ext(1, 4, 0)->size(), 2);
+    EXPECT_EQ(store->log_entries_ext(1, 4, 64 << 20)->size(), 2);
+    EXPECT_EQ(store->log_entries_ext(1, 4, 1)->size(), 1);
+    EXPECT_TRUE(store->log_entries_ext(1, 4, -1)->empty());
+    EXPECT_EQ(store->log_entries(1, 4)->size(), 3);
+  }
 
   TEST_F(RaftPersistenceTest, InstalledSnapshotDiscardsConflictingSuffixAndKeepsTermAfterReopen)
   {
