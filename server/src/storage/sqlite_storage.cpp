@@ -485,11 +485,21 @@ namespace cipple::storage
     const std::lock_guard lock{_mutex};
     auto* db{_db.get()};
     const Transaction transaction{db};
-    advance_applied_index(db, context);
+    const auto now{advance_applied_index(db, context)};
+    const auto issued{mutation.uuid.timestamp_ms()};
     RaftMutationResult applied;
-    // Replay the first result before inspecting the current version. A retry may
-    // arrive after this request or another writer has invalidated the condition.
-    if (const auto previous{find_request_result(db, mutation.uuid)})
+    // Check time first, regardless of whether a stale result still exists.
+    // The UUIDv7 time is a 48-bit nonnegative value, so both operations fit i64.
+    if (!issued || *issued - now > entity::kMaxWriteClockLeadMs)
+    {
+      applied.result = WriteResult{WriteStatus::kInvalidTimestamp};
+    }
+    else if (*issued + entity::kWriteLifetimeMs <= now)
+    {
+      applied.result = WriteResult{WriteStatus::kExpired};
+    }
+    // A valid retry replays the original outcome before checking the current version.
+    else if (const auto previous{find_request_result(db, mutation.uuid)})
     {
       applied.result = std::ranges::equal(command_hash, previous->command_hash)
         ? previous->result : WriteResult{WriteStatus::kRequestConflict};

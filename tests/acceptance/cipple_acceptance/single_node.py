@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 import uuid
 from contextlib import closing
 from pathlib import Path
@@ -22,8 +23,8 @@ from cipple_acceptance.protocol import (
     get_request,
     put_request,
     subscribe_request,
-    write_id,
     unsubscribe_request,
+    write_id,
 )
 from cipple_acceptance.runtime import Child, cmdline, reserve_ports
 from cipple_acceptance.sqlite_obs import format_db
@@ -75,6 +76,7 @@ def run_single_node(server_bin: Path, client_bin: Path, work: Path, env: dict[st
         cases.append(_cli_crud(client_bin, port, env, work))
         cases.append(_cli_empty_value(client_bin, port, env, work))
         cases.append(_conditional_writes(client_bin, port, env, work))
+        cases.append(_invalid_write_times(client_bin, port, env, work))
         cases.append(_protocol_bytes_and_subscription(port))
         cases.append(_subscriber_ack(port))
         cases.append(_unchanged_reconnect(port))
@@ -195,6 +197,33 @@ def _conditional_writes(client_bin: Path, port: int, env: dict[str, str], work: 
     except AssertionError as error:
         return _case("conditional_writes", "fail", str(error), commands, observations)
     return _case("conditional_writes", "pass", "条件写入、旧版本拒绝、UUID 冲突与原结果重试符合预期。", commands, observations)
+
+
+def _invalid_write_times(client_bin: Path, port: int, env: dict[str, str], work: Path) -> dict:
+    key = b"deadline"
+    commands, observations = [], []
+    try:
+        with closing(Conn("127.0.0.1", port)) as conn:
+            original = decode_write(conn.request(put_request(write_id(), APP, key, b"kept")), PUT_RESPONSE)
+            assert original.revision, original
+            now_ms = time.time_ns() // 1_000_000
+            expired, future = write_id(now_ms - 61_000), write_id(now_ms + 60_000)
+            for request_id, expected in ((expired, 4), (future, 5), (uuid.uuid4(), 5)):
+                result = decode_write(conn.request(delete_request(request_id, APP, key)), DELETE_RESPONSE)
+                observations.append(f"{request_id} returned {result}")
+                assert result.status == expected, observations[-1]
+            for request_id, message in ((expired, "Write request expired"), (future, "Invalid write timestamp")):
+                args = ["--request-id", str(request_id), _endpoint(port), "delete", "acc", key.decode()]
+                code, out, err, command = _cli(client_bin, args, env, work)
+                commands.append(command)
+                observations.append(f"exit={code} stdout={out!r} stderr={err.strip()!r}")
+                assert code == 1 and message in err, observations[-1]
+            current = decode_get(conn.request(get_request(uuid.uuid4(), APP, key)))
+            assert current.value == b"kept" and current.modified == original.revision, current
+    except AssertionError as error:
+        return _case("invalid_write_times", "fail", str(error), commands, observations)
+    return _case("invalid_write_times", "pass", "服务端拒绝过期、时间过于超前和缺少时间戳的写入，原值与版本不变。",
+                 commands, observations)
 
 
 def _protocol_bytes_and_subscription(port: int) -> dict:

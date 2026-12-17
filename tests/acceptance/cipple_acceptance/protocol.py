@@ -192,7 +192,7 @@ def decode_write(body: bytes, expected: int) -> WriteResult:
     if kind != expected or kind not in (PUT_RESPONSE, DELETE_RESPONSE):
         raise ProtocolError(f"expected write response {expected}, got {kind}")
     status, revision = reader.u8(), reader.i64()
-    if status not in range(4) or revision < 0 or (revision > 0) != (status == 1) or reader.remaining():
+    if status not in range(6) or revision < 0 or (revision > 0) != (status == 1) or reader.remaining():
         raise ProtocolError(f"invalid write result ({status}, {revision})")
     return WriteResult(status, revision)
 

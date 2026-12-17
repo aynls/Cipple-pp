@@ -377,7 +377,7 @@ namespace
         if (writing && command_started && !wrong_shard)
         {
           std::cerr << "Write result unknown for " << write_options.request_id->to_string()
-            << ". Retry with the same --request-id and "
+            << ". Within the original write window, retry with the same --request-id and "
             << (options.shard_layout ? "the same shard layout.\n" : "the same cluster endpoint list.\n");
         }
         if (error == asio::error::timed_out && options.endpoints.size() == 1 && !watching)
@@ -424,6 +424,12 @@ namespace
           break;
         case WriteStatus::kRequestConflict:
           std::cerr << "Request UUID already used for a different command\n";
+          break;
+        case WriteStatus::kExpired:
+          std::cerr << "Write request expired. An earlier attempt may have committed. Check the current state with GET.\n";
+          break;
+        case WriteStatus::kInvalidTimestamp:
+          std::cerr << "Invalid write timestamp. Check the UUIDv7 and the client and cluster clocks.\n";
           break;
         case WriteStatus::kRejected:
           std::cerr << "Request rejected\n";

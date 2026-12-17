@@ -30,12 +30,19 @@ namespace cipple::entity
     std::int64_t _expected{-1};
   };
 
+  // PUT/DELETE validity is fixed by the UUIDv7 creation time. Changing the
+  // transport timeout or reconnecting never extends this window.
+  inline constexpr std::int64_t kWriteLifetimeMs{60'000};
+  inline constexpr std::int64_t kMaxWriteClockLeadMs{5'000};
+
   enum class WriteStatus : std::uint8_t
   {
     kRejected = 0,
     kApplied = 1,
     kVersionConflict = 2,
     kRequestConflict = 3,
+    kExpired = 4,
+    kInvalidTimestamp = 5,
   };
 
   class WriteResult final

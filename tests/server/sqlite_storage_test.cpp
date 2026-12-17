@@ -227,6 +227,67 @@ namespace
     EXPECT_EQ(storage.read_state("app", "key").revision(), StateRevision(12, 9));
   }
 
+  TEST_F(SqliteStorageTest, RetryDoesNotRenewTheOriginalDeadline)
+  {
+    SqliteStorage storage{_path};
+    const auto first{update("old")};
+    const auto original{storage.apply_raft_mutation(first, kCommandHash, {1, kNowMs})};
+    ASSERT_TRUE(original.data_changed);
+    const auto replacement{update("new")};
+    ASSERT_TRUE(storage.apply_raft_mutation(replacement, kCommandHash, {2, kNowMs + 1}).data_changed);
+    constexpr auto deadline{kNowMs + cipple::entity::kWriteLifetimeMs};
+    const auto retry{storage.apply_raft_mutation(first, kCommandHash, {3, deadline - 1})};
+    EXPECT_EQ(retry.result, original.result);
+    EXPECT_FALSE(retry.data_changed);
+
+    const auto late{storage.apply_raft_mutation(first, kCommandHash, {4, deadline})};
+    EXPECT_EQ(late.result.status(), WriteStatus::kExpired);
+    EXPECT_FALSE(late.result.revision());
+    EXPECT_FALSE(late.data_changed);
+    const auto state{storage.read_state("app", "key")};
+    EXPECT_EQ(state.value(), "new");
+    EXPECT_EQ(state.revision(), StateRevision(4, 2));
+  }
+
+  TEST_F(SqliteStorageTest, RejectsExpiredAndUnboundedRequestsWithoutCreatingResults)
+  {
+    SqliteStorage storage{_path};
+    const Mutation invalid{Uuid::generate(), "app", "key", "old protocol"};
+    const auto lead{cipple::entity::kMaxWriteClockLeadMs};
+    const Mutation future{Uuid::generate_v7(kNowMs + lead + 1), "app", "key", "invalid"};
+    const Mutation late{Uuid::generate_v7(kNowMs - cipple::entity::kWriteLifetimeMs), "app", "key", "late"};
+    const WriteResult invalid_time{WriteStatus::kInvalidTimestamp};
+    EXPECT_EQ(storage.apply_raft_mutation(invalid, kCommandHash, {1, kNowMs}).result, invalid_time);
+    EXPECT_EQ(storage.apply_raft_mutation(future, kCommandHash, {2, kNowMs}).result, invalid_time);
+    EXPECT_EQ(storage.apply_raft_mutation(late, kCommandHash, {3, kNowMs}).result.status(), WriteStatus::kExpired);
+    EXPECT_EQ(count("SELECT COUNT(*) FROM request_result"), 0);
+    EXPECT_EQ(storage.read_state("app", "key").revision(), StateRevision(3, std::nullopt));
+    const Mutation allowed{Uuid::generate_v7(kNowMs + lead), "app", "key", "allowed"};
+    EXPECT_TRUE(storage.apply_raft_mutation(allowed, kCommandHash, {4, kNowMs}).data_changed);
+    EXPECT_EQ(count("SELECT COUNT(*) FROM request_result"), 1);
+  }
+
+  TEST_F(SqliteStorageTest, ExpiredDeleteCannotRemoveARecreatedKeyEvenWhenTheLeaderClockRegresses)
+  {
+    const auto deletion{erase()};
+    constexpr auto deadline{kNowMs + cipple::entity::kWriteLifetimeMs};
+    {
+      SqliteStorage storage{_path};
+      ASSERT_TRUE(storage.apply_raft_mutation(update(), kCommandHash, {1, kNowMs}).data_changed);
+      ASSERT_TRUE(storage.apply_raft_mutation(deletion, kCommandHash, {2, kNowMs}).data_changed);
+      const Mutation fresh{Uuid::generate_v7(deadline), "app", "key", "recreated"};
+      ASSERT_TRUE(storage.apply_raft_mutation(fresh, kCommandHash, {3, deadline}).data_changed);
+    }
+
+    SqliteStorage reopened{_path};
+    const auto replay{reopened.apply_raft_mutation(deletion, kCommandHash, {4, kNowMs + 1})};
+    EXPECT_EQ(replay.result.status(), WriteStatus::kExpired);
+    EXPECT_FALSE(replay.data_changed);
+    const auto current{reopened.read_state("app", "key")};
+    EXPECT_EQ(current.value(), "recreated");
+    EXPECT_EQ(current.revision(), StateRevision(4, 3));
+  }
+
   TEST_F(SqliteStorageTest, RejectsDatabaseWithMissingModificationRevision)
   {
     {
