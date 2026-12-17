@@ -201,8 +201,9 @@ namespace
     const auto budget{std::make_shared<BufferBudget>(frame->capacity())};
     const SessionLimits limits{.max_queued_bytes = 2 * frame->size(), .buffer_budget = budget};
     const auto ignore{[](Session&, std::unique_ptr<Message>) {}};
-    const auto a{Session::start(_listener.accept(), ignore, {}, limits)};
-    const auto b{Session::start(_listener.accept(), ignore, {}, limits)};
+    int drained{0};
+    const auto a{Session::start(_listener.accept(), ignore, {}, limits, [] { FAIL() << "cancelled"; })};
+    const auto b{Session::start(_listener.accept(), ignore, {}, limits, [&] { ++drained; })};
 
     ASSERT_FALSE(a->async_send(frame));
     ASSERT_FALSE(a->async_send(frame));
@@ -210,14 +211,19 @@ namespace
     ASSERT_FALSE(b->async_send(frame));
     EXPECT_EQ(budget->used_bytes(), frame->capacity());
     EXPECT_EQ(b->async_send(message), asio::error::no_buffer_space);
+    ASSERT_FALSE(b->async_send(frame));
+    EXPECT_EQ(b->queued_bytes(), 2 * frame->size());
     a->close();
     EXPECT_EQ(budget->used_bytes(), frame->capacity());
     ASSERT_TRUE(run_until([&] { return budget->used_bytes() == 0; }));
+    EXPECT_EQ(b->queued_bytes(), 0u);
+    EXPECT_EQ(drained, 1);
 
     ASSERT_FALSE(b->async_send(message));
     b->close();
     EXPECT_EQ(budget->used_bytes(), frame->capacity());
     EXPECT_TRUE(run_until([&] { return budget->used_bytes() == 0; }));
+    EXPECT_EQ(drained, 1);
   }
 
   TEST_F(TcpTransportTest, ReservesBeforeReadingAndReleasesBeforeReplyingOrAfterCancellation)

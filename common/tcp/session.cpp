@@ -25,7 +25,7 @@ namespace cipple::tcp
   }
 
   std::shared_ptr<Session> Session::start(boost::asio::ip::tcp::socket socket, MessageHandler on_message,
-                                          CloseHandler on_close, const SessionLimits limits)
+                                          CloseHandler on_close, const SessionLimits limits, DrainHandler on_drained)
   {
     limits.validate();
     if (!socket.is_open() || !on_message)
@@ -34,7 +34,7 @@ namespace cipple::tcp
     }
     auto session{
       std::shared_ptr<Session>{
-        new Session{std::move(socket), std::move(on_message), std::move(on_close), limits}
+        new Session{std::move(socket), std::move(on_message), std::move(on_close), limits, std::move(on_drained)}
       }
     };
     session->read_prefix();
@@ -42,11 +42,12 @@ namespace cipple::tcp
   }
 
   Session::Session(boost::asio::ip::tcp::socket socket, MessageHandler on_message, CloseHandler on_close,
-                   const SessionLimits limits)
+                   const SessionLimits limits, DrainHandler on_drained)
     : _socket{std::move(socket)}
       , _limits{limits}
       , _on_message{std::move(on_message)}
       , _on_close{std::move(on_close)}
+      , _on_drained{std::move(on_drained)}
   {
   }
 
@@ -142,6 +143,11 @@ namespace cipple::tcp
   bool Session::is_open() const noexcept
   {
     return !_closed;
+  }
+
+  std::size_t Session::queued_bytes() const noexcept
+  {
+    return _queued_bytes;
   }
 
   std::chrono::steady_clock::time_point Session::last_received() const noexcept
@@ -300,6 +306,10 @@ namespace cipple::tcp
     if (on_written)
     {
       on_written({});
+    }
+    if (!_closed && !_queued_bytes && _on_drained)
+    {
+      _on_drained();
     }
     write_next();
   }

@@ -34,10 +34,13 @@ namespace cipple::tcp
     using MessageHandler = std::function<void(Session &, std::unique_ptr<message::Message>)>;
     using CloseHandler = std::function<void(boost::system::error_code)>;
     using WriteHandler = std::function<void(boost::system::error_code)>;
+    using DrainHandler = std::function<void()>;
 
     // Takes a connected socket and starts the read loop. The session stays alive while I/O is pending.
+    // on_drained runs when successful writes empty the queue, never on cancellation.
     static std::shared_ptr<Session> start(boost::asio::ip::tcp::socket socket, MessageHandler on_message,
-                                          CloseHandler on_close = {}, SessionLimits limits = {});
+                                          CloseHandler on_close = {}, SessionLimits limits = {},
+                                          DrainHandler on_drained = {});
     ~Session() noexcept;
 
     // Returns the enqueue result. Accepted frames report the local write result or close reason once.
@@ -49,6 +52,7 @@ namespace cipple::tcp
                                                        WriteHandler on_written = {});
     void close();
     bool is_open() const noexcept;
+    std::size_t queued_bytes() const noexcept;
     std::chrono::steady_clock::time_point last_received() const noexcept;
     std::chrono::steady_clock::time_point last_enqueued() const noexcept;
 
@@ -65,7 +69,7 @@ namespace cipple::tcp
     };
 
     Session(boost::asio::ip::tcp::socket socket, MessageHandler on_message, CloseHandler on_close,
-            SessionLimits limits);
+            SessionLimits limits, DrainHandler on_drained);
 
     void read_prefix();
     void on_prefix(boost::system::error_code error);
@@ -79,6 +83,7 @@ namespace cipple::tcp
     SessionLimits _limits;
     MessageHandler _on_message;
     CloseHandler _on_close;
+    DrainHandler _on_drained;
     std::array<std::uint8_t, kFrameLengthPrefixSize> _prefix{};
     std::unique_ptr<std::uint8_t[]> _body;
     std::size_t _body_length{0};
