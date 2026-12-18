@@ -177,6 +177,39 @@ namespace
     EXPECT_FALSE(std::filesystem::exists(_db));
   }
 
+  TEST_F(SingleServerTest, GroupSharesOneSubscriptionAndRoutesMemberRequestsToServer)
+  {
+    start_server({.max_subscriptions = 1});
+    const auto endpoint{_server->local_endpoint()};
+    const auto captain{Client::start(_io, endpoint, {}, {.relay_port = 0})};
+    int local{0};
+    captain->subscribe("app", "key", [&](const ConfigurationState&) { ++local; return true; });
+    ASSERT_TRUE(run_until([&] { return local == 1; }));
+    const auto member{Client::start(_io, endpoint, {}, {.relay_member = true})};
+    std::vector<std::optional<std::string>> states;
+    member->subscribe("app", "key", [&](const ConfigurationState& state)
+    {
+      states.push_back(state.value());
+      return true;
+    });
+    ASSERT_TRUE(run_until([&] { return states.size() == 1; }));
+    EXPECT_EQ(member->remote_endpoint(), captain->remote_endpoint());
+    EXPECT_NE(member->remote_endpoint(), endpoint);
+    ASSERT_EQ(written([&](auto done) { member->put("app", "key", "value", std::move(done)); }), true);
+    ASSERT_TRUE(reads(*member, "value"));
+    ASSERT_TRUE(run_until([&] { return states.size() == 2 && local == 2; }));
+    EXPECT_EQ(states.back(), "value");
+    ASSERT_EQ(written([&](auto done) { member->erase("app", "key", std::move(done)); }), true);
+    ASSERT_TRUE(run_until([&] { return states.size() == 3 && local == 3; }));
+    EXPECT_FALSE(states.back());
+    captain->stop();
+    ASSERT_TRUE(run_until([&] { return member->remote_endpoint() == endpoint; }));
+    ASSERT_EQ(written([&](auto done) { member->put("app", "key", "new", std::move(done)); }), true);
+    ASSERT_TRUE(run_until([&] { return states.size() == 4; }));
+    EXPECT_EQ(states.back(), "new");
+    member->stop();
+  }
+
   TEST_F(SingleServerTest, ConcurrentReadsDoNotForceAReconnectOrLoseTheSubscription)
   {
     start_server();

@@ -109,9 +109,18 @@ namespace cipple::client
     }
     for (auto& [key, entry] : _entries)
     {
+      if (!_upstream)
+      {
+        return;
+      }
       register_key(key, entry);
     }
     report();
+  }
+
+  bool Captain::restored() const noexcept
+  {
+    return _upstream && std::ranges::all_of(_entries, [](const auto& item) { return item.second.active; });
   }
 
   void Captain::offline() noexcept
@@ -374,14 +383,15 @@ namespace cipple::client
     }
   }
 
-  void Captain::refresh(const Key& key, const entity::ConfigurationState& state)
+  bool Captain::refresh(const Key& key, const entity::ConfigurationState& state)
   {
     if (!_cache.store(state))
     {
       retry_direct(key);
-      return;
+      return false;
     }
     reconcile(key);
+    return true;
   }
 
   void Captain::receive(const message::Message& msg)
@@ -403,13 +413,11 @@ namespace cipple::client
     {
       const auto& state{static_cast<const message::DispatchRequest&>(msg).state()};
       const Key key{state.application_name(), state.key()};
-      if (const auto it{_entries.find(key)}; it != _entries.end() && it->second.active)
-      {
-        refresh(key, state);
-      }
+      const auto it{_entries.find(key)};
+      const bool accepted{it == _entries.end() || (it->second.active && refresh(key, state))};
       if (_upstream)
       {
-        send(*_upstream, message::DispatchResponse{msg.uuid(), true});
+        send(*_upstream, message::DispatchResponse{msg.uuid(), accepted});
       }
       break;
     }

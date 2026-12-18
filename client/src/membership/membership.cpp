@@ -99,6 +99,11 @@ namespace cipple::client
       if (const auto captain{_captain})
       {
         captain->receive(*msg);
+        if (_recovering && captain->restored())
+        {
+          _recovering = false;
+          _recovery.cancel();
+        }
       }
       return;
     }
@@ -113,9 +118,13 @@ namespace cipple::client
     if (role.role() == message::Role::kCaptain && _captain)
     {
       const auto captain{_captain};
-      const bool resumed{std::exchange(_recovering, false)};
-      _recovery.cancel();
+      const bool resumed{_recovering};
       captain->online(_server);
+      if (resumed && captain->restored())
+      {
+        _recovering = false;
+        _recovery.cancel();
+      }
       if (!resumed && session.is_open())
       {
         connect_member(captain->local_endpoint(), captain->local_token());

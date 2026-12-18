@@ -114,6 +114,10 @@ namespace cipple::client
     {
       throw std::invalid_argument{"client: relay slots must be between 1 and 64"};
     }
+    if (!max_relay_buffer_bytes || !max_cache_bytes)
+    {
+      throw std::invalid_argument{"client: relay buffer and cache limits must be positive"};
+    }
     if (!max_pending_requests || !max_pending_bytes)
     {
       throw std::invalid_argument{"client: pending request limits must be positive"};

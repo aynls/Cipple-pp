@@ -33,6 +33,7 @@ namespace cipple::client
     boost::asio::ip::tcp::endpoint local_endpoint() const noexcept;
     Uuid local_token() const noexcept;
     void online(std::shared_ptr<tcp::Session> session);
+    bool restored() const noexcept;
     void offline() noexcept;
     void receive(const message::Message& message);
 
@@ -64,7 +65,7 @@ namespace cipple::client
     void subscribe(Id id, const message::SubscribeRequest& request);
     void register_key(const Key& key, Interest& entry);
     void reconcile(const Key& key);
-    void refresh(const Key& key, const entity::ConfigurationState& state);
+    bool refresh(const Key& key, const entity::ConfigurationState& state);
     void release_unused();
     void retry_direct(const Key& key);
     void report();
