@@ -30,6 +30,7 @@
 #include "protocol/heartbeat/heartbeat_response.hpp"
 #include "protocol/subscription/dispatch_response.hpp"
 #include "protocol/subscription/relay_messages.hpp"
+#include "protocol/membership/messages.hpp"
 #include "protocol/subscription/subscribe_request.hpp"
 #include "protocol/subscription/subscribe_response.hpp"
 #include "protocol/subscription/unsubscribe_request.hpp"
@@ -341,6 +342,7 @@ namespace cipple::server
                           {
                             if (const auto self{weak.lock()})
                             {
+                              self->_captains.detach(id);
                               self->_subscriptions->detach(id);
                               if (self->_listener.is_open())
                               {
@@ -356,6 +358,7 @@ namespace cipple::server
                             }
                           })
     };
+    _captains.attach(id, address);
     _subscriptions->attach(id, std::move(session), std::move(address));
   }
 
@@ -477,6 +480,7 @@ namespace cipple::server
       if (const auto self{weak.lock()}; self && !error && self->_listener.is_open())
       {
         self->_machine->expire_partial_snapshot(std::chrono::steady_clock::now());
+        self->_captains.expire();
         self->_subscriptions->expire();
         self->schedule_dispatch();
         self->check_deadlines();
@@ -534,6 +538,12 @@ namespace cipple::server
           schedule_dispatch();
           break;
         }
+      case MessageType::kJoinRequest:
+        _captains.join(connection_id, session, static_cast<const message::JoinRequest&>(message));
+        break;
+      case MessageType::kCaptainStatus:
+        _captains.status(connection_id, static_cast<const message::CaptainStatus&>(message));
+        break;
       case MessageType::kRelayAdvertise:
         {
           const auto& advertisement{static_cast<const message::RelayAdvertise&>(message)};

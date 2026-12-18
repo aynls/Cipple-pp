@@ -9,6 +9,7 @@
 #include <optional>
 
 #include "server_limits.hpp"
+#include "membership/captain_registry.hpp"
 #include "tcp/listener.hpp"
 
 namespace cipple::message
@@ -90,6 +91,7 @@ namespace cipple::server
     tcp::Listener _listener;
     boost::asio::steady_timer _deadline_timer;
     boost::asio::steady_timer _recovery_timer;
+    CaptainRegistry _captains;
     std::uint64_t _next_connection_id{0};
     bool _dispatch_scheduled{false};
   };

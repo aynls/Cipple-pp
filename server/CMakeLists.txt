@@ -1,5 +1,6 @@
 add_library(cipple_server_lib STATIC
         src/server.cpp
+        src/membership/captain_registry.cpp
         src/server_limits.cpp
         src/raft/configuration_machine.cpp
         src/raft/raft_node.cpp
