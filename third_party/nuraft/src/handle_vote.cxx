@@ -464,6 +464,17 @@ ptr<resp_msg> raft_server::handle_prevote_req(req_msg& req) {
     if (state_->is_catching_up()) {
         p_in("this server is catching up, always accept pre-vote");
     }
+    if (!hb_alive_ && !state_->is_catching_up()) {
+        // Cipple++: a candidate with an older log cannot win the real vote.
+        // Do not let it advance the term and reset the fresher peer's timer.
+        const ulong local_idx = log_store_->next_slot() - 1;
+        const ulong local_term = term_for_log(local_idx);
+        if (req.get_last_log_term() < local_term ||
+            (req.get_last_log_term() == local_term &&
+             req.get_last_log_idx() < local_idx)) {
+            return resp;
+        }
+    }
     if (!hb_alive_ || state_->is_catching_up()) {
         p_in("pre-vote decision: O (grant)");
         resp->accept(log_store_->next_slot());
