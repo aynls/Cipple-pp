@@ -73,6 +73,7 @@ namespace cipple::client
     // Shared by all peer sockets. The control connection stays independent
     // so that failed relay delivery can fall back to the server.
     std::size_t max_relay_buffer_bytes{64u << 20};
+    std::size_t max_cache_bytes{64u << 20};
     // Count desired subscriptions even while disconnected or waiting for capacity.
     std::size_t max_subscriptions{entity::kDefaultSubscriptionsPerConnection};
     std::size_t max_subscription_key_bytes{entity::kDefaultSubscriptionKeyBytes};
