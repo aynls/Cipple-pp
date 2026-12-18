@@ -48,7 +48,7 @@ $client = './build/windows-release/client/cipple_client.exe'
 | [common](common/) | 配置状态、写入条件、帧协议、TCP 会话和分片路由 |
 | [server](server/) | Raft 状态机、SQLite 存储和按键分发 |
 | [third_party/nuraft](third_party/nuraft/UPSTREAM.md) | NuRaft 3.0.0 源码、来源与本地修改记录 |
-| [client](client/) | 命令行、[C++ SDK](client/src/client.hpp) 和单跳转发 |
+| [client](client/) | 命令行、[C++ SDK](client/src/client.hpp) 和按会话分组的订阅代理 |
 | [tests](tests/) | 单元、集成和独立进程验收 |
 | [bench](bench/README.md) | 编解码、提交、扇出和端到端收敛测量 |
 
