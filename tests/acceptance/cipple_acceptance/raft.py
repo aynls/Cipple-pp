@@ -392,7 +392,7 @@ def failover(cluster: Cluster) -> None:
     first_follower = next(node for node in cluster.nodes if node != first)
     spare = next(node for node in cluster.nodes if node not in (first, first_follower))
     initial = write_id()
-    watcher = cluster.command([str(cluster.client), "--timeout-ms", "8000",
+    watcher = cluster.command([str(cluster.client), "--timeout-ms", "8000", "--selector", "ordered",
                                cluster.endpoints(first), "subscribe", "raft", "switch"])
     try:
         assert watcher.wait_for("Subscribed", 10, "stdout"), watcher.text()

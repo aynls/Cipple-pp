@@ -132,7 +132,7 @@ def check_routing_and_failover(deployment: Deployment) -> None:
         assert deployment.writes(node, rejected_write) == [], f"node {node} applied a rejected write"
 
     watcher = deployment.command(deployment.client_args(
-        "subscribe", FIRST_KEY))
+        "subscribe", FIRST_KEY, "--selector", "ordered"))
     try:
         assert watcher.wait_for("first-shard", 10, "stdout"), watcher.text()
         assert watcher.wait_for(f"Connected to 127.0.0.1:{deployment.app_ports[0]}", 10, "stderr"), watcher.text()
