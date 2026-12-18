@@ -27,6 +27,12 @@ namespace cipple::message
     kRelayStatus = 23,
     kRelayHello = 24,
     kRelayDispatch = 25,
+    kJoinRequest = 26,
+    kJoinResponse = 27,
+    kMemberAdmission = 28,
+    kMemberHello = 29,
+    kMemberWelcome = 30,
+    kCaptainStatus = 31,
   };
 
   std::uint8_t to_byte(MessageType type) noexcept;

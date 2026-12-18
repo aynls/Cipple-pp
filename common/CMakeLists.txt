@@ -15,6 +15,7 @@ add_library(cipple_common STATIC
         protocol/frame_codec.cpp
         protocol/heartbeat/heartbeat_request.cpp
         protocol/heartbeat/heartbeat_response.cpp
+        protocol/membership/messages.cpp
         protocol/message.cpp
         protocol/message_decoder.cpp
         protocol/message_type.cpp

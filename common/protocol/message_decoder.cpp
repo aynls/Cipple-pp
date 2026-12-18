@@ -16,6 +16,7 @@
 #include "protocol/heartbeat/heartbeat_request.hpp"
 #include "protocol/heartbeat/heartbeat_response.hpp"
 #include "protocol/message.hpp"
+#include "protocol/membership/messages.hpp"
 #include "protocol/message_type.hpp"
 #include "protocol/configuration/put_request.hpp"
 #include "protocol/configuration/put_response.hpp"
@@ -63,9 +64,15 @@ namespace cipple::tcp
       &decode_as<message::RelayStatus>,
       &decode_as<message::RelayHello>,
       &decode_as<message::RelayDispatch>,
+      &decode_as<message::JoinRequest>,
+      &decode_as<message::JoinResponse>,
+      &decode_as<message::MemberAdmission>,
+      &decode_as<message::MemberHello>,
+      &decode_as<message::MemberWelcome>,
+      &decode_as<message::CaptainStatus>,
     };
 
-    static_assert(kDecoders.size() == static_cast<std::uint8_t>(message::MessageType::kRelayDispatch) + 1);
+    static_assert(kDecoders.size() == static_cast<std::uint8_t>(message::MessageType::kCaptainStatus) + 1);
   }
 
   std::unique_ptr<message::Message> decode_message(const std::span<const std::uint8_t> body)
