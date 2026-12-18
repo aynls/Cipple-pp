@@ -4,6 +4,10 @@
 
 以下命令在解压目录中执行。从源码构建时，将 `./bin/cipple_server.exe` 和 `./bin/cipple_client.exe` 分别替换成 `./build/windows-release/server/cipple_server.exe` 和 `./build/windows-release/client/cipple_client.exe`。
 
+## 版本切换
+
+使用 ReadIndex 的版本要求新建一套应用库与 Raft 库。旧版 Raft 日志可能包含 GET，新版不再重放这类条目。Raft 库格式为 4，副本间标识为 `Cipple++/3`，同一分片的副本需要一同更新。请保留旧库，使用新的数据库路径启动。
+
 ## 客户端
 
 用 `--verbose` 查看版本。GET 和订阅打印观察版本，存在值时也打印修改版本。PUT 和 DELETE 成功时打印提交版本。版本信息写入标准错误，成功写入仍在标准输出打印 `OK`。

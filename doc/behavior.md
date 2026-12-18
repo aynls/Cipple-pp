@@ -4,6 +4,8 @@
 
 `GET` 和订阅推送都返回 `ConfigurationState`。其中 `observed` 是读取时该分片副本已应用的 Raft 索引。`modified` 是当前值最后一次 PUT 的索引。存在的值满足 `0 < modified ≤ observed`，即使值是空字节串。键缺失时，SDK 中的 `modified` 和 `value` 均为 `std::nullopt`。
 
+GET 由 Leader 通过 ReadIndex 提供线性一致读。读取本身不会增加观察版本。分片失去多数派时，Leader 无法确认新的读取，客户端会收到重试响应。
+
 `PUT` 写入完整值，`DELETE` 删除配置行。两者默认无条件执行，也可以使用 `WriteOptions::condition` 限制本次操作。
 
 | SDK 条件 | 命令行选项 | 允许执行的条件 |
@@ -32,7 +34,7 @@
 
 SDK 回调的错误码为空时，才检查 `WriteResult`。多数派不可用、当前端点不能提交或队列饱和时，服务端可返回 `RetryResponse`。SDK 在等待期限内轮转端点并重发原帧。默认等待 10 秒，调整等待时长不会改变请求的有效期。错误分片返回 `WrongShardResponse`，由调用方检查布局。
 
-Leader 在提交给 Raft 之前为命令记时。有效期内送入 Raft 的命令仍可能在客户端超时或窗口结束后提交。若结果未知且窗口已过，先执行 GET 核对当前状态，再决定是否按修改版本发起新写入。GET 不能证明某条历史请求是否执行过。
+Leader 在提交给 Raft 之前为写命令记时。有效期内送入 Raft 的命令仍可能在客户端超时或窗口结束后提交。若结果未知且窗口已过，先执行 GET 核对当前状态，再决定是否按修改版本发起新写入。GET 不能证明某条历史请求是否执行过。
 
 ## SDK 调用和资源
 
