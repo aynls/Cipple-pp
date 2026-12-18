@@ -36,10 +36,15 @@ namespace cipple::client
   {
   }
 
-  void PendingRequests::send(const std::shared_ptr<tcp::Session>& session, const message::Message& request,
-                             const MessageType response_type, Handler handler)
+  bool PendingRequests::empty() const noexcept
   {
-    if (!session || !session->is_open())
+    return _requests.empty();
+  }
+
+  void PendingRequests::send(const std::shared_ptr<tcp::Session>& session, const message::Message& request,
+                             const MessageType response_type, Handler handler, const bool allow_queue)
+  {
+    if (!allow_queue && (!session || !session->is_open()))
     {
       handler(asio::error::not_connected, nullptr);
       return;
@@ -72,10 +77,13 @@ namespace cipple::client
     const auto entry{_requests.emplace(id, Request{response_type, std::move(handler), generation,
                                                    asio::steady_timer{_context, _timeout}, std::move(frame)}).first};
     _bytes += entry->second.frame->size();
-    if (const auto error{session->async_send(entry->second.frame)})
+    if (session && session->is_open())
     {
-      take(entry)(error, nullptr);
-      return;
+      if (const auto error{session->async_send(entry->second.frame)})
+      {
+        take(entry)(error, nullptr);
+        return;
+      }
     }
     entry->second.deadline.async_wait([weak{weak_from_this()}, id, generation](const error_code error)
     {

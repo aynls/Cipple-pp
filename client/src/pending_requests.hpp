@@ -36,7 +36,8 @@ namespace cipple::client
     PendingRequests(boost::asio::io_context& context, const ClientOptions& options) noexcept;
 
     void send(const std::shared_ptr<tcp::Session>& session, const message::Message& request,
-              message::MessageType response_type, Handler handler);
+              message::MessageType response_type, Handler handler, bool allow_queue = false);
+    bool empty() const noexcept;
     void receive(tcp::Session& session, const message::Message& response);
     void replay(tcp::Session& session);
     void disconnect(boost::system::error_code reason);

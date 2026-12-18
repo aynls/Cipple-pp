@@ -1,5 +1,6 @@
 add_library(cipple_client_lib STATIC
         src/client.cpp
+        src/connection/request_channel.cpp
         src/pending_requests.cpp
         src/subscription/relay_peers.cpp
         src/subscription/subscription.cpp
