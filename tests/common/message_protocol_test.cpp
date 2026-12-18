@@ -17,7 +17,8 @@
 #include "protocol/message_type.hpp"
 #include "binary/buffer_writer.hpp"
 #include "protocol/message_decoder.hpp"
-#include "protocol/subscription/relay_messages.hpp"
+#include "protocol/membership/messages.hpp"
+#include "protocol/subscription/dispatch_request.hpp"
 
 namespace
 {
@@ -33,7 +34,6 @@ namespace
   using cipple::message::PutRequest;
   using cipple::message::PutResponse;
   using cipple::message::MessageType;
-  using cipple::message::RelayDispatch;
   using cipple::message::to_byte;
   using cipple::tcp::BufferWriter;
   using cipple::tcp::decode_message;
@@ -190,40 +190,22 @@ namespace
     }
   }
 
-  TEST(MessageProtocolTest, RelayDispatchPreservesAttemptAndValue)
+  TEST(MessageProtocolTest, ValidatesMembershipCapacity)
   {
-    const auto attempt{Uuid::generate()};
-    const ConfigurationState value{"app", "key", {14, 12}, "initial"};
-    const std::vector targets{Uuid::generate(), Uuid::generate()};
-    const RelayDispatch relay{DispatchRequest{attempt, value}, true, targets};
+    const cipple::message::JoinRequest join{Uuid::generate(), 1234, 16, true};
     BufferWriter body;
-    relay.encode(body);
+    join.encode(body);
+    const auto decoded{decode_message(body.bytes())};
+    const auto* request{dynamic_cast<const cipple::message::JoinRequest*>(decoded.get())};
+    ASSERT_NE(request, nullptr);
+    EXPECT_EQ(request->port(), 1234);
+    EXPECT_EQ(request->slots(), 16);
+    EXPECT_TRUE(request->resume());
 
-    const auto message{decode_message(body.bytes())};
-    const auto* decoded{dynamic_cast<const RelayDispatch*>(message.get())};
-    ASSERT_NE(decoded, nullptr);
-    EXPECT_EQ(decoded->uuid(), attempt);
-    EXPECT_EQ(decoded->dispatch().uuid(), attempt);
-    EXPECT_EQ(decoded->dispatch().state(), value);
-    EXPECT_EQ(decoded->targets(), targets);
-    EXPECT_TRUE(decoded->deliver_local());
-  }
-
-  TEST(MessageProtocolTest, RejectsInvalidRelaySlotsAndDuplicateTargets)
-  {
-    auto advertisement{message_body(MessageType::kRelayAdvertise)};
-    advertisement.write_u32(9000);
-    advertisement.write_u32(0);
-    EXPECT_THROW(decode_message(advertisement.bytes()), std::invalid_argument);
-
-    auto relay{message_body(MessageType::kRelayDispatch)};
-    const auto target{Uuid::generate()};
-    const ConfigurationState update{"app", "key", {10, 10}, "value"};
-    update.encode(relay);
-    relay.write_bool(false);
-    relay.write_u32(2);
-    relay.write_bytes(target.bytes());
-    relay.write_bytes(target.bytes());
-    EXPECT_THROW(decode_message(relay.bytes()), std::invalid_argument);
+    auto invalid{message_body(MessageType::kJoinRequest)};
+    invalid.write_u32(1234);
+    invalid.write_u32(65);
+    invalid.write_bool(false);
+    EXPECT_THROW(decode_message(invalid.bytes()), std::invalid_argument);
   }
 }

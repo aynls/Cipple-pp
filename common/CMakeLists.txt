@@ -21,7 +21,6 @@ add_library(cipple_common STATIC
         protocol/message_type.cpp
         protocol/subscription/dispatch_request.cpp
         protocol/subscription/dispatch_response.cpp
-        protocol/subscription/relay_messages.cpp
         protocol/subscription/subscribe_request.cpp
         protocol/subscription/subscribe_response.cpp
         protocol/subscription/unsubscribe_request.cpp

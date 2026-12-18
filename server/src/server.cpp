@@ -29,7 +29,6 @@
 #include "protocol/configuration/put_request.hpp"
 #include "protocol/heartbeat/heartbeat_response.hpp"
 #include "protocol/subscription/dispatch_response.hpp"
-#include "protocol/subscription/relay_messages.hpp"
 #include "protocol/membership/messages.hpp"
 #include "protocol/subscription/subscribe_request.hpp"
 #include "protocol/subscription/subscribe_response.hpp"
@@ -41,7 +40,7 @@
 #include "raft/raft_persistence.hpp"
 #include "sharding/shard_layout.hpp"
 #include "storage/sqlite_storage.hpp"
-#include "subscription/subscriptions.hpp"
+#include "subscription/subscription_hub.hpp"
 #include "tcp/buffer_budget.hpp"
 #include "tcp/session.hpp"
 
@@ -50,6 +49,7 @@ namespace cipple::server
   namespace
   {
     namespace asio = boost::asio;
+    using entity::ConfigKey;
     using message::MessageType;
 
     constexpr auto kDeadlineCheckInterval{std::chrono::milliseconds{250}};
@@ -172,21 +172,12 @@ namespace cipple::server
     HANDLE _handle;
   };
 
-  void RelayRecoveryOptions::validate() const
-  {
-    if (!bytes_per_second || burst_bytes < tcp::kDefaultMaxFrameLength + tcp::kFrameLengthPrefixSize)
-    {
-      throw std::invalid_argument{"relay recovery needs a positive rate and a burst that holds a complete maximum frame"};
-    }
-  }
-
   std::shared_ptr<Server> Server::start(asio::io_context& context, const asio::ip::tcp::endpoint& endpoint,
                                         const std::filesystem::path& database, raft::RaftOptions options,
-                                        std::optional<ShardOwnership> shard, const RelayRecoveryOptions recovery,
+                                        std::optional<ShardOwnership> shard,
                                         const ServerLimits limits)
   {
     limits.validate();
-    recovery.validate();
     if (shard)
     {
       configure_shard(*shard, options);
@@ -264,7 +255,13 @@ namespace cipple::server
       throw std::runtime_error{"Raft database missing beside a previously applied state machine"};
     }
     server->_buffer_budget = std::make_shared<tcp::BufferBudget>(limits.max_buffer_bytes);
-    server->_subscriptions = std::make_unique<Subscriptions>(server->_machine->reader(), recovery, limits);
+    server->_subscriptions = std::make_unique<subscription::SubscriptionHub>(
+      [machine{server->_machine}](const ConfigKey& key)
+      {
+        return machine->reader().read_state(key.first, key.second);
+      }, subscription::Limits{limits.max_connections, limits.max_subscriptions_per_connection,
+                              limits.max_subscriptions, limits.max_subscription_key_bytes,
+                              limits.max_buffer_bytes, limits.idle_timeout});
     server->_raft = std::make_unique<raft::RaftNode>(options, server->_machine);
     server->_listener.listen([weak{server->weak_from_this()}](asio::ip::tcp::socket socket)
     {
@@ -281,7 +278,6 @@ namespace cipple::server
     : _context{context}
       , _listener{context, endpoint}
       , _deadline_timer{context}
-      , _recovery_timer{context}
   {
   }
 
@@ -301,7 +297,6 @@ namespace cipple::server
     try
     {
       _deadline_timer.cancel();
-      _recovery_timer.cancel();
     }
     catch (const boost::system::system_error&)
     {
@@ -358,8 +353,8 @@ namespace cipple::server
                             }
                           })
     };
-    _captains.attach(id, address);
-    _subscriptions->attach(id, std::move(session), std::move(address));
+    _captains.attach(id, std::move(address));
+    _subscriptions->attach(id, std::move(session));
   }
 
   std::optional<std::uint32_t> Server::wrong_shard(const message::Message& message) const noexcept
@@ -437,7 +432,6 @@ namespace cipple::server
           self->_dispatch_scheduled = false;
           self->_subscriptions->dispatch_ready();
           self->schedule_dispatch();
-          self->schedule_recovery();
         }
       });
       _dispatch_scheduled = true;
@@ -445,30 +439,6 @@ namespace cipple::server
     catch (const std::exception& error)
     {
       std::cerr << "Scheduling subscription dispatch failed: " << error.what() << '\n';
-    }
-  }
-
-  void Server::schedule_recovery() noexcept
-  {
-    const auto due{_subscriptions->recovery_due()};
-    if (!due || *due <= std::chrono::steady_clock::now() || _recovery_timer.expiry() == *due)
-    {
-      return;
-    }
-    try
-    {
-      _recovery_timer.expires_at(*due);
-      _recovery_timer.async_wait([weak{weak_from_this()}](const boost::system::error_code error)
-      {
-        if (const auto self{weak.lock()}; self && !error && self->_listener.is_open())
-        {
-          self->schedule_dispatch();
-        }
-      });
-    }
-    catch (const boost::system::system_error& error)
-    {
-      std::cerr << "Scheduling relay recovery failed: " << error.what() << '\n';
     }
   }
 
@@ -518,7 +488,6 @@ namespace cipple::server
           if (send(session, message::SubscribeResponse{request.uuid(), status})
               && status == message::SubscribeStatus::kAccepted)
           {
-            _subscriptions->enable_relay(connection_id, key);
             schedule_dispatch();
           }
           break;
@@ -544,19 +513,6 @@ namespace cipple::server
       case MessageType::kCaptainStatus:
         _captains.status(connection_id, static_cast<const message::CaptainStatus&>(message));
         break;
-      case MessageType::kRelayAdvertise:
-        {
-          const auto& advertisement{static_cast<const message::RelayAdvertise&>(message)};
-          _subscriptions->advertise(connection_id, advertisement.port(), advertisement.slots());
-          break;
-        }
-      case MessageType::kRelayStatus:
-        {
-          const auto& status{static_cast<const message::RelayStatus&>(message)};
-          _subscriptions->relay_status(connection_id, status.uuid(), status.ready());
-          schedule_dispatch();
-          break;
-        }
       case MessageType::kHeartbeatRequest:
         send(session, message::HeartbeatResponse{message.uuid(), true});
         break;

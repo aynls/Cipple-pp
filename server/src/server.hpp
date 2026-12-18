@@ -35,22 +35,18 @@ namespace cipple::sharding
   class ShardLayout;
 }
 
+namespace cipple::subscription
+{
+  class SubscriptionHub;
+}
+
 namespace cipple::server
 {
-  class Subscriptions;
 
   struct ShardOwnership
   {
     std::uint32_t shard_id;
     std::shared_ptr<const sharding::ShardLayout> layout;
-  };
-
-  struct RelayRecoveryOptions
-  {
-    std::uint64_t bytes_per_second{8 * 1024 * 1024};
-    std::uint64_t burst_bytes{32 * 1024 * 1024};
-
-    void validate() const;
   };
 
   // Application sockets and subscriptions are owned by one I/O thread.
@@ -62,7 +58,7 @@ namespace cipple::server
                                          const boost::asio::ip::tcp::endpoint& endpoint,
                                          const std::filesystem::path& database, raft::RaftOptions options,
                                          std::optional<ShardOwnership> shard = std::nullopt,
-                                         RelayRecoveryOptions recovery = {}, ServerLimits limits = {});
+                                         ServerLimits limits = {});
     ~Server() noexcept;
 
     const boost::asio::ip::tcp::endpoint& local_endpoint() const noexcept;
@@ -78,7 +74,6 @@ namespace cipple::server
     std::optional<std::uint32_t> wrong_shard(const message::Message& message) const noexcept;
     void submit(tcp::Session& session, const message::Message& command);
     void schedule_dispatch() noexcept;
-    void schedule_recovery() noexcept;
     void check_deadlines();
 
     boost::asio::io_context& _context;
@@ -86,11 +81,10 @@ namespace cipple::server
     std::optional<ShardOwnership> _shard;
     std::shared_ptr<raft::ConfigurationMachine> _machine;
     std::shared_ptr<tcp::BufferBudget> _buffer_budget;
-    std::unique_ptr<Subscriptions> _subscriptions;
+    std::unique_ptr<subscription::SubscriptionHub> _subscriptions;
     std::unique_ptr<raft::RaftNode> _raft;
     tcp::Listener _listener;
     boost::asio::steady_timer _deadline_timer;
-    boost::asio::steady_timer _recovery_timer;
     CaptainRegistry _captains;
     std::uint64_t _next_connection_id{0};
     bool _dispatch_scheduled{false};

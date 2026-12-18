@@ -32,7 +32,6 @@ namespace
     "       [--snapshot-distance <entries>]\n"
     "   or: cipple_server <port> <database> --shards <file> --shard-id <uint32> --id <id>\n"
     "       [--bind <ip>] [--snapshot-distance <entries>]\n"
-    "Either form accepts [--relay-bytes-per-second <bytes>] [--relay-burst-bytes <bytes>]\n"
     "       [--max-configurations <count>] [--max-configuration-bytes <bytes>]\n"
     "       [--max-raft-connections <count>] [--raft-rpc-timeout-ms <ms>]\n"
     "       [--max-connections <count>] [--max-subscriptions-per-connection <count>]\n"
@@ -104,7 +103,6 @@ int main(const int argc, char** argv)
     std::optional<std::uint16_t> raft_port;
     bool id_present{false};
     cipple::raft::RaftOptions options;
-    cipple::server::RelayRecoveryOptions recovery;
     cipple::server::ServerLimits limits;
     options.node_id = 1;
     for (int i{3}; i < argc; i += 2)
@@ -184,14 +182,6 @@ int main(const int argc, char** argv)
       else if (flag == "--max-subscription-key-bytes")
       {
         limits.max_subscription_key_bytes = parse_integer<std::size_t>(value, "subscription key byte limit");
-      }
-      else if (flag == "--relay-bytes-per-second")
-      {
-        recovery.bytes_per_second = parse_integer<std::uint64_t>(value, "relay recovery rate");
-      }
-      else if (flag == "--relay-burst-bytes")
-      {
-        recovery.burst_bytes = parse_integer<std::uint64_t>(value, "relay recovery burst");
       }
       else
       {
@@ -279,7 +269,7 @@ int main(const int argc, char** argv)
 
     asio::io_context context;
     const auto server{
-      cipple::server::Server::start(context, {bind, port}, argv[2], std::move(options), std::move(ownership), recovery, limits)
+      cipple::server::Server::start(context, {bind, port}, argv[2], std::move(options), std::move(ownership), limits)
     };
     asio::signal_set signals{context, SIGINT, SIGTERM};
     signals.async_wait([&](const boost::system::error_code error, int)

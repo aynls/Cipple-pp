@@ -29,7 +29,7 @@
 #include "raft/raft_options.hpp"
 #include "server.hpp"
 #include "storage/sqlite_storage.hpp"
-#include "subscription/subscriptions.hpp"
+#include "subscription/subscription_hub.hpp"
 #include "tcp/session.hpp"
 
 namespace
@@ -63,7 +63,7 @@ namespace
       options.node_id = 1;
       options.members = {{1, {asio::ip::address_v4::loopback(), 0}}};
       options.snapshot_distance = distance;
-      return Server::start(_io, {asio::ip::address_v4::loopback(), 0}, _db, std::move(options), {}, {}, limits);
+      return Server::start(_io, {asio::ip::address_v4::loopback(), 0}, _db, std::move(options), {}, limits);
     }
 
     void start_server(const ServerLimits limits = {})
@@ -486,12 +486,14 @@ namespace
     }};
     put(1, "a", std::string(180, 'a'));
     put(2, "b", std::string(180, 'b'));
-    cipple::server::Subscriptions watches{database, {}, {.max_buffer_bytes = 512}};
+    cipple::subscription::SubscriptionHub watches{
+      [&database](const auto& key) { return database.read_state(key.first, key.second); },
+      {1, 10, 10, 512, 512, std::chrono::seconds{15}}};
     asio::ip::tcp::acceptor listener{_io, {asio::ip::address_v4::loopback(), 0}};
     asio::ip::tcp::socket peer{_io};
     peer.connect(listener.local_endpoint());
     const auto sender{Session::start(listener.accept(), [](auto&, auto) {}, {}, {}, [&] { watches.resume(1); })};
-    watches.attach(1, sender, "127.0.0.1");
+    watches.attach(1, sender);
     for (const auto key : {"a", "b", "c"})
     {
       ASSERT_EQ(watches.subscribe(1, {"app", key}, {}), SubscribeStatus::kAccepted);

@@ -12,7 +12,6 @@ add_library(cipple_server_lib STATIC
         src/storage/configuration_limits.cpp
         src/storage/sqlite.cpp
         src/storage/sqlite_storage.cpp
-        src/subscription/subscriptions.cpp
 )
 
 target_include_directories(cipple_server_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)

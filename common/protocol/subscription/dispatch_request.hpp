@@ -23,7 +23,6 @@ namespace cipple::message
     void encode_fields(tcp::BufferWriter& writer) const override;
 
   private:
-    friend class RelayDispatch;
     entity::ConfigurationState _state;
   };
 }

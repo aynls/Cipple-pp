@@ -10,7 +10,6 @@
 #include "protocol/configuration/delete_response.hpp"
 #include "protocol/subscription/dispatch_request.hpp"
 #include "protocol/subscription/dispatch_response.hpp"
-#include "protocol/subscription/relay_messages.hpp"
 #include "protocol/configuration/get_request.hpp"
 #include "protocol/configuration/get_response.hpp"
 #include "protocol/heartbeat/heartbeat_request.hpp"
@@ -59,11 +58,11 @@ namespace cipple::tcp
       &decode_as<message::RetryResponse>,
       Decoder{nullptr},
       &decode_as<message::WrongShardResponse>,
-      &decode_as<message::RelayAdvertise>,
-      &decode_as<message::RelayRoute>,
-      &decode_as<message::RelayStatus>,
-      &decode_as<message::RelayHello>,
-      &decode_as<message::RelayDispatch>,
+      Decoder{nullptr},
+      Decoder{nullptr},
+      Decoder{nullptr},
+      Decoder{nullptr},
+      Decoder{nullptr},
       &decode_as<message::JoinRequest>,
       &decode_as<message::JoinResponse>,
       &decode_as<message::MemberAdmission>,
