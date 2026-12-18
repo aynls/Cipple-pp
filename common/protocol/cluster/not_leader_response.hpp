@@ -18,9 +18,8 @@ namespace cipple::message
 
     std::uint32_t leader_id() const noexcept;
 
-    static std::unique_ptr<NotLeaderResponse> decode(tcp::BufferReader& reader);
-
     std::uint64_t term() const noexcept;
+    static std::unique_ptr<NotLeaderResponse> decode(tcp::BufferReader& reader);
 
   protected:
     void encode_fields(tcp::BufferWriter& writer) const override;

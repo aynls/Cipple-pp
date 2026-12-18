@@ -1,5 +1,6 @@
 #include "raft/raft_node.hpp"
 
+#include "binary/buffer_reader.hpp"
 #include "binary/buffer_writer.hpp"
 #include "protocol/cluster/not_leader_response.hpp"
 #include "protocol/configuration/get_request.hpp"
@@ -465,8 +466,12 @@ namespace cipple::raft
           const auto leader{_server->get_leader()};
           if (leader > 0 && leader != _server->get_id() && term && term == _server->get_term())
           {
-            const auto command{tcp::decode_message(request->command)};
-            request->reply = tcp::encode_body(message::NotLeaderResponse{command->uuid(),
+            // The application session already validated this frame. Read only
+            // its header so redirecting a large PUT never copies the value.
+            tcp::BufferReader header{request->command};
+            header.read_u8();
+            const auto id{Uuid::from_bytes(header.read_fixed<16>())};
+            request->reply = tcp::encode_body(message::NotLeaderResponse{id,
               static_cast<std::uint32_t>(leader), term});
           }
           complete(request);

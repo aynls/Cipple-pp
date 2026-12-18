@@ -168,6 +168,7 @@ namespace
       using cipple::message::MessageType;
       switch (msg.type())
       {
+      case MessageType::kNotLeaderResponse:
       case MessageType::kRetryResponse:
         ++errors;
         finish();
