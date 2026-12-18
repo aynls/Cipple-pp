@@ -27,3 +27,10 @@ Cipple++ 通过 CMake 子目录构建静态库。独立版 Asio 由 vcpkg 提供
 `raft_stale_prevote`、`raft_empty_log_election`、`raft_failover` 和 `raft_snapshot_catchup`
 检查复制批次、名额回收、换主和落后副本恢复。
 不要将原版头文件与打过补丁的库混用。
+
+## Cipple++ ReadIndex 扩展
+
+`raft_server.hxx`、`handle_append_entries.cxx` 和 `raft_server.cxx` 增加阻塞式
+`read_index(deadline)`。仅支持项目的固定成员、标准多数派和单个在途读批次。
+发送 AppendEntries 时将本轮确认绑定到该 RPC 的回调，无需更改线上消息。
+返回 0 表示重试。调用方负责在读取前等待本地状态机应用到返回的索引。

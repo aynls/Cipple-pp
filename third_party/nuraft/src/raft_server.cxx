@@ -1409,6 +1409,7 @@ void raft_server::become_follower() {
         srv_to_join_.reset();
         role_ = srv_role::follower;
         index_at_becoming_leader_ = 0;
+        read_cv_.notify_all();
 
         cb_func::Param param(id_, leader_);
         uint64_t my_term = state_->get_term();

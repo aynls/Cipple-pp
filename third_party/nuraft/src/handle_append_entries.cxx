@@ -119,6 +119,35 @@ void raft_server::append_entries_in_bg_exec() {
     request_append_entries();
 }
 
+ulong raft_server::read_index(std::chrono::steady_clock::time_point deadline) {
+    std::unique_lock<std::recursive_mutex> guard(lock_);
+    const ulong first = index_at_becoming_leader_.load();
+    const ulong index = quick_commit_index_.load();
+    const ulong term = state_->get_term();
+    // The election config is this term's commit fence, even after compaction.
+    if (!is_leader() || stopping_ || !first || index < first ||
+        !pending_read_.expired() || std::chrono::steady_clock::now() >= deadline) {
+        return 0;
+    }
+
+    const size_t needed = get_num_voting_members() / 2; // excluding self
+    if (!needed) return index;
+
+    auto round = std::make_shared<read_round>();
+    pending_read_ = round;
+    // Busy peers will pick up this round on their next replication or heartbeat.
+    request_append_entries();
+    read_cv_.wait_until(guard, deadline, [&] {
+        return round->confirmed.size() >= needed || !is_leader() ||
+               state_->get_term() != term || stopping_;
+    });
+    if (!is_leader() || stopping_ || state_->get_term() != term ||
+        round->confirmed.size() < needed || std::chrono::steady_clock::now() >= deadline) {
+        return 0;
+    }
+    return index;
+}
+
 void raft_server::request_append_entries() {
     // Special case:
     //   1) one-node cluster, OR
@@ -403,7 +432,32 @@ bool raft_server::send_request(ptr<peer>& p,
         p->reset_manual_free();
     }
 
-    p->send_req(p, msg, m_handler, streaming);
+    // Bind the proof to the transport's per-request callback, without changing
+    // the wire format. Never count a pre-existing RPC or a snapshot response.
+    if (msg->get_type() == msg_type::append_entries_request &&
+        !pending_read_.expired() && is_regular_member(p)) {
+        const auto round = pending_read_;
+        const int32 dst = p->get_id();
+        const ulong term = msg->get_term();
+        rpc_handler on_read = [this, round, dst, term, m_handler]
+            (ptr<resp_msg>& resp, ptr<rpc_exception>& err) {
+            if (!err && resp && resp->get_type() == msg_type::append_entries_response &&
+                resp->get_accepted() && resp->get_src() == dst &&
+                resp->get_dst() == id_ && resp->get_term() == term) {
+                recur_lock(lock_);
+                if (auto active = round.lock()) {
+                    if (is_leader() && state_->get_term() == term &&
+                        active->confirmed.insert(dst).second) {
+                        read_cv_.notify_one();
+                    }
+                }
+            }
+            m_handler(resp, err);
+        };
+        p->send_req(p, msg, on_read, streaming);
+    } else {
+        p->send_req(p, msg, m_handler, streaming);
+    }
     p->reset_ls_timer();
 
     cb_func::Param param(id_, leader_, p->get_id(), msg.get());

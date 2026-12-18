@@ -32,7 +32,10 @@ limitations under the License.
 #include "srv_state.hxx"
 #include "timer_task.hxx"
 
+#include <chrono>
+#include <condition_variable>
 #include <list>
+#include <memory>
 #include <map>
 #include <mutex>
 #include <string>
@@ -528,6 +531,11 @@ public:
      * @return Expected committed log index.
      */
     ulong get_expected_committed_log_idx();
+
+    // Cipple++: blocking ReadIndex for a fixed majority cluster. One batch at
+    // a time, from an external worker. Zero means retry. The caller must wait
+    // for local application through the returned index before reading.
+    ulong read_index(std::chrono::steady_clock::time_point deadline);
 
     /**
      * Get the current Raft cluster config.
@@ -1510,6 +1518,14 @@ protected:
      * Lock of entire Raft operation.
      */
     mutable std::recursive_mutex lock_;
+
+    // Only the waiting thread owns the round. Each RPC remembers the exact
+    // round at send time; a delayed response cannot confirm a later read.
+    struct read_round {
+        std::unordered_set<int32> confirmed;
+    };
+    std::weak_ptr<read_round> pending_read_; // protected by lock_
+    std::condition_variable_any read_cv_;
 
     /**
      * Lock of handling client request and role change.
