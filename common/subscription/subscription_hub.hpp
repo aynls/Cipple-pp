@@ -48,6 +48,9 @@ namespace cipple::subscription
     bool interested(const ConfigKey& key) const noexcept;
     std::set<std::uint64_t> recipients(const ConfigKey& key) const;
 
+    std::size_t connection_count() const noexcept;
+    std::size_t subscription_count() const noexcept;
+    std::uint64_t pushed_bytes() const noexcept;
     bool can_attach() const noexcept;
     void attach(std::uint64_t id, std::shared_ptr<tcp::Session> session);
     void detach(std::uint64_t id) noexcept;
@@ -101,6 +104,7 @@ namespace cipple::subscription
 
     Reader _reader;
     const Limits _limits;
+    std::uint64_t _pushed_bytes{0};
     std::size_t _subscription_count{0};
     std::unordered_map<ConnectionId, Connection> _connections;
     std::map<ConfigKey, Recipients> _subscribers;

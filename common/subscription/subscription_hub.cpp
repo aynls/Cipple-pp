@@ -44,6 +44,21 @@ namespace cipple::subscription
     return it == _subscribers.end() ? Recipients{} : it->second;
   }
 
+  std::size_t SubscriptionHub::connection_count() const noexcept
+  {
+    return _connections.size();
+  }
+
+  std::size_t SubscriptionHub::subscription_count() const noexcept
+  {
+    return _subscription_count;
+  }
+
+  std::uint64_t SubscriptionHub::pushed_bytes() const noexcept
+  {
+    return _pushed_bytes;
+  }
+
   bool SubscriptionHub::can_attach() const noexcept
   {
     return _connections.size() < _limits.max_connections;
@@ -318,6 +333,7 @@ namespace cipple::subscription
         }
         else
         {
+          _pushed_bytes += frame->size();
           sub.pending = PendingDelivery{reply_id, state.revision(), Clock::now() + kDeliveryTimeout};
         }
       }

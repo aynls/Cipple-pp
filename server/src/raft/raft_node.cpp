@@ -26,6 +26,7 @@
 #include <libnuraft/snapshot_sync_req.hxx>
 #include <libnuraft/state_machine.hxx>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -254,6 +255,14 @@ namespace cipple::raft
       }
       _state->wakeup.notify_one();
       return true;
+    }
+
+    std::uint64_t apply_lag() const noexcept
+    {
+      // Sample on the application I/O thread, which also owns shutdown.
+      const auto committed{std::max(_server->get_leader_committed_log_idx(), _server->get_target_committed_log_idx())};
+      const auto applied{_machine->last_commit_index()};
+      return committed > applied ? committed - applied : 0;
     }
 
     void stop() noexcept
@@ -594,6 +603,11 @@ namespace cipple::raft
   bool RaftNode::submit(std::vector<std::uint8_t> command, Completion completion)
   {
     return _impl->submit(std::move(command), std::move(completion));
+  }
+
+  std::uint64_t RaftNode::apply_lag() const noexcept
+  {
+    return _impl->apply_lag();
   }
 
   void RaftNode::stop() noexcept

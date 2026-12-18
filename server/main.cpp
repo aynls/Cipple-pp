@@ -37,6 +37,7 @@ namespace
     "       [--max-connections <count>] [--max-subscriptions-per-connection <count>]\n"
     "       [--max-subscriptions <count>] [--max-subscription-key-bytes <bytes>]\n"
     "       [--max-buffer-bytes <bytes>] [--idle-timeout-ms <ms>]\n"
+    "       [--join-push-bytes-per-second <bytes>] [--join-max-lag <entries>]\n"
     "Default application address: 127.0.0.1. Use a new database per replica.\n"
     "All members of a shard must use the same configuration count and byte limits.\n"
   };
@@ -162,6 +163,14 @@ int main(const int argc, char** argv)
       else if (flag == "--idle-timeout-ms")
       {
         limits.idle_timeout = std::chrono::milliseconds{parse_integer<std::uint32_t>(value, "idle timeout")};
+      }
+      else if (flag == "--join-push-bytes-per-second")
+      {
+        limits.join_push_bytes_per_second = parse_integer<std::uint64_t>(value, "join push threshold");
+      }
+      else if (flag == "--join-max-lag")
+      {
+        limits.join_max_lag = parse_integer<std::uint64_t>(value, "join lag threshold");
       }
       else if (flag == "--max-connections")
       {

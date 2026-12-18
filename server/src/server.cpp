@@ -255,6 +255,7 @@ namespace cipple::server
       throw std::runtime_error{"Raft database missing beside a previously applied state machine"};
     }
     server->_buffer_budget = std::make_shared<tcp::BufferBudget>(limits.max_buffer_bytes);
+    server->_limits = limits;
     server->_subscriptions = std::make_unique<subscription::SubscriptionHub>(
       [machine{server->_machine}](const ConfigKey& key)
       {
@@ -442,6 +443,27 @@ namespace cipple::server
     }
   }
 
+  CaptainRegistry::Capacity Server::join_capacity() const noexcept
+  {
+    using Capacity = CaptainRegistry::Capacity;
+    // Round 90% up and exclude this temporary bootstrap socket.
+    const auto high = [](const std::size_t used, const std::size_t limit)
+    {
+      return used >= limit - limit / 10;
+    };
+    if (high(_subscriptions->connection_count() - 1, _limits.max_connections)
+        || high(_buffer_budget->used_bytes(), _limits.max_buffer_bytes)
+        || (_limits.join_push_bytes_per_second &&
+            _subscriptions->pushed_bytes() - _push_baseline >= _limits.join_push_bytes_per_second)
+        || _raft->apply_lag() > _limits.join_max_lag)
+    {
+      return Capacity::kBusy;
+    }
+    // An existing captain may already subscribe to the desired key.
+    return high(_subscriptions->subscription_count(), _limits.max_subscriptions)
+      ? Capacity::kReuseOnly : Capacity::kOpen;
+  }
+
   void Server::check_deadlines()
   {
     _deadline_timer.expires_after(kDeadlineCheckInterval);
@@ -450,6 +472,12 @@ namespace cipple::server
       if (const auto self{weak.lock()}; self && !error && self->_listener.is_open())
       {
         self->_machine->expire_partial_snapshot(std::chrono::steady_clock::now());
+        const auto now{std::chrono::steady_clock::now()};
+        if (now - self->_window_start >= std::chrono::seconds{1})
+        {
+          self->_window_start = now;
+          self->_push_baseline = self->_subscriptions->pushed_bytes();
+        }
         self->_captains.expire();
         self->_subscriptions->expire();
         self->schedule_dispatch();
@@ -508,7 +536,7 @@ namespace cipple::server
           break;
         }
       case MessageType::kJoinRequest:
-        _captains.join(connection_id, session, static_cast<const message::JoinRequest&>(message));
+        _captains.join(connection_id, session, static_cast<const message::JoinRequest&>(message), join_capacity());
         break;
       case MessageType::kCaptainStatus:
         _captains.status(connection_id, static_cast<const message::CaptainStatus&>(message));

@@ -75,6 +75,7 @@ namespace cipple::server
     void submit(tcp::Session& session, const message::Message& command);
     void schedule_dispatch() noexcept;
     void check_deadlines();
+    CaptainRegistry::Capacity join_capacity() const noexcept;
 
     boost::asio::io_context& _context;
     std::unique_ptr<DatabaseLock> _database_lock;
@@ -86,6 +87,9 @@ namespace cipple::server
     tcp::Listener _listener;
     boost::asio::steady_timer _deadline_timer;
     CaptainRegistry _captains;
+    ServerLimits _limits;
+    std::uint64_t _push_baseline{0};
+    std::chrono::steady_clock::time_point _window_start{std::chrono::steady_clock::now()};
     std::uint64_t _next_connection_id{0};
     bool _dispatch_scheduled{false};
   };

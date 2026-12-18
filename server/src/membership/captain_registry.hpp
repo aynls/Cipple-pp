@@ -25,9 +25,11 @@ namespace cipple::server
   class CaptainRegistry final
   {
   public:
+    enum class Capacity { kOpen, kReuseOnly, kBusy };
+
     void attach(std::uint64_t id, std::string address);
     void detach(std::uint64_t id) noexcept;
-    void join(std::uint64_t id, tcp::Session& session, const message::JoinRequest& request);
+    void join(std::uint64_t id, tcp::Session& session, const message::JoinRequest& request, Capacity capacity);
     void status(std::uint64_t id, const message::CaptainStatus& report);
     void expire() noexcept;
 

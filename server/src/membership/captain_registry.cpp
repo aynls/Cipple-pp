@@ -19,7 +19,8 @@ namespace cipple::server
     _captains.erase(id);
   }
 
-  void CaptainRegistry::join(const std::uint64_t id, tcp::Session& session, const message::JoinRequest& request)
+  void CaptainRegistry::join(const std::uint64_t id, tcp::Session& session, const message::JoinRequest& request,
+                             const Capacity capacity)
   {
     auto address{_unassigned.extract(id)};
     if (!address || address.mapped().empty())
@@ -27,7 +28,7 @@ namespace cipple::server
       throw std::invalid_argument{"invalid or repeated join"};
     }
     const auto token{Uuid::generate()};
-    if (!request.resume())
+    if (!request.resume() && capacity != Capacity::kBusy)
     {
       for (auto& [captain_id, captain] : _captains)
       {
@@ -47,7 +48,11 @@ namespace cipple::server
     }
 
     auto role{message::Role::kDirect};
-    if (request.port())
+    if (capacity != Capacity::kOpen)
+    {
+      role = message::Role::kBusy;
+    }
+    else if (request.port())
     {
       role = message::Role::kCaptain;
       // Start full. A status report after listener startup enables admissions.
