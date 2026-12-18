@@ -46,6 +46,7 @@ namespace cipple::subscription
     using Reader = std::function<std::optional<entity::ConfigurationState>(const ConfigKey&)>;
     SubscriptionHub(Reader reader, Limits limits) noexcept;
     bool interested(const ConfigKey& key) const noexcept;
+    std::set<std::uint64_t> recipients(const ConfigKey& key) const;
 
     bool can_attach() const noexcept;
     void attach(std::uint64_t id, std::shared_ptr<tcp::Session> session);

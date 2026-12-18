@@ -1,5 +1,6 @@
 add_library(cipple_client_lib STATIC
         src/client.cpp
+        src/membership/captain.cpp
         src/subscription/configuration_cache.cpp
         src/connection/request_channel.cpp
         src/pending_requests.cpp

@@ -38,6 +38,12 @@ namespace cipple::subscription
     return _subscribers.contains(key);
   }
 
+  std::set<std::uint64_t> SubscriptionHub::recipients(const ConfigKey& key) const
+  {
+    const auto it{_subscribers.find(key)};
+    return it == _subscribers.end() ? Recipients{} : it->second;
+  }
+
   bool SubscriptionHub::can_attach() const noexcept
   {
     return _connections.size() < _limits.max_connections;
