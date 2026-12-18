@@ -9,6 +9,8 @@
 #include <utility>
 
 #include "client.hpp"
+#include "protocol/cluster/not_leader_response.hpp"
+#include "tcp/listener.hpp"
 #include "protocol/configuration/get_request.hpp"
 #include "protocol/configuration/get_response.hpp"
 #include "protocol/message.hpp"
@@ -81,6 +83,70 @@ namespace
     int _received{0};
     bool _answer_get{false};
   };
+
+  TEST_F(ClientLimitsTest, RedirectsOnlyRequestsAndRemembersLeaderAfterIdleClose)
+  {
+    using cipple::tcp::Listener;
+    const asio::ip::tcp::endpoint local{asio::ip::address_v4::loopback(), 0};
+    Listener follower{_io, local}, skipped{_io, local}, leader{_io, local};
+    std::vector<std::shared_ptr<Session>> sessions;
+    std::optional<cipple::Uuid> first;
+    int registrations{0}, redirects{0}, answers{0}, leader_connections{0};
+    follower.listen([&](auto socket)
+    {
+      sessions.push_back(Session::start(std::move(socket), [&](Session& peer, std::unique_ptr<Message> msg)
+      {
+        if (msg->type() == MessageType::kSubscribeRequest)
+        {
+          ++registrations;
+          EXPECT_FALSE(peer.async_send(SubscribeResponse{msg->uuid(), SubscribeStatus::kAccepted}));
+          return;
+        }
+        ASSERT_EQ(msg->type(), MessageType::kGetRequest);
+        first = msg->uuid();
+        ++redirects;
+        EXPECT_FALSE(peer.async_send(cipple::message::NotLeaderResponse{*first, 42, 5}));
+      }));
+    });
+    skipped.listen([](auto) { ADD_FAILURE() << "ignored the shard-local leader hint"; });
+    leader.listen([&](auto socket)
+    {
+      ++leader_connections;
+      sessions.push_back(Session::start(std::move(socket), [&](Session& peer, std::unique_ptr<Message> msg)
+      {
+        if (!answers)
+        {
+          EXPECT_EQ(first, msg->uuid());
+        }
+        EXPECT_FALSE(peer.async_send(cipple::message::GetResponse{
+          msg->uuid(), {"app", "key", {1, std::nullopt}, std::nullopt}
+        }));
+      }));
+    });
+    _client = Client::start_any(_io, {follower.local_endpoint(), skipped.local_endpoint(), leader.local_endpoint()},
+      {}, {.shuffle_replicas = false, .members = {{42, leader.local_endpoint()}}});
+    _client->subscribe("app", "key", [](const auto&) { return true; });
+    ASSERT_TRUE(until([&] { return registrations == 1; }));
+    for (int i{0}; i < 2; ++i)
+    {
+      _client->get("app", "key", [&](const error_code error, const auto* state)
+      {
+        EXPECT_FALSE(error);
+        EXPECT_NE(state, nullptr);
+        ++answers;
+      });
+      ASSERT_TRUE(until([&] { return answers == i + 1; }));
+      if (!i)
+      {
+        ASSERT_TRUE(until([&] { return !sessions.back()->is_open(); }));
+      }
+    }
+    EXPECT_EQ(leader_connections, 2);
+    EXPECT_EQ(redirects, 1);
+    EXPECT_EQ(registrations, 1);
+    EXPECT_EQ(_client->remote_endpoint(), follower.local_endpoint());
+    _client->stop();
+  }
 
   TEST_F(ClientLimitsTest, RejectsInvalidLimitsAtStartup)
   {

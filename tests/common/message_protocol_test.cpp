@@ -195,7 +195,7 @@ namespace
   {
     auto body{message_body(MessageType::kNotLeaderResponse)};
     body.write_u32(7);
-    EXPECT_THROW(decode_message(body.bytes()), std::invalid_argument);
+    EXPECT_THROW(decode_message(body.bytes()), std::out_of_range);
     body.write_u64(1ull << 40);
     const auto decoded{decode_message(body.bytes())};
     const auto* hint{dynamic_cast<const cipple::message::NotLeaderResponse*>(decoded.get())};
