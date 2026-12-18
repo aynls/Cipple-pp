@@ -49,13 +49,18 @@ namespace cipple::client
       bool local{false};
     };
 
+    struct Registration
+    {
+      Uuid request;
+      std::int64_t observed;
+    };
+
     struct Interest
     {
       Uuid registration;
       bool active{false};
       bool checking{false};
-      std::int64_t required{0};
-      std::map<Id, Uuid> awaiting;
+      std::map<Id, Registration> awaiting;
       Clock::time_point deadline{};
     };
 
@@ -64,7 +69,7 @@ namespace cipple::client
     void downstream(Id id, tcp::Session& session, const message::Message& message);
     void subscribe(Id id, const message::SubscribeRequest& request);
     void register_key(const Key& key, Interest& entry);
-    void reconcile(const Key& key);
+    void reconcile(const Key& key, bool checked = false);
     bool refresh(const Key& key, const entity::ConfigurationState& state);
     void release_unused();
     void retry_direct(const Key& key);

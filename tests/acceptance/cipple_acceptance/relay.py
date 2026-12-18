@@ -7,7 +7,7 @@ import traceback
 import uuid
 
 from .protocol import (
-    Conn, PUT_RESPONSE, decode_write, put_request, write_id, SUBSCRIBED, UNSUBSCRIBE_RESPONSE, decode_body, decode_bool_response, decode_dispatch,
+    Conn, RETRY_RESPONSE, PUT_RESPONSE, decode_write, put_request, write_id, SUBSCRIBED, UNSUBSCRIBE_RESPONSE, decode_body, decode_bool_response, decode_dispatch,
     decode_subscribe, dispatch_response, frame, subscribe_request, unsubscribe_request,
 )
 from .runtime import Child, cmdline, reserve_ports
@@ -91,6 +91,12 @@ def run_relay(server: Path, client: Path, work: Path, env: dict[str, str]) -> li
                         assert result.status == 1
                     subscribe = subscribe_request(uuid.uuid4(), b"relay", b"config", known=(result.revision, 0))
                     assert decode_subscribe(peer.request(subscribe, 8)) == SUBSCRIBED
+                    ahead = uuid.uuid4()
+                    future = subscribe_request(ahead, b"relay", b"config", known=(result.revision + 10000, 0))
+                    assert decode_body(peer.request(future, 8))[:2] == (RETRY_RESPONSE, ahead)
+                    # A rejected member cannot force the captain to switch to direct mode.
+                    assert decode_subscribe(peer.request(subscribe_request(uuid.uuid4(), b"relay", b"config",
+                                                                          known=(result.revision, 0)))) == SUBSCRIBED
                     service.kill()
                     service = launch(server, str(port), name + ".db", "--max-connections", "2",
                                      "--max-subscriptions", str(limit))

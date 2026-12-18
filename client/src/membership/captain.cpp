@@ -56,8 +56,7 @@ namespace cipple::client
         {
           const auto it{_entries.find(key)};
           const auto* state{_cache.find(key)};
-          if (!_upstream || it == _entries.end() || !it->second.active || !state
-              || state->revision().observed() < it->second.required)
+          if (!_upstream || it == _entries.end() || !it->second.active || !state)
           {
             return {};
           }
@@ -273,7 +272,12 @@ namespace cipple::client
   {
     const Key key{request.application_name(), request.key()};
     const auto session{_peers.at(id).session};
-    if (!_upstream || (!_entries.contains(key) && _entries.size() >= _max_keys))
+    if (!_entries.contains(key) && _entries.size() >= _max_keys)
+    {
+      send(*session, message::RetryResponse{request.uuid()});
+      return;
+    }
+    if (!_upstream)
     {
       send(*session, message::SubscribeResponse{request.uuid(), SubscribeStatus::kServerBusy});
       return;
@@ -286,11 +290,7 @@ namespace cipple::client
     }
     auto [it, first]{_entries.try_emplace(key)};
     auto& entry{it->second};
-    if (request.known())
-    {
-      entry.required = std::max(entry.required, request.known()->observed());
-    }
-    entry.awaiting.insert_or_assign(id, request.uuid());
+    entry.awaiting.insert_or_assign(id, Registration{request.uuid(), request.known() ? request.known()->observed() : 0});
     if (first)
     {
       register_key(key, entry);
@@ -320,7 +320,7 @@ namespace cipple::client
     }
   }
 
-  void Captain::reconcile(const Key& key)
+  void Captain::reconcile(const Key& key, const bool checked)
   {
     auto& entry{_entries.at(key)};
     const auto* state{_cache.find(key)};
@@ -328,48 +328,60 @@ namespace cipple::client
     {
       return;
     }
-    if (state->revision().observed() < entry.required)
-    {
-      if (!entry.checking)
-      {
-        entry.checking = true;
-        _requests->send(message::GetRequest{Uuid::generate(), key.first, key.second}, MessageType::kGetResponse,
-          [weak{weak_from_this()}, key, generation{entry.registration}]
-          (const boost::system::error_code error, const message::Message* reply)
-          {
-            const auto self{weak.lock()};
-            if (!self)
-            {
-              return;
-            }
-            const auto it{self->_entries.find(key)};
-            if (it == self->_entries.end() || !it->second.active || it->second.registration != generation)
-            {
-              return;
-            }
-            it->second.checking = false;
-            if (error || static_cast<const message::GetResponse&>(*reply).state().revision().observed()
-                         < it->second.required)
-            {
-              self->retry_direct(key);
-              return;
-            }
-            self->refresh(key, static_cast<const message::GetResponse&>(*reply).state());
-          });
-      }
-      return;
-    }
-
+    // Each subscriber has its own observation fence. A late joiner must
+    // never block an existing subscriber or force the whole group to leave.
+    const auto observed{state->revision().observed()};
     auto pending{std::exchange(entry.awaiting, {})};
-    for (const auto& [id, request] : pending)
+    for (const auto& [id, registration] : pending)
     {
-      if (const auto peer{_peers.find(id)}; peer != _peers.end())
+      const auto peer{_peers.find(id)};
+      if (peer == _peers.end())
       {
-        send(*peer->second.session, message::SubscribeResponse{request, SubscribeStatus::kAccepted});
+        continue;
+      }
+      if (registration.observed <= observed)
+      {
+        send(*peer->second.session, message::SubscribeResponse{registration.request, SubscribeStatus::kAccepted});
+      }
+      else if (checked)
+      {
+        _hub.unsubscribe(id, key);
+        send(*peer->second.session, message::RetryResponse{registration.request});
+      }
+      else
+      {
+        entry.awaiting.emplace(id, registration);
       }
     }
     _hub.wake(key);
     schedule();
+    if (entry.awaiting.empty() || entry.checking)
+    {
+      return;
+    }
+    entry.checking = true;
+    _requests->send(message::GetRequest{Uuid::generate(), key.first, key.second}, MessageType::kGetResponse,
+      [weak{weak_from_this()}, key, generation{entry.registration}]
+      (const boost::system::error_code error, const message::Message* reply)
+      {
+        const auto self{weak.lock()};
+        if (!self)
+        {
+          return;
+        }
+        const auto it{self->_entries.find(key)};
+        if (it == self->_entries.end() || !it->second.active || it->second.registration != generation)
+        {
+          return;
+        }
+        it->second.checking = false;
+        if (!error && !self->_cache.store(static_cast<const message::GetResponse&>(*reply).state()))
+        {
+          self->retry_direct(key);
+          return;
+        }
+        self->reconcile(key, true);
+      });
   }
 
   void Captain::retry_direct(const Key& key)
