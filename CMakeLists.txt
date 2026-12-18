@@ -5,21 +5,16 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Changes to the overlay affect both the NuRaft library and its public headers.
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-        vcpkg-configuration.json
-        ports/nuraft/vcpkg.json
-        ports/nuraft/portfile.cmake
-        ports/nuraft/fix-build-compatibility-issues.patch
-        ports/nuraft/bound-rpc-sessions.patch
-        ports/nuraft/check-prevote-log.patch)
-
 find_package(Boost CONFIG REQUIRED COMPONENTS asio)
 find_package(unofficial-sqlite3 CONFIG REQUIRED)
 
-# The pinned vcpkg port disables TLS on Windows, but its NuRaftConfig.cmake
-# still looks for OpenSSL. Import the port's exported static target directly.
-include("${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/share/nuraft/NuRaftTargets.cmake")
+# Keep NuRaft's build options local and exclude its tests and install rules.
+block()
+    set(BUILD_EXAMPLES OFF)
+    set(BUILD_TESTING OFF)
+    set(CMAKE_CXX_STANDARD 11)
+    add_subdirectory(third_party/nuraft EXCLUDE_FROM_ALL SYSTEM)
+endblock()
 
 enable_testing()
 

@@ -11,13 +11,13 @@ install(DIRECTORY common/ DESTINATION include/cipple FILES_MATCHING PATTERN "*.h
 set(dependencies "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}")
 install(DIRECTORY "${dependencies}/include/boost" DESTINATION include/cipple/third_party
         FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp" PATTERN "*.ipp")
-foreach (dependency IN ITEMS boost-asio asio sqlite3 nuraft)
+foreach (dependency IN ITEMS boost-asio asio sqlite3)
     install(FILES "${dependencies}/share/${dependency}/copyright" DESTINATION licenses
             RENAME "${dependency}.txt")
 endforeach ()
-install(FILES ports/nuraft/bound-rpc-sessions.patch ports/nuraft/check-prevote-log.patch
-        ports/nuraft/fix-build-compatibility-issues.patch
-        ports/nuraft/LICENSE-vcpkg.txt DESTINATION licenses/nuraft-patches)
+install(FILES third_party/nuraft/LICENSE DESTINATION licenses RENAME nuraft.txt)
+install(FILES third_party/nuraft/LICENSE-vcpkg.txt third_party/nuraft/UPSTREAM.md
+        DESTINATION licenses/nuraft)
 
 install(TARGETS cipple_client cipple_server cipple_bench RUNTIME DESTINATION bin)
 install(FILES examples/sdk/CMakeLists.txt examples/sdk/main.cpp DESTINATION examples/sdk)

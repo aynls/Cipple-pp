@@ -3,7 +3,7 @@
   "dependencies": [
     { "name": "boost-asio", "default-features": false },
     "gtest",
-    "nuraft",
+    "asio",
     "sqlite3"
   ]
 }
