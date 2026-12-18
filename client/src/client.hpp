@@ -82,6 +82,7 @@ namespace cipple::client
     std::size_t max_pending_requests{256};
     std::size_t max_pending_bytes{32 * 1024 * 1024};
 
+    bool shuffle_replicas{true};
     // Optional shard-local node IDs for leader hints. Only supplied endpoints may be dialled.
     std::map<std::uint32_t, boost::asio::ip::tcp::endpoint> members;
 
@@ -109,7 +110,7 @@ namespace cipple::client
     static std::shared_ptr<Client> start(boost::asio::io_context& context,
                                          const boost::asio::ip::tcp::endpoint& endpoint,
                                          ClientHandlers handlers = {}, ClientOptions options = {});
-    // Starts at the first endpoint. A connection failure or loss advances through the list.
+    // Shuffle once by default, then rotate through this shard on failure.
     static std::shared_ptr<Client> start_any(boost::asio::io_context& context,
                                              std::vector<boost::asio::ip::tcp::endpoint> endpoints,
                                              ClientHandlers handlers = {}, ClientOptions options = {});

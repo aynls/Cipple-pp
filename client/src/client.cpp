@@ -5,6 +5,7 @@
 #include <boost/asio/error.hpp>
 
 #include <algorithm>
+#include <random>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -164,6 +165,11 @@ namespace cipple::client
         }
       },
     };
+    if (options.shuffle_replicas && endpoints.size() > 1)
+    {
+      static thread_local std::mt19937 rng{std::random_device{}()};
+      std::ranges::shuffle(endpoints, rng);
+    }
     if (options.relay_member || options.relay_port)
     {
       client->_rpc = std::make_shared<RequestChannel>(context, endpoints, options);

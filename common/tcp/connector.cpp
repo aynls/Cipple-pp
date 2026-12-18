@@ -132,11 +132,14 @@ namespace cipple::tcp
                               {
                                 if (const auto self{weak.lock()})
                                 {
-                                  // A full server can accept TCP and immediately close it.
-                                  // Only a valid reply proves this connection was admitted.
-                                  self->_attempts_in_round = 0;
-                                  self->_next_retry_delay = self->_options.initial_retry_delay;
                                   self->_handlers.on_message(session, std::move(message));
+                                  // A refusal can be a valid frame. Only reset backoff
+                                  // if the handler actually kept the connection.
+                                  if (session.is_open())
+                                  {
+                                    self->_attempts_in_round = 0;
+                                    self->_next_retry_delay = self->_options.initial_retry_delay;
+                                  }
                                 }
                               },
                               [weak, attempt](const boost::system::error_code reason)

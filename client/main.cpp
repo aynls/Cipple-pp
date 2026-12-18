@@ -34,7 +34,7 @@ namespace
     "       cipple_client [OPTIONS] ENDPOINT get|delete APP KEY\n"
     "       cipple_client [OPTIONS] [--unsubscribe-after COUNT] ENDPOINT subscribe APP KEY\n"
     "       cipple_client [OPTIONS] --shards FILE COMMAND APP KEY [ARGS...]\n"
-    "Options: --shards FILE (route by APP and KEY; omit ENDPOINT), --selector ordered|hash (alias --route)\n"
+    "Options: --shards FILE (route by APP and KEY; omit ENDPOINT), --selector random|ordered|hash (alias --route)\n"
     "         --timeout-ms MS, --verbose, --request-id UUIDv7 (write command)\n"
     "         --if-absent or --if-revision N (put and delete, positive modification revision)\n"
     "         --heartbeat-ms MS (subscribe, defaults to 5000 when idle)\n"
@@ -63,6 +63,7 @@ namespace
 
   enum class Selector
   {
+    kRandom,
     kOrdered,
     kHash,
   };
@@ -72,7 +73,7 @@ namespace
     std::vector<tcp::endpoint> endpoints;
     std::map<std::uint32_t, tcp::endpoint> members;
     Command command{Command::kGet};
-    Selector selector{Selector::kOrdered};
+    std::optional<Selector> selector;
     std::string application;
     std::string key;
     std::string value;
@@ -268,13 +269,14 @@ namespace
         }
         options.heartbeat_interval = std::chrono::milliseconds{milliseconds};
       }
-      else if ((flag == "--selector" || flag == "--route") && (value == "ordered" || value == "hash"))
+      else if ((flag == "--selector" || flag == "--route") && (value == "ordered" || value == "hash" || value == "random"))
       {
-        options.selector = value == "hash" ? Selector::kHash : Selector::kOrdered;
+        options.selector = value == "hash" ? Selector::kHash
+          : value == "random" ? Selector::kRandom : Selector::kOrdered;
       }
       else if (flag == "--selector" || flag == "--route")
       {
-        throw std::invalid_argument{"Expected ordered or hash for " + std::string{flag}};
+        throw std::invalid_argument{"Expected random, ordered or hash for " + std::string{flag}};
       }
       else if (flag == "--unsubscribe-after")
       {
@@ -613,7 +615,9 @@ namespace
     };
     cipple::client::ClientOptions sdk_options{
       .request_timeout = options.timeout, .connect_timeout = connect_timeout,
-      .relay_member = options.relay_member, .relay_port = options.relay_port, .members = options.members
+      .relay_member = options.relay_member, .relay_port = options.relay_port,
+      .shuffle_replicas = options.selector ? *options.selector == Selector::kRandom : watching,
+      .members = options.members
     };
     if (options.heartbeat_interval)
     {

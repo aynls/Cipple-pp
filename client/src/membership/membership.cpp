@@ -115,6 +115,23 @@ namespace cipple::client
     _joining.reset();
     _deadline.cancel();
     const auto& role{static_cast<const message::JoinResponse&>(*msg)};
+    if (role.role() == message::Role::kBusy)
+    {
+      _probed.insert(_bootstrap->endpoint());
+      session.close();
+      return;
+    }
+    if (role.role() == message::Role::kDirect && !_recovering)
+    {
+      // A receive-only client searches the shard before accepting direct
+      // delivery. A repeated endpoint ends the search even if peers are down.
+      if (_probed.insert(_bootstrap->endpoint()).second && _probed.size() < _endpoints.size())
+      {
+        session.close();
+        return;
+      }
+    }
+    _probed.clear();
     if (role.role() == message::Role::kCaptain && _captain)
     {
       const auto captain{_captain};
@@ -304,6 +321,7 @@ namespace cipple::client
     _deadline.cancel();
     _recovery.cancel();
     _recovering = false;
+    _probed.clear();
     _joining.reset();
     if (const auto member{std::move(_member)})
     {

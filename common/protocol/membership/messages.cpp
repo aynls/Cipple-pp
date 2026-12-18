@@ -71,7 +71,7 @@ namespace cipple::message
       , _port{port}
       , _token{token}
   {
-    if (role > Role::kMember || (role == Role::kMember) != (port != 0) || _address.empty() != (port == 0))
+    if (role > Role::kBusy || (role == Role::kMember) != (port != 0) || _address.empty() != (port == 0))
     {
       throw std::invalid_argument{"invalid JoinResponse"};
     }

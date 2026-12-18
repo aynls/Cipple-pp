@@ -1,5 +1,7 @@
 #pragma once
 
+#include <set>
+
 #include "client.hpp"
 #include "tcp/connector.hpp"
 
@@ -44,6 +46,7 @@ namespace cipple::client
     std::shared_ptr<Captain> _captain;
     boost::asio::steady_timer _deadline;
     boost::asio::steady_timer _recovery;
+    std::set<Endpoint> _probed;
     std::optional<Uuid> _joining;
     Uuid _token;
     Phase _phase{Phase::kJoining};

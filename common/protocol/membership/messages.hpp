@@ -13,7 +13,7 @@ namespace cipple::message
 {
   inline constexpr std::uint16_t kMaxMembers{64};
 
-  enum class Role : std::uint8_t { kDirect, kCaptain, kMember };
+  enum class Role : std::uint8_t { kDirect, kCaptain, kMember, kBusy };
   enum class Admission : std::uint8_t { kReady, kConsumed, kReport };
 
   class JoinRequest final : public Message
