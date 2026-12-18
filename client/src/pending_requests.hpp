@@ -1,5 +1,8 @@
 #pragma once
+#include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/steady_timer.hpp>
+#include <map>
+#include <optional>
 #include <boost/system/error_code.hpp>
 
 #include <chrono>
@@ -20,6 +23,7 @@ namespace cipple::message
 namespace cipple::tcp
 {
   class Session;
+  class Connector;
 }
 
 namespace cipple::client
@@ -33,12 +37,14 @@ namespace cipple::client
   public:
     using Handler = std::function<void(boost::system::error_code, const message::Message*)>;
 
-    PendingRequests(boost::asio::io_context& context, const ClientOptions& options) noexcept;
+    PendingRequests(boost::asio::io_context& context, const ClientOptions& options);
 
     void send(const std::shared_ptr<tcp::Session>& session, const message::Message& request,
               message::MessageType response_type, Handler handler, bool allow_queue = false);
     bool empty() const noexcept;
-    void receive(tcp::Session& session, const message::Message& response);
+    void receive(tcp::Session& session, const message::Message& response, tcp::Connector* connector);
+    std::optional<boost::asio::ip::tcp::endpoint> leader() const noexcept;
+    bool contains(const Uuid& id) const noexcept;
     void replay(tcp::Session& session);
     void disconnect(boost::system::error_code reason);
     void stop();
@@ -66,5 +72,8 @@ namespace cipple::client
     std::size_t _bytes{0};
     std::uint64_t _generation{0};
     Table _requests;
+    const std::map<std::uint32_t, boost::asio::ip::tcp::endpoint> _members;
+    std::uint64_t _hint_term{0};
+    std::optional<boost::asio::ip::tcp::endpoint> _leader;
   };
 }

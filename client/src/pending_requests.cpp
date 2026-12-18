@@ -12,6 +12,8 @@
 #include "protocol/message.hpp"
 #include "protocol/message_type.hpp"
 #include "tcp/session.hpp"
+#include "tcp/connector.hpp"
+#include "protocol/cluster/not_leader_response.hpp"
 
 namespace cipple::client
 {
@@ -28,11 +30,12 @@ namespace cipple::client
     }
   }
 
-  PendingRequests::PendingRequests(asio::io_context& context, const ClientOptions& options) noexcept
+  PendingRequests::PendingRequests(asio::io_context& context, const ClientOptions& options)
     : _context{context}
       , _timeout{options.request_timeout}
       , _max_requests{options.max_pending_requests}
       , _max_bytes{options.max_pending_bytes}
+      , _members{options.members}
   {
   }
 
@@ -112,7 +115,17 @@ namespace cipple::client
     }
   }
 
-  void PendingRequests::receive(tcp::Session& session, const message::Message& response)
+  std::optional<asio::ip::tcp::endpoint> PendingRequests::leader() const noexcept
+  {
+    return _leader;
+  }
+
+  bool PendingRequests::contains(const Uuid& id) const noexcept
+  {
+    return _requests.contains(id);
+  }
+
+  void PendingRequests::receive(tcp::Session& session, const message::Message& response, tcp::Connector* connector)
   {
     const auto entry{_requests.find(response.uuid())};
     if (entry == _requests.end())
@@ -128,6 +141,18 @@ namespace cipple::client
               && (retryable(expected) || expected == MessageType::kSubscribeResponse))
              || (response.type() == MessageType::kNotLeaderResponse && retryable(expected)))
     {
+      if (connector && response.type() == MessageType::kNotLeaderResponse)
+      {
+        _leader.reset();
+        const auto& hint{static_cast<const message::NotLeaderResponse&>(response)};
+        const auto target{_members.find(hint.leader_id())};
+        // Follow at most one hint per term. Conflicting hints cannot trap retries.
+        if (target != _members.end() && hint.term() > _hint_term)
+        {
+          _hint_term = hint.term();
+          connector->prefer_next(target->second);
+        }
+      }
       session.close();
     }
     else if (response.type() != expected)
@@ -136,6 +161,10 @@ namespace cipple::client
     }
     else
     {
+      if (connector && retryable(expected))
+      {
+        _leader = connector->endpoint();
+      }
       take(entry)({}, &response);
     }
   }

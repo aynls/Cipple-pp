@@ -46,6 +46,9 @@ namespace cipple::tcp
 
     const boost::asio::ip::tcp::endpoint& endpoint() const noexcept;
 
+    // Reorder only configured destinations. The active socket is unchanged.
+    void prefer_next(const boost::asio::ip::tcp::endpoint& target) noexcept;
+
     // Cancels the current attempt or retry and closes the active session.
     void stop();
 

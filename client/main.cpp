@@ -13,6 +13,7 @@
 #include <exception>
 #include <filesystem>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -69,6 +70,7 @@ namespace
   struct Options
   {
     std::vector<tcp::endpoint> endpoints;
+    std::map<std::uint32_t, tcp::endpoint> members;
     Command command{Command::kGet};
     Selector selector{Selector::kOrdered};
     std::string application;
@@ -344,7 +346,12 @@ namespace
     if (options.shard_layout)
     {
       const auto layout{cipple::sharding::ShardLayout::load(*options.shard_layout)};
-      options.endpoints = application_endpoints(layout.route(options.application, options.key));
+      const auto& shard{layout.route(options.application, options.key)};
+      options.endpoints = application_endpoints(shard);
+      for (const auto& member : shard.members)
+      {
+        options.members.emplace(static_cast<std::uint32_t>(member.id), member.application);
+      }
     }
     if (options.selector == Selector::kHash)
     {
@@ -606,7 +613,7 @@ namespace
     };
     cipple::client::ClientOptions sdk_options{
       .request_timeout = options.timeout, .connect_timeout = connect_timeout,
-      .relay_member = options.relay_member, .relay_port = options.relay_port
+      .relay_member = options.relay_member, .relay_port = options.relay_port, .members = options.members
     };
     if (options.heartbeat_interval)
     {

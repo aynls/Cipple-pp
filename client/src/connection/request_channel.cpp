@@ -1,5 +1,7 @@
 #include "request_channel.hpp"
 
+#include <algorithm>
+
 #include "client.hpp"
 #include "protocol/message.hpp"
 
@@ -35,7 +37,12 @@ namespace cipple::client
   void RequestChannel::connect()
   {
     const auto weak{weak_from_this()};
-    _connector = tcp::Connector::start_any(_context, _endpoints, {
+    auto endpoints{_endpoints};
+    if (const auto leader{_pending->leader()})
+    {
+      std::rotate(endpoints.begin(), std::ranges::find(endpoints, *leader), endpoints.end());
+    }
+    _connector = tcp::Connector::start_any(_context, std::move(endpoints), {
       .on_connected = [weak](std::shared_ptr<tcp::Session> session)
       {
         if (const auto self{weak.lock()})
@@ -48,7 +55,7 @@ namespace cipple::client
       {
         if (const auto self{weak.lock()})
         {
-          self->_pending->receive(session, *reply);
+          self->_pending->receive(session, *reply, self->_connector.get());
         }
       },
       .on_disconnected = [weak](boost::system::error_code)

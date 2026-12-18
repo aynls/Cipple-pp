@@ -82,6 +82,9 @@ namespace cipple::client
     std::size_t max_pending_requests{256};
     std::size_t max_pending_bytes{32 * 1024 * 1024};
 
+    // Optional shard-local node IDs for leader hints. Only supplied endpoints may be dialled.
+    std::map<std::uint32_t, boost::asio::ip::tcp::endpoint> members;
+
     void validate() const;
   };
 
@@ -169,6 +172,7 @@ namespace cipple::client
     std::shared_ptr<tcp::Session> _session;
     std::shared_ptr<tcp::Connector> _connector;
     std::shared_ptr<Membership> _group;
+    std::vector<boost::asio::ip::tcp::endpoint> _replicas;
     std::shared_ptr<RequestChannel> _rpc;
   };
 }

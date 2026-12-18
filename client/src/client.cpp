@@ -173,6 +173,10 @@ namespace cipple::client
     }
     else
     {
+      if (endpoints.size() > 1)
+      {
+        client->_replicas = endpoints;
+      }
       client->_connector = tcp::Connector::start_any(context, std::move(endpoints), std::move(callbacks),
                                                      {.connect_timeout = options.connect_timeout});
     }
@@ -261,11 +265,14 @@ namespace cipple::client
       if (group)
       {
         group->stop();
-        _rpc->stop();
       }
       else
       {
         connector->stop();
+      }
+      if (_rpc)
+      {
+        _rpc->stop();
       }
       _requests->stop();
     }
@@ -276,6 +283,11 @@ namespace cipple::client
   {
     if (_rpc && is_connected())
     {
+      if (_requests->contains(request.uuid()))
+      {
+        handler(asio::error::already_started, nullptr);
+        return;
+      }
       _rpc->send(request, response, std::move(handler));
     }
     else
@@ -351,6 +363,11 @@ namespace cipple::client
         on_registered(error, false);
       }
       return;
+    }
+    if (!_rpc && !_replicas.empty())
+    {
+      // Keep a direct subscription on its chosen replica across leader changes.
+      _rpc = std::make_shared<RequestChannel>(_context, std::move(_replicas), _options);
     }
     auto watch{std::make_shared<Watch>(Watch{Subscription{std::move(apply)}, std::move(on_registered)})};
     _watches.insert_or_assign(topic, watch);
@@ -599,6 +616,6 @@ namespace cipple::client
       deliver(session, static_cast<const message::DispatchRequest&>(message));
       return;
     }
-    _requests->receive(session, message);
+    _requests->receive(session, message, _connector.get());
   }
 }

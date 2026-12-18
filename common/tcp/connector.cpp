@@ -63,6 +63,15 @@ namespace cipple::tcp
     return _endpoints[_endpoint_index];
   }
 
+  void Connector::prefer_next(const boost::asio::ip::tcp::endpoint& target) noexcept
+  {
+    const auto found{std::ranges::find(_endpoints, target)};
+    if (found != _endpoints.end() && target != endpoint())
+    {
+      std::swap(*found, _endpoints[(_endpoint_index + 1) % _endpoints.size()]);
+    }
+  }
+
   void Connector::stop()
   {
     if (_state == State::kStopped)
