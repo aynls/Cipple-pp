@@ -13,6 +13,7 @@
 #include "protocol/subscription/subscribe_request.hpp"
 #include "protocol/subscription/subscribe_response.hpp"
 #include "protocol/frame_codec.hpp"
+#include "protocol/cluster/not_leader_response.hpp"
 #include "protocol/message.hpp"
 #include "protocol/message_type.hpp"
 #include "binary/buffer_writer.hpp"
@@ -183,11 +184,25 @@ namespace
 
   TEST(MessageProtocolTest, RejectsUnknownMessageType)
   {
-    for (const auto type : {2, 3, 14, 15, 19, 255})
+    for (const auto type : {2, 3, 14, 15, 21, 255})
     {
       const auto body{message_body(static_cast<MessageType>(type))};
       EXPECT_THROW(decode_message(body.bytes()), std::invalid_argument);
     }
+  }
+
+  TEST(MessageProtocolTest, LeaderHintRequiresPositiveMemberAndTerm)
+  {
+    auto body{message_body(MessageType::kNotLeaderResponse)};
+    body.write_u32(7);
+    EXPECT_THROW(decode_message(body.bytes()), std::invalid_argument);
+    body.write_u64(1ull << 40);
+    const auto decoded{decode_message(body.bytes())};
+    const auto* hint{dynamic_cast<const cipple::message::NotLeaderResponse*>(decoded.get())};
+    ASSERT_NE(hint, nullptr);
+    EXPECT_EQ(hint->leader_id(), 7);
+    EXPECT_EQ(hint->term(), 1ull << 40);
+    EXPECT_THROW(cipple::message::NotLeaderResponse(Uuid::generate(), 0, 1), std::invalid_argument);
   }
 
   TEST(MessageProtocolTest, ValidatesMembershipCapacity)

@@ -4,6 +4,7 @@
 #include <stdexcept>
 
 #include "binary/buffer_reader.hpp"
+#include "protocol/cluster/not_leader_response.hpp"
 #include "protocol/cluster/retry_response.hpp"
 #include "protocol/cluster/wrong_shard_response.hpp"
 #include "protocol/configuration/delete_request.hpp"
@@ -56,7 +57,7 @@ namespace cipple::tcp
       &decode_as<message::DispatchRequest>,
       &decode_as<message::DispatchResponse>,
       &decode_as<message::RetryResponse>,
-      Decoder{nullptr},
+      &decode_as<message::NotLeaderResponse>,
       &decode_as<message::WrongShardResponse>,
       Decoder{nullptr},
       Decoder{nullptr},

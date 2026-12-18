@@ -4,6 +4,7 @@ add_library(cipple_common STATIC
         binary/buffer_writer.cpp
         entity/configuration_state.cpp
         entity/configuration_write.cpp
+        protocol/cluster/not_leader_response.cpp
         protocol/cluster/retry_response.cpp
         protocol/cluster/wrong_shard_response.cpp
         protocol/configuration/delete_request.cpp

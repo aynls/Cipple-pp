@@ -419,7 +419,9 @@ def failover(cluster: Cluster) -> None:
         # Acknowledge a new write while only a bare majority is running.
         cluster.stop(spare)
         probe = uuid.uuid4()
-        decode_retry(cluster.request(first_follower, get_request(probe, APP, b"switch")), probe)
+        kind, request, hint = decode_body(cluster.request(first_follower, get_request(probe, APP, b"switch")))
+        assert kind == 19 and request == probe and hint.i32() == first + 1
+        assert hint.i64() > 0 and not hint.remaining()
         assert cluster.cli(first_follower, "put", "quorum-before-election", request_id=initial)[:2] == (0, "OK\n")
         # The stopped node missed this write entirely. The surviving member must have it durably.
         cluster.stop(first)

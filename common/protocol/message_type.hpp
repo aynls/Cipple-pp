@@ -21,6 +21,7 @@ namespace cipple::message
     kDispatchRequest = 16,
     kDispatchResponse = 17,
     kRetryResponse = 18,
+    kNotLeaderResponse = 19,
     kWrongShardResponse = 20,
     kJoinRequest = 26,
     kJoinResponse = 27,

@@ -1,6 +1,7 @@
 #include "raft/raft_node.hpp"
 
 #include "binary/buffer_writer.hpp"
+#include "protocol/cluster/not_leader_response.hpp"
 #include "protocol/configuration/get_request.hpp"
 #include "protocol/configuration/get_response.hpp"
 #include "protocol/frame_codec.hpp"
@@ -447,14 +448,21 @@ namespace cipple::raft
           return _state->stopping || _server->is_leader();
         });
       }
-      if (!_server->is_leader())
-      {
-        complete(request);
-        return;
-      }
-
       try
       {
+        if (!_server->is_leader())
+        {
+          const auto term{_server->get_term()};
+          const auto leader{_server->get_leader()};
+          if (leader > 0 && leader != _server->get_id() && term && term == _server->get_term())
+          {
+            const auto command{tcp::decode_message(request->command)};
+            request->reply = tcp::encode_body(message::NotLeaderResponse{command->uuid(),
+              static_cast<std::uint32_t>(leader), term});
+          }
+          complete(request);
+          return;
+        }
         if (request->is_read())
         {
           read(*request, start_batch, batch);

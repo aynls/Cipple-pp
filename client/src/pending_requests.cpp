@@ -124,8 +124,9 @@ namespace cipple::client
     {
       take(entry)(ClientError::kWrongShard, nullptr);
     }
-    else if (response.type() == MessageType::kRetryResponse
-             && (retryable(expected) || expected == MessageType::kSubscribeResponse))
+    else if ((response.type() == MessageType::kRetryResponse
+              && (retryable(expected) || expected == MessageType::kSubscribeResponse))
+             || (response.type() == MessageType::kNotLeaderResponse && retryable(expected)))
     {
       session.close();
     }
