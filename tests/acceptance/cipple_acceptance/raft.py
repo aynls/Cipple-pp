@@ -386,6 +386,56 @@ def configuration_capacity(cluster: Cluster) -> None:
     eventually(lambda: usage(0) == usage(1) == (1, 6), "reopened group did not reuse freed capacity")
 
 
+def replica_routing(cluster: Cluster) -> None:
+    cluster.start(0, "--max-connections", "10")
+    cluster.start(1)
+    cluster.start(2)
+    first = cluster.leader()
+    assert cluster.cli(first, "put", "hot-key")[:2] == (0, "OK\n")
+
+    # Every subscription has the same key and the same list of replicas.
+    counts = [0, 0, 0]
+    for _ in range(36):
+        child = cluster.command([str(cluster.client), "--unsubscribe-after", "1",
+                                 cluster.endpoints(0), "subscribe", "raft", "switch"])
+        assert child.finish(8) == 0 and "hot-key" in child.text("stdout"), child.text()
+        source = next((i for i, port in enumerate(cluster.app_ports)
+                       if f"Connected to 127.0.0.1:{port}\n" in child.text("stderr")), None)
+        assert source is not None, child.text()
+        counts[source] += 1
+    cluster.observations.append(f"36 independent subscriptions by replica: {counts}")
+    assert all(counts), counts
+
+    with ExitStack() as stack:
+        sockets = [stack.enter_context(closing(cluster.connect(0))) for _ in range(9)]
+        for conn in sockets:
+            assert decode_bool_response(conn.request(frame(HEARTBEAT_REQUEST, uuid.uuid4())), HEARTBEAT_RESPONSE)
+        probe = uuid.uuid4()
+        kind, request, role = decode_body(cluster.request(0, frame(26, probe, bytes(9))))
+        assert kind == 27 and request == probe and role.u8() == 3
+        listener = reserve_ports(1)[0]
+
+        def watch(start, *flags):
+            watcher = cluster.command([str(cluster.client), "--selector", "ordered", *flags,
+                                       cluster.endpoints(start), "subscribe", "raft", "switch"])
+            stack.callback(watcher.kill)
+            assert watcher.wait_for("hot-key", 8, "stdout"), watcher.text()
+            assert f"Connected to 127.0.0.1:{listener}" in watcher.text("stderr"), watcher.text()
+            return watcher
+
+        captain = watch(0, "--relay-port", str(listener))
+        # The first server has no captain, the second is busy, the third has room.
+        member = watch(2, "--relay-member")
+        assert decode_bool_response(sockets[0].request(frame(HEARTBEAT_REQUEST, uuid.uuid4())), HEARTBEAT_RESPONSE)
+        cluster.stop(1)
+        leader = cluster.leader()
+        assert cluster.cli(leader, "put", "after-migration")[:2] == (0, "OK\n")
+        for watcher in (captain, member):
+            assert watcher.wait_for("after-migration", 10, "stdout"), watcher.text()
+            assert watcher.text("stderr").count("Connected to ") == 1, watcher.text()
+        cluster.observations.append("Busy replica retained sessions, captain changed upstream without member reconnect")
+
+
 def failover(cluster: Cluster) -> None:
     cluster.start_all()
     first = cluster.leader()
@@ -744,7 +794,7 @@ def run_raft(server: Path, client: Path, work: Path, env: dict[str, str]) -> lis
     for name, run in (("raft_rpc_limits", rpc_limits), ("configuration_capacity", configuration_capacity),
                       ("raft_follower_pressure", follower_pressure), ("raft_quorum_pressure", quorum_pressure),
                       ("raft_read_index", read_index), ("raft_two_node_partition", two_node_partition), ("raft_failover", failover),
-                      ("raft_stale_prevote", stale_prevote),
+                      ("replica_routing", replica_routing), ("raft_stale_prevote", stale_prevote),
                       ("raft_expired_retry", expired_retry), ("raft_empty_log_election", empty_log_election),
                       ("raft_checkpoint_restart", checkpoint_restart), ("raft_snapshot_catchup", snapshot_catchup)):
         cluster = Cluster(server, client, work / name, env, members=2 if run is two_node_partition else 3)
