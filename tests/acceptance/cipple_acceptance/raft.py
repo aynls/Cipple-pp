@@ -262,14 +262,65 @@ def quorum_pressure(cluster: Cluster) -> None:
                "the retried request did not converge after both readers closed", timeout=25)
 
 
+def read_index(cluster: Cluster) -> None:
+    cluster.start_all()
+    leader = cluster.leader()
+    key = b"read-index"
+    with closing(cluster.connect(leader, timeout=10)) as conn:
+        seed = put_request(write_id(), APP, key, b"first")
+        first = decode_write(conn.request(seed), PUT_RESPONSE).revision
+        assert first
+
+        def progress():
+            return [(log_range(Path(str(cluster.db(i)) + ".raft")),
+                     rows(cluster.db(i), "SELECT applied_index, applied_time_ms FROM raft_state")[0])
+                    for i in cluster.nodes]
+
+        eventually(lambda: all(applied == first for _, (applied, _) in progress()), "seed was not applied")
+        baseline = progress()
+        requests = [uuid.uuid4() for _ in range(64)]
+        conn.send(b"".join(get_request(token, APP, key) for token in requests))
+        for token in requests:
+            reply = conn.read_frame()
+            assert decode_body(reply)[1] == token
+            state = decode_get(reply)
+            assert state.value == b"first" and state.observed == first, state
+        assert progress() == baseline, (baseline, progress())
+
+        # One TCP burst containing reads on both sides of a write.
+        conn.send(get_request(uuid.uuid4(), APP, key) +
+                  put_request(write_id(), APP, key, b"second") +
+                  get_request(uuid.uuid4(), APP, key))
+        assert decode_get(conn.read_frame()).value == b"first"
+        second = decode_write(conn.read_frame(), PUT_RESPONSE).revision
+        assert second == first + 1, (first, second)
+        latest = decode_get(conn.read_frame())
+        assert latest.value == b"second" and latest.observed == latest.modified == second, latest
+        assert log_range(Path(str(cluster.db(leader)) + ".raft"))[1] == second
+        cluster.observations.append(f"64 reads left all replicas unchanged at {first}; GET/PUT/GET ended at {second}")
+
+
 def two_node_partition(cluster: Cluster) -> None:
     # A two-member leader can retain its role indefinitely without the other vote.
     cluster.start_all()
     leader = cluster.leader()
     follower = 1 - leader
     log = Path(str(cluster.db(leader)) + ".raft")
-    before = log_range(log)[1]
-    cluster.stop(follower)
+    seed = put_request(write_id(), APP, b"seed", b"visible")
+    before = decode_write(cluster.request(leader, seed), PUT_RESPONSE).revision
+    assert before and log_range(log)[1] == before
+    with closing(cluster.connect(leader, timeout=10)) as reader:
+        for _ in range(10):
+            state = decode_get(reader.request(get_request(uuid.uuid4(), APP, b"seed")))
+            assert state.value == b"visible" and state.observed == before, state
+        assert log_range(log)[1] == before
+        cluster.stop(follower)
+        # No pending writes and no newer term: neither a cached quorum nor a
+        # fully applied log is sufficient to read after losing the second vote.
+        token = uuid.uuid4()
+        decode_retry(reader.request(get_request(token, APP, b"seed")), token)
+        assert log_range(log)[1] == before
+    cluster.observations.append(f"GET kept log at {before}, then lost quorum and retried without appending")
     mutation = write_id()
     request = put_request(mutation, APP, b"pending", b"x" * (2 << 20))
     other = write_id()
@@ -690,7 +741,7 @@ def run_raft(server: Path, client: Path, work: Path, env: dict[str, str]) -> lis
     cases = []
     for name, run in (("raft_rpc_limits", rpc_limits), ("configuration_capacity", configuration_capacity),
                       ("raft_follower_pressure", follower_pressure), ("raft_quorum_pressure", quorum_pressure),
-                      ("raft_two_node_partition", two_node_partition), ("raft_failover", failover),
+                      ("raft_read_index", read_index), ("raft_two_node_partition", two_node_partition), ("raft_failover", failover),
                       ("raft_stale_prevote", stale_prevote),
                       ("raft_expired_retry", expired_retry), ("raft_empty_log_election", empty_log_election),
                       ("raft_checkpoint_restart", checkpoint_restart), ("raft_snapshot_catchup", snapshot_catchup)):
