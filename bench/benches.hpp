@@ -9,6 +9,7 @@ namespace cipple::bench
   int codec(std::span<const char* const> args);
   int fanout(std::span<const char* const> args);
   int commit(std::span<const char* const> args);
+  int group(std::span<const char* const> args);
   int drive(std::span<const char* const> args);
 
   inline std::size_t arg_count(std::span<const char* const> args, std::string_view name,

@@ -11,10 +11,11 @@ int main(int argc, char** argv)
   if (args.empty())
   {
     std::fprintf(stderr,
-                 "usage: cipple_bench <codec|fanout|commit|drive> [args]\n"
+                 "usage: cipple_bench <codec|fanout|commit|drive|group> [args]\n"
                  "  codec  [--subs N] [--reps R] [--value-bytes B]\n"
                  "  fanout [--subs N] [--ops M] [--warmup W] [--value-bytes B]\n"
                  "  commit [--ops M]\n"
+                 "  group  --server host:port [--subs N] [--slots S (0 for direct)] [--ops M] [--deadline-ms D]\n"
                  "  drive  --server host:port [--subs N] [--ops M] [--warmup W] [--gap-ms G]\n"
                  "         [--value-bytes B] [--deadline-ms D]\n");
     return 2;
@@ -32,6 +33,10 @@ int main(int argc, char** argv)
   if (command == "commit")
   {
     return cipple::bench::commit(rest);
+  }
+  if (command == "group")
+  {
+    return cipple::bench::group(rest);
   }
   if (command == "drive")
   {
