@@ -114,7 +114,7 @@ class Cluster:
                     return node
             return None
 
-        return eventually(find, "no node could commit a linearizable read")
+        return eventually(find, "no node could serve a linearizable read")
 
     def start_all(self) -> None:
         for node in range(len(self.app_ports)):
@@ -560,9 +560,13 @@ def checkpoint_restart(cluster: Cluster) -> None:
                 assert latest_revision > original_revision
             else:
                 assert result.revision == original_revision, result
-            for _ in range(49):
+            # Only writes advance the checkpoint. Interleave reads at the same index.
+            for i in range(49):
+                advance = put_request(write_id(), APP, b"progress", bytes([i]))
+                revision = decode_write(conn.request(advance), PUT_RESPONSE).revision
                 state = decode_get(conn.request(get_request(uuid.uuid4(), APP, b"item")))
                 assert state.value == b"current" and state.modified == latest_revision, state
+                assert state.observed == revision, state
 
         applied, index, term, size = rows(db, "SELECT applied_index, snapshot_log_index, snapshot_log_term, "
                                               "length(snapshot_metadata) FROM raft_state")[0]

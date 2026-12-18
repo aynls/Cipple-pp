@@ -311,7 +311,7 @@ namespace
     {
       SqliteStorage storage{_path};
       ASSERT_TRUE(storage.apply_raft_mutation(update(), kCommandHash, {2, kNowMs}).result.success());
-      storage.apply_raft_get("app", "key", {4, kNowMs + 1000});
+      ASSERT_TRUE(storage.apply_raft_mutation(update(), kCommandHash, {4, kNowMs + 1000}).result.success());
       storage.apply_raft_progress(5);
     }
     SqliteStorage reopened{_path};
@@ -328,7 +328,8 @@ namespace
     SqliteStorage reader{_path};
     EXPECT_EQ(reader.read_state("app", "key").revision(), StateRevision(0, std::nullopt));
     ASSERT_TRUE(writer.apply_raft_mutation(update(), kCommandHash, {4, kNowMs}).result.success());
-    const auto read{writer.apply_raft_get("app", "key", {9, kNowMs})};
+    writer.apply_raft_progress(9);
+    const auto read{writer.read_state("app", "key")};
     EXPECT_EQ(read.revision(), StateRevision(9, 4));
     EXPECT_EQ(read.value(), "base");
     EXPECT_EQ(reader.read_state("app", "key"), read);
@@ -404,7 +405,8 @@ namespace
       SqliteStorage storage{_path};
       EXPECT_EQ(storage.apply_raft_mutation(create, kCommandHash, {2, kNowMs}).result, WriteResult(WriteStatus::kApplied, 2));
       EXPECT_EQ(storage.apply_raft_mutation(competing, kCommandHash, {3, kNowMs}).result, conflict);
-      const auto read{storage.apply_raft_get("app", "key", {4, kNowMs})};
+      storage.apply_raft_progress(4);
+      const auto read{storage.read_state("app", "key")};
       EXPECT_EQ(read.revision(), StateRevision(4, 2));
       const Mutation wrong{Uuid::generate_v7(kNowMs), "app", "key", "bad", WriteCondition::if_revision(4)};
       EXPECT_EQ(storage.apply_raft_mutation(wrong, kCommandHash, {5, kNowMs}).result, conflict);
@@ -504,7 +506,7 @@ namespace
     const Mutation live{Uuid::generate_v7(kNowMs + 1), "app", "key", "live"};
     const auto original{storage.apply_raft_mutation(live, kCommandHash, {131, kNowMs + 1})};
     ASSERT_TRUE(original.data_changed);
-    storage.apply_raft_get("app", "key", {132, deadline});
+    EXPECT_EQ(storage.read_state("app", "key").revision().observed(), 131);
     EXPECT_EQ(scalar("SELECT COUNT(*) FROM request_result"), 131);
 
     for (std::int64_t batch{1}; batch <= 2; ++batch)

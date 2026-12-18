@@ -419,7 +419,7 @@ def _conditional_writes(client_bin: Path, port: int, env: dict[str, str], work: 
             out, err = run(*create)
             assert f"Write request ID {create_id}\n" in err, err
             current = decode_get(conn.request(get_request(uuid.uuid4(), APP, key)))
-            assert current.value == b"first" and current.observed > current.modified
+            assert current.value == b"first" and current.observed == current.modified
             assert out == "OK\n" and f"Committed revision {current.modified}\n" in err, err
             out, err = run(endpoint, "get", "acc", "conditional")
             assert out == "first\n" and f"modification revision {current.modified}\n" in err, err
@@ -581,9 +581,10 @@ def _unchanged_reconnect(port: int) -> dict:
         first = put_request(write_id(), APP, key, value, expected=0)
         original = decode_write(writer.request(first), PUT_RESPONSE)
         assert original.revision
+        assert decode_write(writer.request(put_request(write_id(), APP, b"other", b"advance")), PUT_RESPONSE).revision
         known = decode_get(writer.request(get_request(uuid.uuid4(), APP, key)))
         assert known.modified == original.revision
-        decode_get(writer.request(get_request(uuid.uuid4(), APP, b"other")))
+        assert known.observed > known.modified
         request = subscribe_request(uuid.uuid4(), APP, key, known=(known.observed, known.modified))
         assert decode_subscribe(reader.request(request)) == SUBSCRIBED
         assert decode_write(writer.request(first), PUT_RESPONSE) == original

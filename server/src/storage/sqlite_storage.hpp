@@ -68,8 +68,6 @@ namespace cipple::storage
     // command_hash is the SHA-256 digest of the original encoded request.
     RaftMutationResult apply_raft_mutation(const Mutation& mutation, std::span<const std::uint8_t> command_hash,
                                            ApplyContext context);
-    entity::ConfigurationState apply_raft_get(std::string_view application_name, std::string_view key,
-                                              ApplyContext context);
     entity::ConfigurationState read_state(std::string_view application_name, std::string_view key) const;
     void apply_raft_progress(std::int64_t log_index);
 

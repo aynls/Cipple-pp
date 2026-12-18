@@ -21,8 +21,6 @@
 #include "binary/buffer_writer.hpp"
 #include "protocol/configuration/delete_request.hpp"
 #include "protocol/configuration/delete_response.hpp"
-#include "protocol/configuration/get_request.hpp"
-#include "protocol/configuration/get_response.hpp"
 #include "protocol/configuration/put_request.hpp"
 #include "protocol/configuration/put_response.hpp"
 #include "protocol/frame_codec.hpp"
@@ -353,9 +351,20 @@ namespace cipple::raft
     return !_failed.load() && _writer->ready_for_append();
   }
 
+  bool ConfigurationMachine::wait_until_applied(const std::uint64_t index,
+                                                const std::chrono::steady_clock::time_point deadline) const
+  {
+    std::unique_lock lock{_apply_mutex};
+    return _progress.wait_until(lock, deadline, [this, index]
+    {
+      return _failed.load() || _last_commit_index.load() >= index;
+    }) && !_failed.load();
+  }
+
   void ConfigurationMachine::fail() noexcept
   {
     _failed.store(true);
+    _progress.notify_all();
   }
 
   void ConfigurationMachine::ensure_open() const
@@ -419,11 +428,6 @@ namespace cipple::raft
       {
         response = tcp::encode_body(message::DeleteResponse{request->uuid(), apply(*request, std::nullopt)});
       }
-      else if (const auto* request{dynamic_cast<const message::GetRequest*>(decoded.get())})
-      {
-        auto state{_writer->apply_raft_get(request->application_name(), request->key(), context)};
-        response = tcp::encode_body(message::GetResponse{request->uuid(), std::move(state)});
-      }
       else
       {
         throw std::invalid_argument{"unsupported Raft application command"};
@@ -431,6 +435,7 @@ namespace cipple::raft
 
       _bytes_since_checkpoint += data.size();
       _last_commit_index.store(log_idx);
+      _progress.notify_all();
       if (changed)
       {
         notify_applied(std::move(changed));
@@ -461,6 +466,7 @@ namespace cipple::raft
       ensure_open();
       _writer->apply_raft_progress(checked_log_index(log_idx));
       _last_commit_index.store(log_idx);
+      _progress.notify_all();
     }
     catch (...)
     {
@@ -607,6 +613,7 @@ namespace cipple::raft
       remove_pending_files(_database);
       _bytes_since_checkpoint = 0;
       _last_commit_index.store(s.get_last_log_idx());
+      _progress.notify_all();
       notify_applied(std::nullopt);
       return true;
     }

@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -41,6 +42,7 @@ namespace cipple::raft
 
     storage::SqliteStorage& reader() const noexcept;
     bool ready_for_append() const;
+    bool wait_until_applied(std::uint64_t index, std::chrono::steady_clock::time_point deadline) const;
     void configure_checkpoints(std::int32_t distance, std::uint64_t applied_bytes);
 
     // Run outside NuRaft callbacks. refresh asks Raft for the current applied
@@ -85,7 +87,8 @@ namespace cipple::raft
     std::unique_ptr<storage::SqliteStorage> _writer;
     std::unique_ptr<storage::SqliteStorage> _reader;
 
-    std::mutex _apply_mutex;
+    mutable std::mutex _apply_mutex;
+    mutable std::condition_variable _progress;
     std::uint64_t _checkpoint_distance{1};
     std::uint64_t _bytes_since_checkpoint{0};
     std::mutex _snapshot_mutex;

@@ -529,19 +529,6 @@ namespace cipple::storage
     return load_state(_db.get(), application_name, key);
   }
 
-  entity::ConfigurationState SqliteStorage::apply_raft_get(const std::string_view application_name,
-                                                           const std::string_view key,
-                                                           const ApplyContext context)
-  {
-    const std::lock_guard lock{_mutex};
-    auto* db{_db.get()};
-    const Transaction transaction{db};
-    advance_applied_index(db, context);
-    auto result{load_state(db, application_name, key)};
-    transaction.commit();
-    return result;
-  }
-
   void SqliteStorage::apply_raft_progress(const std::int64_t log_index)
   {
     const std::lock_guard lock{_mutex};

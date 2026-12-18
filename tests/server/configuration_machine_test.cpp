@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -164,6 +165,23 @@ namespace
     nuraft::ptr<nuraft::snapshot> _snapshot;
     std::vector<nuraft::ptr<nuraft::buffer>> _objects;
   };
+
+  TEST_F(ConfigurationMachineTest, ReadIndexWaitsForAppliedStateAndHonorsDeadline)
+  {
+    using Clock = std::chrono::steady_clock;
+    ConfigurationMachine machine{_directory / "app.db", {}};
+    put(machine, 1, "old");
+    EXPECT_FALSE(machine.wait_until_applied(2, Clock::now() + 10ms));
+    auto waiting{std::async(std::launch::async, [&]
+    {
+      return machine.wait_until_applied(2, Clock::now() + 3s);
+    })};
+    EXPECT_EQ(waiting.wait_for(30ms), std::future_status::timeout);
+    put(machine, 2, "current");
+    ASSERT_EQ(waiting.wait_for(1s), std::future_status::ready);
+    EXPECT_TRUE(waiting.get());
+    EXPECT_EQ(machine.reader().read_state("app", "key").value(), "current");
+  }
 
   TEST_F(ConfigurationMachineTest, CheckpointsOnEitherAppliedByteVolumeOrIndexDistance)
   {

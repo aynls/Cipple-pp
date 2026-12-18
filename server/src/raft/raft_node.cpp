@@ -1,7 +1,10 @@
 #include "raft/raft_node.hpp"
 
 #include "binary/buffer_writer.hpp"
+#include "protocol/configuration/get_request.hpp"
+#include "protocol/configuration/get_response.hpp"
 #include "protocol/frame_codec.hpp"
+#include "protocol/message_decoder.hpp"
 #include "raft/configuration_machine.hpp"
 #include "raft/raft_options.hpp"
 #include "raft/raft_persistence.hpp"
@@ -92,6 +95,7 @@ namespace cipple::raft
     Impl(const RaftOptions& options, std::shared_ptr<ConfigurationMachine> state_machine)
       : _state{std::make_shared<SharedState>()}
         , _standalone{options.members.size() == 1}
+        , _machine{state_machine}
     {
       if (!state_machine)
       {
@@ -307,6 +311,11 @@ namespace cipple::raft
 
     struct Request
     {
+      bool is_read() const noexcept
+      {
+        return !command.empty() && command.front() == static_cast<std::uint8_t>(message::MessageType::kGetRequest);
+      }
+
       ~Request() noexcept
       {
         if (!state)
@@ -340,12 +349,21 @@ namespace cipple::raft
       bool stopping{false};
     };
 
+    struct ReadBatch
+    {
+      std::size_t remaining{0};
+      std::uint64_t term{0};
+      std::uint64_t index{0};
+    };
+
     void run() noexcept
     {
+      ReadBatch batch;
       for (;;)
       {
         std::shared_ptr<Request> request;
         bool stopping;
+        bool start_batch{false};
         {
           std::unique_lock lock{_state->mutex};
           _state->wakeup.wait(lock, [this]
@@ -362,17 +380,62 @@ namespace cipple::raft
           stopping = _state->stopping;
           request = std::move(_state->queue.front());
           _state->queue.pop_front();
+          if (request->is_read() && batch.remaining == 0)
+          {
+            // Freeze this FIFO prefix BEFORE starting ReadIndex. Keep replies
+            // under the existing byte budget and never batch across a write.
+            start_batch = true;
+            batch = {};
+            for (const auto& next : _state->queue)
+            {
+              if (!next->is_read())
+              {
+                break;
+              }
+              ++batch.remaining;
+            }
+          }
+          else if (batch.remaining)
+          {
+            --batch.remaining;
+          }
         }
         if (stopping || Clock::now() >= request->expires_at)
         {
           complete(request);
           continue;
         }
-        process(request);
+        process(request, start_batch, batch);
       }
     }
 
-    void process(const std::shared_ptr<Request>& request) const noexcept
+    void read(Request& request, const bool start_batch, ReadBatch& batch) const
+    {
+      if (start_batch)
+      {
+        batch.term = _server->get_term();
+        const auto index{_server->read_index(request.expires_at)};
+        if (index && _machine->wait_until_applied(index, request.expires_at))
+        {
+          batch.index = index;
+        }
+      }
+      if (!batch.index || !_server->is_leader() || _server->get_term() != batch.term
+          || Clock::now() >= request.expires_at)
+      {
+        return;
+      }
+      const auto decoded{tcp::decode_message(request.command)};
+      const auto& get{dynamic_cast<const message::GetRequest&>(*decoded)};
+      auto state{_machine->reader().read_state(get.application_name(), get.key())};
+      // Validate the actual SQLite read snapshot, including after database replacement.
+      if (static_cast<std::uint64_t>(state.revision().observed()) >= batch.index)
+      {
+        request.reply = tcp::encode_body(message::GetResponse{get.uuid(), std::move(state)});
+      }
+    }
+
+    void process(const std::shared_ptr<Request>& request, const bool start_batch, ReadBatch& batch) const noexcept
     {
       if (_standalone)
       {
@@ -392,6 +455,12 @@ namespace cipple::raft
 
       try
       {
+        if (request->is_read())
+        {
+          read(*request, start_batch, batch);
+          complete(request);
+          return;
+        }
         // A blocking append can time out while its entry is still awaiting
         // quorum. In a two-member group NuRaft may keep this leader forever.
         // Let replication catch up before the sole worker adds another entry.
@@ -495,6 +564,7 @@ namespace cipple::raft
 
     std::shared_ptr<SharedState> _state;
     const bool _standalone;
+    const std::shared_ptr<ConfigurationMachine> _machine;
     std::function<bool()> _ready_for_append;
     std::shared_ptr<RaftStateManager> _state_manager;
     nuraft::ptr<nuraft::logger> _logger;

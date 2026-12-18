@@ -57,7 +57,8 @@ namespace cipple::raft
     constexpr std::string_view kClusterConfigKey{"cluster_config"};
     constexpr std::string_view kShardIdMetaKey{"shard_id"};
     constexpr std::string_view kShardLayoutIdentityMetaKey{"shard_layout_identity"};
-    constexpr std::int64_t kFormatVersion{3};
+    // Earlier logs can contain GET entries, which are no longer state-machine commands.
+    constexpr std::int64_t kFormatVersion{4};
 
     using sqlite::execute_sql;
     using sqlite::Statement;
