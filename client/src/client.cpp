@@ -13,8 +13,9 @@
 #include "protocol/configuration/delete_response.hpp"
 #include "protocol/subscription/dispatch_request.hpp"
 #include "protocol/subscription/dispatch_response.hpp"
-#include "protocol/subscription/relay_messages.hpp"
-#include "subscription/relay_peers.hpp"
+#include "protocol/membership/messages.hpp"
+#include "membership/membership.hpp"
+#include "connection/request_channel.hpp"
 #include "protocol/configuration/get_request.hpp"
 #include "protocol/configuration/get_response.hpp"
 #include "protocol/heartbeat/heartbeat_request.hpp"
@@ -109,13 +110,9 @@ namespace cipple::client
     {
       throw std::invalid_argument{"client: invalid heartbeat interval"};
     }
-    if (relay_port && (!relay_slots || relay_slots > message::kMaxRelaySlots))
+    if (relay_port && (!relay_slots || relay_slots > message::kMaxMembers))
     {
       throw std::invalid_argument{"client: relay slots must be between 1 and 64"};
-    }
-    if (!max_relay_buffer_bytes || !max_cache_bytes)
-    {
-      throw std::invalid_argument{"client: relay buffer limit must be positive"};
     }
     if (!max_pending_requests || !max_pending_bytes)
     {
@@ -140,7 +137,7 @@ namespace cipple::client
     options.validate();
     auto client{std::shared_ptr<Client>{new Client{context, std::move(handlers), options}}};
     const auto weak{client->weak_from_this()};
-    client->_connector = tcp::Connector::start_any(context, std::move(endpoints), {
+    tcp::ConnectorHandlers callbacks{
       .on_connected = [weak](const std::shared_ptr<tcp::Session>& session)
       {
         if (const auto self{weak.lock()})
@@ -162,7 +159,19 @@ namespace cipple::client
           self->disconnected(reason);
         }
       },
-    }, {.connect_timeout = options.connect_timeout});
+    };
+    if (options.relay_member || options.relay_port)
+    {
+      client->_rpc = std::make_shared<RequestChannel>(context, endpoints, options);
+      client->_group = std::make_shared<Membership>(context, std::move(endpoints), options,
+                                                    std::move(callbacks), client->_rpc);
+      client->_group->start();
+    }
+    else
+    {
+      client->_connector = tcp::Connector::start_any(context, std::move(endpoints), std::move(callbacks),
+                                                     {.connect_timeout = options.connect_timeout});
+    }
     return client;
   }
 
@@ -185,7 +194,7 @@ namespace cipple::client
   {
     if (is_connected())
     {
-      return _connector->endpoint();
+      return _group ? _group->endpoint() : _connector->endpoint();
     }
     return std::nullopt;
   }
@@ -193,7 +202,6 @@ namespace cipple::client
   void Client::connected(const std::shared_ptr<tcp::Session>& session)
   {
     _session = session;
-    start_relay(session);
     if (_session == session)
     {
       _requests->replay(*session);
@@ -220,10 +228,6 @@ namespace cipple::client
     _retry_delay = {};
     _retry_order = 0;
     _session.reset();
-    if (auto relay{std::exchange(_relay, {})})
-    {
-      relay->stop();
-    }
   }
 
   void Client::disconnected(const error_code reason)
@@ -235,7 +239,7 @@ namespace cipple::client
       watch->retry_order = 0;
     }
     _requests->disconnect(reason);
-    if (_connector && _handlers.on_disconnected)
+    if ((_connector || _group) && _handlers.on_disconnected)
     {
       _handlers.on_disconnected(reason);
     }
@@ -244,12 +248,35 @@ namespace cipple::client
   void Client::stop()
   {
     const auto self{shared_from_this()};
-    if (auto connector{std::move(_connector)})
+    const auto connector{std::move(_connector)};
+    const auto group{std::move(_group)};
+    if (connector || group)
     {
       reset_session();
       _watches.clear();
-      connector->stop();
+      if (group)
+      {
+        group->stop();
+        _rpc->stop();
+      }
+      else
+      {
+        connector->stop();
+      }
       _requests->stop();
+    }
+  }
+
+  void Client::send_request(const message::Message& request, const MessageType response,
+                            PendingRequests::Handler handler)
+  {
+    if (_rpc && is_connected())
+    {
+      _rpc->send(request, response, std::move(handler));
+    }
+    else
+    {
+      _requests->send(_session, request, response, std::move(handler));
     }
   }
 
@@ -259,7 +286,7 @@ namespace cipple::client
     const auto uuid{options.request_id ? *options.request_id : Uuid::generate_v7()};
     const message::PutRequest request{uuid, std::move(application_name), std::move(key),
                                       std::move(value), options.condition};
-    _requests->send(_session, request, MessageType::kPutResponse,
+    send_request(request, MessageType::kPutResponse,
                     write_handler<message::PutResponse>(std::move(on_done)));
   }
 
@@ -267,7 +294,7 @@ namespace cipple::client
   {
     const auto uuid{options.request_id ? *options.request_id : Uuid::generate_v7()};
     const message::DeleteRequest request{uuid, std::move(application_name), std::move(key), options.condition};
-    _requests->send(_session, request, MessageType::kDeleteResponse,
+    send_request(request, MessageType::kDeleteResponse,
                     write_handler<message::DeleteResponse>(std::move(on_done)));
   }
 
@@ -282,7 +309,7 @@ namespace cipple::client
       return;
     }
     const message::GetRequest request{Uuid::generate(), std::move(application_name), std::move(key)};
-    _requests->send(_session, request, MessageType::kGetResponse,
+    send_request(request, MessageType::kGetResponse,
       [on_done{std::move(on_done)}](const error_code error, const message::Message* response)
       {
         if (on_done)
@@ -297,7 +324,7 @@ namespace cipple::client
   {
     const entity::ConfigKey topic{std::move(application_name), std::move(key)};
     error_code error;
-    if (!_connector)
+    if (!_connector && !_group)
     {
       error = asio::error::operation_aborted;
     }
@@ -322,10 +349,6 @@ namespace cipple::client
       return;
     }
     auto watch{std::make_shared<Watch>(Watch{Subscription{std::move(apply)}, std::move(on_registered)})};
-    if (_relay && _watches.contains(topic))
-    {
-      _relay->track(topic, false);
-    }
     _watches.insert_or_assign(topic, watch);
     if (is_connected())
     {
@@ -382,10 +405,6 @@ namespace cipple::client
     else if (!watch->active)
     {
       _watches.erase(entry);
-    }
-    else if (_relay)
-    {
-      _relay->track(topic, true);
     }
     if (retry && !watch->retry_order)
     {
@@ -464,10 +483,6 @@ namespace cipple::client
   {
     const entity::ConfigKey topic{application_name, key};
     const bool tracked{_watches.erase(topic) != 0};
-    if (_relay)
-    {
-      _relay->track(topic, false);
-    }
     if (!is_connected())
     {
       if (on_done)
@@ -535,27 +550,6 @@ namespace cipple::client
     schedule_heartbeat();
   }
 
-  void Client::start_relay(const std::shared_ptr<tcp::Session>& session)
-  {
-    if (!_options.relay_member && !_options.relay_port)
-    {
-      return;
-    }
-    const auto weak{weak_from_this()};
-    auto relay{std::make_shared<RelayPeers>(_context, session,
-      [weak, control{std::weak_ptr<tcp::Session>{session}}](const message::DispatchRequest& dispatch)
-      {
-        const auto self{weak.lock()};
-        const auto current{control.lock()};
-        if (self && current && self->_session == current)
-        {
-          self->deliver(*current, dispatch);
-        }
-      }, _options.max_relay_buffer_bytes)};
-    _relay = relay;
-    relay->start(_connector->endpoint().address().is_v6(), _options.relay_port, _options.relay_slots);
-  }
-
   void Client::deliver(tcp::Session& session, const message::DispatchRequest& dispatch)
   {
     const auto& state{dispatch.state()};
@@ -601,27 +595,6 @@ namespace cipple::client
       deliver(session, static_cast<const message::DispatchRequest&>(message));
       return;
     }
-    if (auto relay{_relay})
-    {
-      switch (message.type())
-      {
-      case MessageType::kRelayRoute:
-        relay->route(static_cast<const message::RelayRoute&>(message));
-        return;
-      case MessageType::kRelayStatus:
-        if (!static_cast<const message::RelayStatus&>(message).ready())
-        {
-          relay->revoke(message.uuid());
-        }
-        return;
-      case MessageType::kRelayDispatch:
-        relay->forward(static_cast<const message::RelayDispatch&>(message));
-        return;
-      default:
-        break;
-      }
-    }
-
     _requests->receive(session, message);
   }
 }

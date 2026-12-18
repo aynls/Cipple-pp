@@ -4,7 +4,7 @@ add_library(cipple_client_lib STATIC
         src/subscription/configuration_cache.cpp
         src/connection/request_channel.cpp
         src/pending_requests.cpp
-        src/subscription/relay_peers.cpp
+        src/membership/membership.cpp
         src/subscription/subscription.cpp
 )
 

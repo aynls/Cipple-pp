@@ -23,7 +23,7 @@
 
 #include "client.hpp"
 #include "entity/configuration_state.hpp"
-#include "protocol/subscription/relay_messages.hpp"
+#include "protocol/membership/messages.hpp"
 #include "sharding/shard_layout.hpp"
 
 namespace
@@ -37,7 +37,7 @@ namespace
     "         --timeout-ms MS, --verbose, --request-id UUIDv7 (write command)\n"
     "         --if-absent or --if-revision N (put and delete, positive modification revision)\n"
     "         --heartbeat-ms MS (subscribe, defaults to 5000 when idle)\n"
-    "         --relay-member, --relay-port PORT (captain, 0 selects a port), --relay-slots N (default 16, max 64)\n"
+    "         --relay-member, --relay-port PORT (candidate, 0 selects a port), --relay-slots N (default 16, max 64)\n"
     "Shard mode uses only the selected shard's application endpoints; wrong-shard replies are fatal.\n"
     "Ctrl+C unsubscribes on the active subscription connection.\n"
     "Retry an uncertain write within 60 seconds with the same UUIDv7, content and condition.\n"
@@ -230,7 +230,7 @@ namespace
       else if (flag == "--relay-slots")
       {
         options.relay_slots = parse_integer<std::uint16_t>(value, "Invalid relay slot count");
-        if (!*options.relay_slots || *options.relay_slots > cipple::message::kMaxRelaySlots)
+        if (!*options.relay_slots || *options.relay_slots > cipple::message::kMaxMembers)
         {
           throw std::invalid_argument{"Relay slots must be between 1 and 64"};
         }

@@ -28,6 +28,7 @@ namespace cipple::message
 {
   class DispatchRequest;
   class Message;
+  enum class MessageType : std::uint8_t;
 }
 
 namespace cipple::tcp
@@ -39,7 +40,8 @@ namespace cipple::tcp
 namespace cipple::client
 {
   class PendingRequests;
-  class RelayPeers;
+  class Membership;
+  class RequestChannel;
 
   enum class ClientError
   {
@@ -70,8 +72,7 @@ namespace cipple::client
     bool relay_member{false};
     std::optional<std::uint16_t> relay_port;
     std::uint16_t relay_slots{16};
-    // Shared by all peer sockets. The control connection stays independent
-    // so that failed relay delivery can fall back to the server.
+    // Shared by downstream sessions, independent of the upstream connection.
     std::size_t max_relay_buffer_bytes{64u << 20};
     std::size_t max_cache_bytes{64u << 20};
     // Count desired subscriptions even while disconnected or waiting for capacity.
@@ -151,7 +152,8 @@ namespace cipple::client
     void schedule_watch_retry(bool backoff);
     void retry_next_watch();
     void restore_watches();
-    void start_relay(const std::shared_ptr<tcp::Session>& session);
+    void send_request(const message::Message& request, message::MessageType response,
+                      std::function<void(boost::system::error_code, const message::Message*)> handler);
     void deliver(tcp::Session& session, const message::DispatchRequest& dispatch);
 
     boost::asio::io_context& _context;
@@ -166,7 +168,8 @@ namespace cipple::client
     std::map<entity::ConfigKey, std::shared_ptr<Watch>> _watches;
     std::shared_ptr<tcp::Session> _session;
     std::shared_ptr<tcp::Connector> _connector;
-    std::shared_ptr<RelayPeers> _relay;
+    std::shared_ptr<Membership> _group;
+    std::shared_ptr<RequestChannel> _rpc;
   };
 }
 
