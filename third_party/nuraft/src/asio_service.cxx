@@ -250,7 +250,8 @@ public:
         : session_id_(id)
         , impl_(_impl)
         , handler_(handler)
-        , socket_(io)
+        , socket_(asio::make_strand(io))
+        , deadline_(socket_.get_executor())
         , ssl_socket_(socket_, ssl_ctx)
         , ssl_enabled_(_enable_ssl)
         , flags_(0x0)
@@ -276,12 +277,40 @@ public:
     }
 
 public:
+    // Cipple++ serializes deadline, read and write completions per socket.
+    void begin() {
+        ptr<rpc_session> self = shared_from_this();
+        asio::dispatch(socket_.get_executor(), [self]() {
+            ERROR_CODE ec;
+            self->socket_.set_option(asio::ip::tcp::no_delay(true), ec);
+            if (ec) {
+                self->stop();
+                return;
+            }
+            self->prepare_handshake();
+        });
+    }
+
+    void terminate() {
+        ptr<rpc_session> self = shared_from_this();
+        asio::dispatch(socket_.get_executor(), [self]() {
+            ERROR_CODE ignored;
+            self->socket_.close(ignored);
+        });
+    }
+
     void prepare_handshake() {
         // this is safe since we only expose ctor to cs_new
         ptr<rpc_session> self = this->shared_from_this();
 
-        cached_address_ = socket_.remote_endpoint().address().to_string();
-        cached_port_ = socket_.remote_endpoint().port();
+        ERROR_CODE ec;
+        auto endpoint = socket_.remote_endpoint(ec);
+        if (ec) {
+            stop();
+            return;
+        }
+        cached_address_ = endpoint.address().to_string();
+        cached_port_ = endpoint.port();
         p_in( "session %" PRIu64 " got connection from %s:%u (as a server)",
               session_id_,
               cached_address_.c_str(),
@@ -342,6 +371,20 @@ public:
     }
 
     void start(ptr<rpc_session> self) {
+        // One deadline covers the complete request and reply, including an
+        // incomplete header or body. A cancelled wait cannot close a new RPC.
+        const auto timeout = impl_->get_options().incoming_rpc_timeout_ms_;
+        if (timeout) {
+            deadline_.expires_after(std::chrono::milliseconds(timeout));
+            std::weak_ptr<rpc_session> weak = self;
+            deadline_.async_wait([weak](const ERROR_CODE& ec) {
+                if (ec) return;
+                auto session = weak.lock();
+                if (session && session->deadline_.expiry() <= std::chrono::steady_clock::now()) {
+                    session->terminate();
+                }
+            });
+        }
         header_->pos(0);
         aa::read( ssl_enabled_, ssl_socket_, socket_,
                   asio::buffer( header_->data(), RPC_REQ_HEADER_SIZE ),
@@ -349,14 +392,14 @@ public:
                   (const ERROR_CODE& err, size_t) -> void
         {
             if (err) {
-                p_er( "session %" PRIu64 " failed to read rpc header from socket %s:%u "
+                p_wn( "session %" PRIu64 " failed to read rpc header from socket %s:%u "
                       "due to error %d, %s, ref count %" PRIu64 "",
                       session_id_,
                       cached_address_.c_str(),
                       cached_port_,
                       err.value(),
                       err.message().c_str(),
-                      self.use_count() );
+                      static_cast<uint64_t>(self.use_count()) );
                 this->stop();
                 return;
             }
@@ -428,7 +471,9 @@ public:
             h_bs.pos(RPC_REQ_HEADER_SIZE - CRC_FLAGS_LEN - DATA_SIZE_LEN);
             int32 data_size = h_bs.get_i32();
             // Up to 1GB.
-            if (data_size < 0 || data_size > 0x40000000) {
+            const auto limit = impl_->get_options().max_incoming_payload_bytes_;
+            if (data_size < 0 || data_size > 0x40000000 ||
+                (limit && static_cast<uint32_t>(data_size) > limit)) {
                 p_er("bad log data size in the header %d, stop "
                      "this session to protect further corruption",
                      data_size);
@@ -863,6 +908,7 @@ private:
     asio_service_impl* impl_;
     ptr<msg_handler> handler_;
     asio::ip::tcp::socket socket_;
+    asio::steady_timer deadline_;
     ssl_socket ssl_socket_;
     bool ssl_enabled_;
     uint32_t flags_;
@@ -942,15 +988,14 @@ public:
     }
 
     virtual void shutdown() override {
+        std::vector<ptr<rpc_session>> sessions;
         {
             auto_lock(session_lock_);
-            for (auto& entry: active_sessions_) {
-                ptr<rpc_session> s = entry;
-                s->stop();
-                s.reset();
-            }
-            active_sessions_.clear();
+            active_sessions_.swap(sessions);
         }
+        // Completion removes the session under session_lock_.
+        for (auto& session: sessions) session->terminate();
+
 
         auto_lock(listener_lock_);
         handler_.reset();
@@ -986,18 +1031,25 @@ private:
                        ptr<rpc_session> session,
                        const ERROR_CODE& err)
     {
+        std::lock_guard<std::mutex> guard(listener_lock_);
+        if (stopped_) return;
         if (!err) {
-            asio::ip::tcp::no_delay option(true);
-            session->socket().set_option(option);
-            p_in("receive a incoming rpc connection");
-            session->prepare_handshake();
+            const auto limit = impl_->get_options().max_incoming_sessions_;
+            bool admitted = false;
+            {
+                auto_lock(session_lock_);
+                if (!limit || active_sessions_.size() < limit) {
+                    active_sessions_.push_back(session);
+                    admitted = true;
+                }
+            }
+            if (admitted) session->begin();
 
         } else {
             p_er( "failed to accept a rpc connection due to error %d, %s",
                   err.value(), err.message().c_str() );
         }
 
-        std::lock_guard<std::mutex> guard(listener_lock_);
         if (!stopped_) {
             // Re-listen only when not stopped,
             // otherwise crash happens as this class or `acceptor_`
@@ -1721,6 +1773,14 @@ private:
         ulong nxt_idx = bs.get_u64();
         byte accepted_val = bs.get_u8();
         int32 carried_data_size = bs.get_i32();
+        const auto limit = impl_->get_options().max_incoming_payload_bytes_;
+        if (carried_data_size < 0 ||
+            (limit && static_cast<uint32_t>(carried_data_size) > limit)) {
+            abandoned_ = true;
+            std::string err_msg = "invalid Raft response size";
+            handle_error(req, err_msg, when_done);
+            return;
+        }
         ptr<resp_msg> rsp
             ( cs_new<resp_msg>
               ( term, (msg_type)msg_type_val, src, dst,

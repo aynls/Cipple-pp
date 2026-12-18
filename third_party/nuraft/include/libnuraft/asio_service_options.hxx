@@ -284,6 +284,11 @@ struct asio_service_options {
      * The order of responses will be identical to the order of requests.
      */
     bool streaming_mode_;
+
+    // Cipple++ additions. Zero keeps the upstream defaults.
+    size_t max_incoming_sessions_ = 0;
+    uint32_t incoming_rpc_timeout_ms_ = 0;
+    uint32_t max_incoming_payload_bytes_ = 0;
 };
 
 }
