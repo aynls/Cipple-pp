@@ -28,4 +28,4 @@ Clients subscribe directly by default. With relays enabled, a group of clients w
 
 [SDK example](examples/sdk/main.cpp) · [Build](doc/delivery.md) · [Operations](doc/operations.md) · [API and protocol](doc/behavior.md) · [Architecture](doc/architecture.md)
 
-The guides are in Simplified Chinese. Cipple++ uses plain TCP without built-in authentication. Deploy it on a trusted network.
+The guides are in Simplified Chinese.

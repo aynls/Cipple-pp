@@ -27,5 +27,3 @@ SDK 会记住应用最后接受的版本。连接恢复后，客户端带着版�
 ## 项目文档
 
 [SDK 示例](examples/sdk/main.cpp) · [构建指南](doc/delivery.md) · [运行指南](doc/operations.md) · [接口与协议](doc/behavior.md) · [系统架构](doc/architecture.md)
-
-Cipple++ 使用明文 TCP 通信，未内置身份认证，请部署在可信网络中。
