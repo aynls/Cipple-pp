@@ -2,8 +2,6 @@ English · [简体中文](README.zh-CN.md)
 
 # Cipple++
 
-*Publish once. Keep services in sync.*
-
 Cipple++ is a distributed configuration service written in C++23. Publish configuration from the command line or your application, then subscribe to individual keys with the C++ SDK. Cipple++ replicates writes across servers and delivers the latest value to each subscriber.
 
 **Raft replication · Linearizable reads · Resumable subscriptions · Client-side relays**
@@ -25,8 +23,6 @@ The SDK remembers the last revision your application accepted. When the connecti
 ## Share the work of delivery
 
 Clients subscribe directly by default. With relays enabled, a group of clients watching the same key can share one upstream subscription. The relay caches the value and forwards updates to its peers. If it goes offline, members can rejoin through a server or fall back to a direct connection.
-
-In a local test with **1,000 subscribers**, the median time from submitting a 4 KiB update to the last subscriber decoding it was **59.27 ms**. The slowest update took 1.32 s. The test ran three replicas and all clients on one Windows 11 host with relays enabled. Each of the 10 updates started after the previous delivery completed and the system had been idle for three seconds.
 
 ## Documentation
 
