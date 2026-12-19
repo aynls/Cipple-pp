@@ -2,17 +2,7 @@
 
 ## Windows 构建
 
-在 x64 的 MSVC 开发者 PowerShell 中准备 Windows SDK、CMake 3.28 或更新版本、Ninja、Git 和 Windows Python 3 启动器 `py`。把 `VCPKG_ROOT` 指向能读取 `vcpkg.json` 固定基线的 vcpkg 目录。首次配置时会构建静态依赖。[NuRaft 源码](../third_party/nuraft/UPSTREAM.md) 随仓库提供，由 CMake 直接编译。vcpkg 提供独立版 Asio 和其他依赖。切换到本版本时请从新的构建目录开始。调试构建使用 `windows-debug` 预设，产物位于 `build/windows-debug`。
-
-如果 vcpkg 下载构建工具失败，先检查输出中的首个下载错误和代理设置，再检查本机已有的 7-Zip、CMake 和 Ninja 是否在 `PATH` 中。若本机有与清单基线一致的独立 vcpkg，可将 `VCPKG_ROOT` 指向它并使用新构建目录配置。
-
-如果 vcpkg 无法访问 `Microsoft\WindowsApps` 下的 `pwsh.exe` 别名，可以把 PowerShell 的实际安装目录放到 `PATH` 最前。
-
-```powershell
-$env:PATH = (@($PSHOME) + @($env:PATH.Split(';') | Where-Object { $_ -notlike "$env:LOCALAPPDATA\Microsoft\WindowsApps\*" })) -join ';'
-```
-
-从项目根目录执行构建和测试。
+在仓库根目录打开 Visual Studio x64 开发者 PowerShell。准备 MSVC、Windows SDK、CMake 3.28+、Ninja、Git 和 Python 3 启动器 `py`。将 `VCPKG_ROOT` 指向 vcpkg 目录。首次配置会按 `vcpkg.json` 安装依赖。[NuRaft](../third_party/nuraft/UPSTREAM.md) 随源码构建。
 
 ```powershell
 cmake --preset windows-release
@@ -21,11 +11,13 @@ ctest --preset windows-release
 py -3 -B tests/acceptance/run_acceptance.py --server build/windows-release/server/cipple_server.exe --client build/windows-release/client/cipple_client.exe
 ```
 
-CTest 覆盖编解码、网络、状态存储、Raft 持久化、应用回调和单节点集成。独立进程验收的判据见 [验收说明](../tests/acceptance/REQUIRED_HOOKS.md)。脚本失败时返回非零退出码，默认在系统临时目录生成报告。可用 `--output` 指定新的目录。文本和 JSON 报告列出命令和观测，`SHA256SUMS.txt` 记录校验值。
+Release 产物位于 `build/windows-release`。调试构建使用 `windows-debug` 预设和独立目录。运行 `./scripts/demo.ps1 -SkipBuild` 可验证三节点发布、删除和重新订阅。
+
+验收脚本在临时目录保存数据库和报告，可用 `--output` 指定目录。详见[验收说明](../tests/acceptance/REQUIRED_HOOKS.md)。
 
 ## 检查内存访问
 
-如果已安装 MSVC 的 AddressSanitizer 组件，在同一个开发者终端中执行以下命令。预设使用独立的 `build/windows-asan` 构建目录，为项目和 NuRaft 一同启用检测，并通过[专用的 vcpkg triplet](../cmake/triplets/x64-windows-static-asan.cmake) 为 SQLite 和 GoogleTest 启用检测。复用常规静态库可能触发 MSVC 的 `annotate_vector` 或 `annotate_string` 链接错误。
+安装 MSVC AddressSanitizer 组件后，用独立预设构建项目和依赖。不要混用常规静态库，否则可能出现 `annotate_vector` 或 `annotate_string` 链接错误。
 
 ```powershell
 cmake --preset windows-asan
@@ -43,17 +35,11 @@ cmake --build --preset windows-release --target package --parallel 6
 py -3 -B tests/acceptance/verify_package.py build/windows-release/Cipple-windows-x64-Release.zip
 ```
 
-CPack 在构建目录生成 ZIP 和同名的 `.zip.sha256`。验证脚本核对摘要，把压缩包解到临时目录，清除子进程里的 vcpkg 和 CMake 环境变量，再编译并运行 [SDK 示例](../examples/sdk/main.cpp)。无需把构建目录加入 PATH。
+CPack 生成 ZIP 和对应的 `.sha256` 文件。验证脚本校验摘要，并在临时目录编译运行包内的 [SDK 示例](../examples/sdk/main.cpp)。本地安装可执行 `cmake --install build/windows-release --prefix build/installed`。
 
-也可以直接执行 `cmake --install build/windows-release --prefix build/installed`。交付包内的程序、SDK、头文件、文档、演示和验收脚本均使用相对路径。发布时让使用者从解压目录的 README 开始。部署参数和多节点操作见[运行指南](operations.md)。
-
-## 再现与验收
-
-在源码目录运行 `./scripts/demo.ps1 -SkipBuild` 可快速检查三节点发布、删除和重新订阅。对已解压的产物进行完整验收时，切换到解压目录执行以下命令。
+在解压目录运行演示和验收。部署参数见[运行指南](operations.md)。
 
 ```powershell
 py -3 -B scripts/demo.py --server bin/cipple_server.exe --client bin/cipple_client.exe
 py -3 -B tests/acceptance/run_acceptance.py --server bin/cipple_server.exe --client bin/cipple_client.exe
 ```
-
-演示和验收各自创建临时目录并打印路径。每次运行都会保留数据库和报告供分析，压测和重复验收结束后可按需清理这些独立目录。
